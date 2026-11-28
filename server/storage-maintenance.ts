@@ -788,7 +788,7 @@ function reportReviewEvidenceClock(report: Awaited<ReturnType<typeof expireRevie
   const retirement = report?.retirementGap ?? null
   const retirementKey = retirement ? `${retirement.root}:${retirement.epoch}` : null
   if (retirementKey && retirementKey !== reviewEvidenceRetirementGap) {
-    const message = `Review evidence for Call ${retirement!.root}, basis ${retirement!.epoch}, remains retained because completion could not be proven.`
+    const message = `Review evidence for Call ${retirement!.root}, basis ${retirement!.epoch}, remains retained because safe retirement could not be proven.`
     if (!diagnostic({ level: 'warning', operation: 'caller.review-evidence-retention', message })) console.warn(`[storage] ${message}`)
   }
   reviewEvidenceRetirementGap = retirementKey

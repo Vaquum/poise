@@ -711,7 +711,7 @@ describe('review evidence retention', () => {
       expect(warning).toHaveBeenCalledWith(expect.objectContaining({ level: 'warning', operation: 'caller.review-evidence',
         message: `Review evidence is incomplete for Call ${'a'.repeat(32)}, basis 1.` }))
       expect(warning).toHaveBeenCalledWith(expect.objectContaining({ level: 'warning', operation: 'caller.review-evidence-retention',
-        message: expect.stringContaining('completion could not be proven') }))
+        message: expect.stringContaining('safe retirement could not be proven') }))
     } finally {
       await maintenance.stopStorageMaintenanceRuntime()
     }
@@ -731,6 +731,12 @@ describe('review evidence retention', () => {
     expect(await maintenance.expireReviewEvidence()).toEqual({ retired: 1, records: 2, bytes: 512, more: true,
       clockUnavailable: false, clockWaiting: false, erasePending: false, openGap: null, retirementGap: null })
     expect(run).toHaveBeenCalledWith('agent-interface', ['--reclaim-review-evidence'], expect.any(Object))
+    run.mockResolvedValue({ stdout: JSON.stringify({ version: 1, dry_run: false, retired: 64, records: 0, bytes: 0, more: false,
+      clock_unavailable: false, clock_waiting: false, erase_pending: false, open_gap: null, retirement_gap: null }), stderr: '' })
+    expect((await maintenance.expireReviewEvidence())?.retired).toBe(64)
+    run.mockResolvedValue({ stdout: JSON.stringify({ version: 1, dry_run: false, retired: 65, records: 0, bytes: 0, more: false,
+      clock_unavailable: false, clock_waiting: false, erase_pending: false, open_gap: null, retirement_gap: null }), stderr: '' })
+    await expect(maintenance.expireReviewEvidence()).rejects.toThrow('invalid report')
     run.mockResolvedValue({ stdout: JSON.stringify({ version: 1, dry_run: false, retired: 0, records: 0, bytes: 0, more: true,
       clock_unavailable: false, clock_waiting: false, erase_pending: false, open_gap: null, retirement_gap: null }), stderr: '' })
     await expect(maintenance.expireReviewEvidence()).rejects.toThrow('invalid report')

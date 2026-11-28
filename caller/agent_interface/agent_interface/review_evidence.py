@@ -329,10 +329,12 @@ def get_artifact(conn, root: str, reference: dict):
 
 
 def retire_idle(conn, *, now: float, clock: tuple[str | None, float | None] | None = None,
-                dry_run: bool = False, unproven: list | None = None) -> int:
+                dry_run: bool = False, unproven: list | None = None, limit: int = 64) -> int:
     """Start retention for settled no-write Calls whose review is not active."""
     from . import resource_ownership
 
+    if type(limit) is not int or not 1 <= limit <= 64:
+        raise ValueError("invalid review evidence retirement bound")
     boot, elapsed = read_clock() if clock is None else clock
     if not isinstance(boot, str) or not boot or type(elapsed) not in (float, int) or not math.isfinite(elapsed) or elapsed < 0:
         boot, elapsed = None, None
@@ -344,7 +346,7 @@ def retire_idle(conn, *, now: float, clock: tuple[str | None, float | None] | No
                         "l.id=json_extract(case when json_valid(r.artifact) then r.artifact else '{}' end, "
                         "'$.review_progress.last_call') where e.superseded_at is null and e.retired_at is null "
                         "and l.status in ('failed','stopped','interrupted','superseded') and l.resources_settled_at is not null "
-                        "order by coalesce(e.retirement_checked,0),e.rowid limit 64").fetchall()
+                        "order by coalesce(e.retirement_checked,0),e.rowid limit ?", (limit,)).fetchall()
     retired = 0
     for row in rows:
         (root, epoch, basis, actor, behavior, repo, number, original_raw, call, last_actor, last_behavior,
@@ -406,10 +408,12 @@ def revive_idle(conn, root: str, epoch: int, basis: str) -> bool:
 
 
 def retire_completed(conn, *, now: float, clock: tuple[str | None, float | None] | None = None,
-                     dry_run: bool = False, unproven: list | None = None) -> int:
+                     dry_run: bool = False, unproven: list | None = None, limit: int = 64) -> int:
     """Start retention only for a receipted review whose resources settled."""
     from . import resource_ownership
 
+    if type(limit) is not int or not 1 <= limit <= 64:
+        raise ValueError("invalid review evidence retirement bound")
     boot, elapsed = read_clock() if clock is None else clock
     if not isinstance(boot, str) or not boot or type(elapsed) not in (float, int) or not math.isfinite(elapsed) or elapsed < 0:
         boot, elapsed = None, None
@@ -421,7 +425,7 @@ def retire_completed(conn, *, now: float, clock: tuple[str | None, float | None]
                         "l.id=json_extract(case when json_valid(r.artifact) then r.artifact else '{}' end, "
                         "'$.review_progress.last_call') where e.superseded_at is null and e.retired_at is null "
                         "and l.status='completed' and l.resources_settled_at is not null "
-                        "order by coalesce(e.retirement_checked,0),e.rowid limit 64").fetchall()
+                        "order by coalesce(e.retirement_checked,0),e.rowid limit ?", (limit,)).fetchall()
     retired = 0
     for row in rows:
         (root, epoch, basis, actor, behavior, repo, number, head, original_raw, call_id, last_actor, last_behavior,

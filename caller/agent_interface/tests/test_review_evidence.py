@@ -114,6 +114,46 @@ def test_maintenance_retires_and_expires_a_settled_idle_review(database):
         assert len(evidence["inputs"][0]["sha256"]) == 64
 
 
+def test_maintenance_shares_its_retirement_bound_between_completed_and_idle_reviews(database):
+    head = "f" * 40
+    ownership = json.dumps({"version": 1, "roots": [], "errors": []})
+    with sqlite3.connect(database) as conn:
+        for index in range(140):
+            root = f"{index:032x}"
+            review_evidence.record(conn, root, 0, 0, basis=BASIS, value=snapshot())
+            if index < 70:
+                artifact = {"phase": "review_submitted", "review_response": {"head_sha": head, "repository": "o/r",
+                            "pull_number": 12, "reviewer": "reviewer", "invocation_id": root},
+                            "review_progress": {"basis": BASIS, "supersessions": 0, "phase": "publishing", "complete": True,
+                            "last_call": root, "owner": root, "publisher": root, "finalization": {"call": root}}}
+                row = (root, "completed", "reviewed_clean", "clean", head, "91", artifact)
+            else:
+                artifact = {"phase": "reviewing", "review_resume": {"root_call": root, "basis": BASIS, "generation": 1},
+                            "review_progress": {"basis": BASIS, "supersessions": 0, "phase": "held", "owner": None,
+                                                "last_call": root, "generation": 1}}
+                row = (root, "failed", "not_started", "incomplete", None, None, artifact)
+            root, status, action, outcome, observed, review_id, artifact = row
+            conn.execute("insert into calls(id,status,actor,behavior,repo,pr_id,expected_head,head_sha,review_id,action,outcome,"
+                         "artifact,resource_ownership,resources_settled_at) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                         (root, status, "reviewer", "pr_review", "o/r", "12", head, observed, review_id,
+                          action, outcome, json.dumps(artifact), ownership, 1))
+
+    def maintenance():
+        output = io.StringIO()
+        with patch("sys.argv", ["agent-interface", "--reclaim-review-evidence"]), \
+                patch.object(api, "time", return_value=100), \
+                patch.object(review_evidence, "read_clock", return_value=("boot", 10)), redirect_stdout(output):
+            api._main()
+        return json.loads(output.getvalue())
+
+    assert maintenance()["retired"] == 64
+    with sqlite3.connect(database) as conn:
+        assert conn.execute("select count(*) from review_evidence_epochs where retired_at is not null and retirement_kind='idle'").fetchone() == (32,)
+        assert conn.execute("select count(*) from review_evidence_epochs where retired_at is not null and retirement_kind is null").fetchone() == (32,)
+    assert maintenance()["retired"] == 64
+    assert maintenance()["retired"] == 12
+
+
 @pytest.mark.parametrize("case", ["proven", "same_head", "uncertain", "receipt", "unsettled"])
 def test_superseded_head_evidence_retires_only_with_no_write_proof(database, case):
     expected, observed = "d" * 40, "e" * 40

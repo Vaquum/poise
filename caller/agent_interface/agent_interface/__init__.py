@@ -3466,9 +3466,9 @@ def _main():
                 exists = conn.execute("select 1 from sqlite_master where type='table' and name='review_evidence_epochs'").fetchone()
                 now = time()
                 unproven = []
-                retired = review_evidence.retire_completed(conn, now=now, dry_run=args.dry_run, unproven=unproven) if exists else 0
+                retired = review_evidence.retire_completed(conn, now=now, dry_run=args.dry_run, unproven=unproven, limit=32) if exists else 0
                 if exists:
-                    retired += review_evidence.retire_idle(conn, now=now, dry_run=args.dry_run, unproven=unproven)
+                    retired += review_evidence.retire_idle(conn, now=now, dry_run=args.dry_run, unproven=unproven, limit=64 - retired)
                 result = review_evidence.expire(conn, now=now, dry_run=args.dry_run) if exists else {
                     "records": 0, "bytes": 0, "more": False, "clock_unavailable": False, "clock_waiting": False}
                 pending_row = conn.execute("select erase_pending from review_evidence_clock where singleton=1").fetchone() if exists else None
