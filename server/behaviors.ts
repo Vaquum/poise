@@ -3406,6 +3406,41 @@ interface PreparedReviewTarget {
   operatorRetryKey?: string
 }
 
+// A completed, incomplete initial review is not a review of a later commit.
+// Keep its exact receipt while admitting a new round only for a different head.
+function incompleteInitialReview(target: string, pr: DatastorePr, actor: string): { callId: string, head: string, completedAt: string } | null {
+  const row = cachedStatement(db, `
+    SELECT launch_call_id AS callId, launch_head_sha AS head, launch_completed_at AS completedAt FROM behavior_seen
+    WHERE key = 'review-new-prs' AND target = ? AND claim_id = ''
+      AND launch_repo = ? AND launch_pr = ? AND lower(launch_actor) = lower(?)
+      AND launch_behavior = 'pr_review' AND launch_source = 'poise:review-new-prs'
+      AND launch_action = 'reviewed_clean' AND launch_outcome = 'incomplete'
+      AND launch_error IS NULL AND launch_quarantine IS NULL
+      AND launch_call_id IS NOT NULL AND launch_correlation_id IS NOT NULL
+      AND launch_completed_at IS NOT NULL AND launch_head_sha = launch_expected_head
+  `).get(target, pr.repo, pr.number, actor) as { callId: string, head: string, completedAt: string } | undefined
+  return row && /^[0-9a-f]{32}$/.test(row.callId) && SHA_PATTERN.test(row.head)
+    && Number.isFinite(Date.parse(row.completedAt)) ? row : null
+}
+
+// An unchanged incomplete PR is revisited when its datastore row changes,
+// with a bounded fallback if a head update was missed by the datastore.
+// Keep this in memory: it is only a read optimization, never admission proof.
+const incompleteHeadChecks = new Map<string, { callId: string, updatedAt: string, checkedAt: number, cap: number }>()
+const INCOMPLETE_HEAD_RECHECK_MS = 5 * 60_000
+
+function rememberIncompleteHeadCheck(key: string, callId: string, updatedAt: string, cap: number): void {
+  if (typeof updatedAt !== 'string' || !Number.isFinite(Date.parse(updatedAt))) return
+  if (incompleteHeadChecks.size >= 4096) incompleteHeadChecks.delete(incompleteHeadChecks.keys().next().value!)
+  incompleteHeadChecks.set(key, { callId, updatedAt, cap, checkedAt: Date.now() })
+}
+
+function incompleteReviewHeld(activity: ReviewActivityResult, head: string): boolean {
+  return activity.state !== 'OPEN' || activity.draft || activity.headSha !== head
+    || activity.activeChangeRequestAuthors.length > 0 || activity.reviewerPendingReviews > 0
+    || activity.reviewerLatestState === 'APPROVED' && activity.reviewerLatestCommit === head
+}
+
 function continuationModel(catalog: Catalog | null, identity: string): boolean {
   return !!catalog?.models.some(model => model.identity === identity)
 }
@@ -3456,6 +3491,13 @@ async function prepareReviewTarget(
   const checkTarget = `${target}:check`
   if (!isEnabled('review-new-prs') || behaviorAborted()) return null
   if (!behaviorRetryDue('review-new-prs', target) || !behaviorRetryDue('review-new-prs', checkTarget)) return null
+  const incomplete = incompleteInitialReview(target, pr, reviewer)
+  const checkKey = `${operationKey('review-new-prs')}:${target}`
+  const checked = incompleteHeadChecks.get(checkKey)
+  const cap = getReviewCap() ?? DEFAULT_PR_REVIEW_CAP
+  const checkAge = checked ? Date.now() - checked.checkedAt : -1
+  if (incomplete && checked?.callId === incomplete.callId && checked.updatedAt === pr.updated_at
+    && checked.cap === cap && checkAge >= 0 && checkAge < INCOMPLETE_HEAD_RECHECK_MS) return null
   const operationId = await claimEligiblePrOperation('review-new-prs', target)
   if (!operationId) {
     console.log(`[behaviors] review-new-prs deferred for ${key}: PR operation busy`)
@@ -3466,6 +3508,18 @@ async function prepareReviewTarget(
     target: `${pr.repo}#${pr.number}`, account: reviewer, phase: 'preparation' }
   try {
     return await withNoticeDiagnosticIdentity(identity, async () => {
+      // An unchanged incomplete review is not a new round. Check before
+      // preparing provider CLIs so a parked PR cannot consume a worker on
+      // every scheduler sweep.
+      if (incomplete) {
+        const head = await currentHeadSha(pr.repo, pr.number, reviewer, false)
+        if (head === incomplete.head || countReviewRounds(pr.repo, pr.number, head) >= cap
+          || incompleteReviewHeld(await checkReviewActivity(pr.repo, pr.number, reviewer, incomplete.completedAt), head)) {
+          rememberIncompleteHeadCheck(checkKey, incomplete.callId, pr.updated_at, cap)
+          return null
+        }
+      }
+      incompleteHeadChecks.delete(checkKey)
       if (await withNoticeDiagnosticIdentity({ ...identity, progress: { slot, primitive: 'head-sha', expectedHead: null } },
         () => packetBlocked('review-new-prs', pr.repo, pr.number, reviewer, undefined, false))) {
         if (!behaviorAborted()) clearBehaviorFailure('review-new-prs', checkTarget, reviewer)
@@ -3499,6 +3553,10 @@ async function prepareReviewTarget(
       }
       const expectedHead = await withNoticeDiagnosticIdentity({ ...identity, progress: { slot, primitive: 'head-sha', expectedHead: null } },
         () => currentHeadSha(pr.repo, pr.number, actor, false))
+      if (incomplete) {
+        const activity = await checkReviewActivity(pr.repo, pr.number, actor, incomplete.completedAt)
+        if (incompleteReviewHeld(activity, expectedHead)) return null
+      }
       if (countReviewRounds(pr.repo, pr.number, expectedHead) >= (getReviewCap() ?? DEFAULT_PR_REVIEW_CAP)) return null
       if (!isEnabled('review-new-prs') || behaviorAborted() || !prAccountsMatch(accounts) || !stillEligible('review-new-prs', pr, actor)) return null
       let changes: ChangesAddressedResult | null = null
@@ -3880,8 +3938,9 @@ async function tickReviewNewPrs(fresh = false): Promise<void> {
       )
       return slots.filter((slot) => {
         const target = reviewSlotTarget(key, slot)
-        if (slot === 'primary') return primaryFresh
-        return (admittedSlots.has(slot) && !hasSeen('review-new-prs', target)) || !!getFailedBehaviorLaunch('review-new-prs', target)
+        const incomplete = !!incompleteInitialReview(target, pr, configuredReviewer(pr.author))
+        if (slot === 'primary') return primaryFresh || incomplete
+        return (admittedSlots.has(slot) && (!hasSeen('review-new-prs', target) || incomplete)) || !!getFailedBehaviorLaunch('review-new-prs', target)
       }).map((slot) => [pr, key, slot] as const)
     })
     // Phase 1 — prepare every candidate without the behavior lock. Slow
@@ -3962,10 +4021,13 @@ async function tickReviewNewPrs(fresh = false): Promise<void> {
               if (primaryFresh) setMeta(panelKey, JSON.stringify(admitted))
             }
             const admittedSlots = new Set(admitted as ReviewerSlot[])
+            const incomplete = incompleteInitialReview(target, pr, bundle.actor)
+            const retryIncomplete = incomplete !== null && incomplete.head !== bundle.expectedHead
             const admittedNow = slot === 'primary'
-              ? primaryFresh
-              : (admittedSlots.has(slot) && !hasSeen('review-new-prs', target)) || !!getFailedBehaviorLaunch('review-new-prs', target)
+              ? primaryFresh || retryIncomplete
+              : (admittedSlots.has(slot) && (!hasSeen('review-new-prs', target) || retryIncomplete)) || !!getFailedBehaviorLaunch('review-new-prs', target)
             if (!admittedNow) { releaseLeases(null); continue }
+            if (retryIncomplete && bundle.changes?.hasChangeRequest) { releaseLeases(null); continue }
             // The panel may have changed while this target was prepared;
             // the prepared CLI environment belongs to the prepared model.
             // Resolved per target: claiming a probe re-trips its reviewer,
@@ -3999,7 +4061,20 @@ async function tickReviewNewPrs(fresh = false): Promise<void> {
             if (!claimReviewerTripProbe(bundle.model)) { releaseLeases(null); continue }
             // Atomic claim: exactly one caller succeeds for any given key
             // across all concurrent runtimes. Losers skip silently.
-            const claimId = claimSeenOwnedAs('review-new-prs', target, operationId)
+            const claimId = retryIncomplete ? db.transaction(() => {
+              // Preserve the prior result and its review-round accounting.
+              // The predicate prevents overwriting another run's ownership.
+              const moved = cachedStatement(db, `
+                UPDATE behavior_seen SET target = ?
+                WHERE key = 'review-new-prs' AND target = ? AND claim_id = ''
+                  AND launch_call_id = ? AND launch_head_sha = ? AND launch_outcome = 'incomplete'
+                  AND launch_error IS NULL AND launch_quarantine IS NULL
+              `).run(`${target}@incomplete:${incomplete.callId}`, target, incomplete.callId, incomplete.head)
+              if (moved.changes !== 1) return null
+              const owned = claimSeenOwnedAs('review-new-prs', target, operationId)
+              if (!owned) throw new Error('incomplete review changed during readmission')
+              return owned
+            })() : claimSeenOwnedAs('review-new-prs', target, operationId)
             if (!claimId) { releaseLeases(null); continue }
             ownedClaimId = claimId
             trackClaim('review-new-prs', target, claimId)
