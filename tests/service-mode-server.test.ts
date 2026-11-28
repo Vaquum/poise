@@ -59,6 +59,10 @@ if (args[0] === '--models') {
   else { const timer = setInterval(() => { if (!fs.existsSync(${JSON.stringify(join(root, 'hold-models'))})) { clearInterval(timer); models() } }, 20) }
 }
 else if (args[0] === '--wait') { const timer = setInterval(() => { if (fs.existsSync(args[1])) clearInterval(timer) }, 20) }
+else if (args[0] === '--reclaim-review-evidence') {
+  process.stdout.write(JSON.stringify({version: 1, dry_run: false, retired: 0, records: 0, bytes: 0, more: false,
+    clock_unavailable: false, clock_waiting: false, erase_pending: false, open_gap: null, retirement_gap: null}))
+}
 else if (args[0] === '--reclaim-native-resources') {
   fs.writeFileSync(${JSON.stringify(join(root, 'cleanup-started'))}, '')
   const timer = setInterval(() => {

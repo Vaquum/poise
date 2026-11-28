@@ -29,7 +29,7 @@ vi.mock('../server/settings', () => ({ getSettings: () => ({ me: 'author', agent
   BEHAVIOR_CHAIN_INTEGRITY_HOLD_KEY: 'behavior_chain_integrity_hold' }))
 vi.mock('../server/organizations', () => ({ organizationForRepository: (repo: string) => ({ login: repo.split('/')[0] }),
   organizationArgs: (_org: unknown, argv: string[]) => argv }))
-const { nativeChainOperations } = await import('../server/behavior-chain-native')
+const { nativeChainOperations, observeHeldReviewInputs } = await import('../server/behavior-chain-native')
 const { decideBehaviorChain, exhaustedApprovalConversationHold } = await import('../server/behavior-chain-decision')
 const { CallerReceiptStoreError } = await import('../server/service/caller-calls')
 const { spawnDetached } = await import('../server/process')
@@ -48,6 +48,122 @@ const chain: BehaviorChain = { id: 'example/repo#7', repository: 'example/repo',
   author: 'author', reviewer: 'reviewer', sequence: 1, held: null, waiting: null, resumedAfterSequence: 0,
   mergeSha: null, observation: null, invocations: [] }
 const reviewer = { slot: 'primary', model: 'fixture', recovery: 'fixture' }
+
+it('observes the exact held Caller and rejects stale or mismatched probe results', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const root = '1'.repeat(32), call = '2'.repeat(32), basis = '3'.repeat(64)
+  const held: ChainInvocation = { id: 'held', behavior: 'review-pr', basis: 'chain-basis', actor: 'reviewer',
+    model: 'fixture', slot: 'primary', reservation: null, admittedAt: Date.now(), admissionSequence: 1,
+    state: 'settled', callId: call, outcome: 'incomplete', request: { command: 'agent-interface', cwd: '/fixture', argv: [] },
+    evidence: { status: 'failed', action: 'not_started', outcome: 'incomplete', head_sha: null, error_code: 'review_continuation_held',
+      resources_settled_at: new Date().toISOString(), resource_ownership: { version: 1, roots: [], errors: [] },
+      artifact: { phase: 'reviewing', review_context: { head_sha: HEAD }, review_resume: { root_call: root, generation: 2, basis, slot: 'primary' } } } }
+  const pull = { number: 21, head: HEAD, state: 'open', merged: false, draft: false } as NonNullable<ChainObservation['pull']>
+  const current = { ...chain, invocations: [held] }
+  const proof = { root, last_call: call, generation: 2, basis, actor: 'reviewer', behavior: 'pr_review', repository: chain.repository,
+    number: '21', head: HEAD, model: 'fixture', slot: 'primary', source: 'poise:behavior-chain', changed: true,
+    old_input_sha: '4'.repeat(64), input_sha: '5'.repeat(64), basis_available: true }
+  mocks.runFile.mockResolvedValueOnce({ stdout: JSON.stringify(proof) })
+  const wake = vi.fn()
+  await expect(observeHeldReviewInputs(current, pull, undefined, wake)).resolves.toEqual([])
+  await vi.waitFor(() => expect(wake).toHaveBeenCalledTimes(1))
+  await expect(observeHeldReviewInputs(current, pull, undefined, wake)).resolves.toEqual([proof])
+  expect(mocks.runFile).toHaveBeenLastCalledWith('agent-interface', ['--probe-held-review', '--root', root, '--generation', '2'], expect.any(Object))
+  vi.setSystemTime(Date.now() + 10_001)
+  mocks.runFile.mockResolvedValueOnce({ stdout: JSON.stringify({ ...proof, generation: 3 }) })
+  await expect(observeHeldReviewInputs(current, pull, undefined, wake)).resolves.toEqual([])
+  await vi.waitFor(() => expect(wake).toHaveBeenCalledTimes(2))
+  await expect(observeHeldReviewInputs(current, pull, undefined, wake)).resolves.toEqual([])
+  vi.setSystemTime(Date.now() + 10_001)
+  mocks.runFile.mockResolvedValueOnce({ stdout: JSON.stringify({ ...proof, changed: false, input_sha: proof.old_input_sha }) })
+  await expect(observeHeldReviewInputs(current, pull, undefined, wake)).resolves.toEqual([])
+  await vi.waitFor(() => expect(wake).toHaveBeenCalledTimes(3))
+  await expect(observeHeldReviewInputs(current, pull, undefined, wake)).resolves.toEqual([])
+  await expect(observeHeldReviewInputs(current, { ...pull, head: 'b'.repeat(40) })).resolves.toEqual([])
+  vi.setSystemTime(Date.now() + 10_001)
+  const logging = await import('../server/logging')
+  const warning = vi.spyOn(logging, 'diagnostic').mockReturnValue('diagnostic-id')
+  mocks.runFile.mockResolvedValueOnce({ stdout: JSON.stringify({ ...proof, basis_available: false }) })
+  await expect(observeHeldReviewInputs(current, pull, undefined, wake)).resolves.toEqual([])
+  await vi.waitFor(() => expect(wake).toHaveBeenCalledTimes(4))
+  await expect(observeHeldReviewInputs(current, pull, undefined, wake)).resolves.toEqual([{ ...proof, basis_available: false }])
+  expect(warning).toHaveBeenCalledWith(expect.objectContaining({ operation: 'caller.review-evidence', level: 'warning',
+    message: expect.stringContaining('original review packet') }))
+  warning.mockRestore()
+})
+
+it('bounds background held-review reads without blocking the scheduler', async () => {
+  const { requestHeldReviewInput } = await import('../server/held-review-probe')
+  const pending: Array<() => void> = []
+  const wake = vi.fn()
+  mocks.runFile.mockReset()
+  mocks.runFile.mockImplementation((_command: string, args: string[]) => new Promise(resolve => {
+    const root = args[args.indexOf('--root') + 1]
+    const target = { root, last_call: root, generation: 1, basis: 'c'.repeat(64), actor: 'reviewer', slot: 'primary', model: 'fixture',
+      source: 'poise:behavior-chain', behavior: 'pr_review', repository: chain.repository, number: '21', head: HEAD }
+    pending.push(() => resolve({ stdout: JSON.stringify({ ...target, changed: false, basis_available: true,
+      old_input_sha: 'd'.repeat(64), input_sha: 'd'.repeat(64) }) }))
+  }))
+  for (let index = 0; index < 5; index++) {
+    const root = (index + 16).toString(16).padStart(32, '0')
+    expect(requestHeldReviewInput({ root, last_call: root, generation: 1, basis: 'c'.repeat(64), actor: 'reviewer', slot: 'primary',
+      model: 'fixture', source: 'poise:behavior-chain', behavior: 'pr_review', repository: chain.repository, number: '21', head: HEAD },
+    undefined, wake)).toEqual({ status: 'pending' })
+  }
+  expect(mocks.runFile).toHaveBeenCalledTimes(3)
+  pending.shift()!()
+  await vi.waitFor(() => expect(mocks.runFile).toHaveBeenCalledTimes(4))
+  while (pending.length) {
+    pending.shift()!()
+    await Promise.resolve()
+    await Promise.resolve()
+  }
+  await vi.waitFor(() => expect(wake).toHaveBeenCalledTimes(5))
+  mocks.runFile.mockReset()
+})
+
+it('wakes the chain after a changed held packet without waiting on GitHub during observation', async () => {
+  const root = '6'.repeat(32), call = '7'.repeat(32), basis = '8'.repeat(64)
+  const held: ChainInvocation = { id: 'held-review', behavior: 'review-pr', basis: chainBasis(['pr', HEAD, 'b'.repeat(64)]),
+    actor: 'reviewer', model: 'fixture', slot: 'primary', reservation: null, admittedAt: Date.now(), admissionSequence: 1,
+    state: 'settled', callId: call, outcome: 'incomplete', request: { command: 'agent-interface', cwd: '/fixture', argv: [] },
+    evidence: { status: 'failed', action: 'not_started', outcome: 'incomplete', head_sha: null, error_code: 'review_continuation_held',
+      error: 'cumulative review execution attempts exhausted', completedAt: Date.now(), resources_settled_at: new Date().toISOString(),
+      resource_ownership: { version: 1, roots: [], errors: [] }, artifact: { phase: 'reviewing', review_context: { head_sha: HEAD },
+        review_resume: { root_call: root, generation: 2, basis, slot: 'primary' } } } }
+  const current = { ...chain, invocations: [held] }
+  const proof = { root, last_call: call, generation: 2, basis, actor: 'reviewer', behavior: 'pr_review', repository: chain.repository,
+    number: '21', head: HEAD, model: 'fixture', slot: 'primary', source: 'poise:behavior-chain', changed: true,
+    old_input_sha: '4'.repeat(64), input_sha: '5'.repeat(64), basis_available: true }
+  let finishProbe!: () => void
+  mocks.runFile.mockImplementation(async (_command: string, args: string[]) => {
+    if (args[0] === '--probe-held-review') return new Promise(resolve => { finishProbe = () => resolve({ stdout: JSON.stringify(proof) }) })
+    const results: Record<string, unknown> = {
+      '--chain-seed': { repository: chain.repository, issue_number: 7, actor: 'author', branch: chain.branch,
+        issue: { title: 'Seed', body: '', state: 'open', labels: [] }, comments: [],
+        publication: { existing_pulls: [], pull_number: 21, head_sha: HEAD, head_invocation: null, state: 'open', merged: false, merge_sha: null } },
+      '--pull-action-state': { pull_number: 21, state: 'open', head_sha: HEAD, review_context: 'b'.repeat(64), merged: false,
+        queue_entry_id: null, queue_removals: [], my_reviews: [] },
+      '--pr-readiness': { head_sha: HEAD, draft: false, reviewer_approved_current_head: false,
+        unresolved_live_conversation_count: 0, unresolved_outdated_conversation_count: 0, green: false, blockers: ['reviewer_not_approved_current_head'] },
+      '--list-failing-ci': { head_sha: HEAD, pull_number: 21, failing: [], mergeable: true, mergeable_state: 'clean' },
+    }
+    if (!(args[0] in results)) throw new Error(`unexpected operation ${args[0]}`)
+    return { stdout: JSON.stringify(results[args[0]]) }
+  })
+  const wake = vi.fn()
+  const operations = actionOperations({ roster: async () => ({ issueReviewers: [], prReviewers: [reviewer], implementer: reviewer,
+    repairer: reviewer, approver: reviewer }), wake })
+  const first = await operations.observe(current)
+  expect(first.heldReviewInputs).toEqual([])
+  expect(typeof finishProbe).toBe('function')
+  finishProbe()
+  await vi.waitFor(() => expect(wake).toHaveBeenCalledTimes(1))
+  const refreshed = await operations.observe(current)
+  expect(refreshed.heldReviewInputs).toEqual([proof])
+  expect(decideBehaviorChain(current, refreshed, Date.now())).toMatchObject({ kind: 'invoke', behavior: 'review-pr',
+    reason: 'review inputs changed after the released budget hold' })
+})
 
 it('yields new native work throughout replacement recovery and rechecks after awaited preparation', async () => {
   const operations = actionOperations({ prepare: async () => { markReplacementPending(true); return {} } })

@@ -693,6 +693,56 @@ describe('maintenance schedule', () => {
   })
 })
 
+describe('review evidence retention', () => {
+  it('reports an interrupted review stream from the maintenance runtime', async () => {
+    const data = join(home, 'caller')
+    await mkdir(data, { recursive: true })
+    await writeFile(join(data, 'calls.sqlite3'), '')
+    const processes = await import('../server/process')
+    vi.spyOn(processes, 'runFile').mockResolvedValue({ stdout: JSON.stringify({ version: 1, dry_run: false,
+      retired: 0, records: 0, bytes: 0, more: false, clock_unavailable: false, clock_waiting: false,
+      erase_pending: false, retirement_gap: { root: 'b'.repeat(32), epoch: 2 },
+      open_gap: { root: 'a'.repeat(32), epoch: 1, coverage: 'incomplete' } }), stderr: '' })
+    const logging = await import('../server/logging')
+    const warning = vi.spyOn(logging, 'diagnostic').mockReturnValue('diagnostic-id')
+    try {
+      maintenance.startStorageMaintenanceRuntime()
+      await maintenance.stopStorageMaintenanceRuntime()
+      expect(warning).toHaveBeenCalledWith(expect.objectContaining({ level: 'warning', operation: 'caller.review-evidence',
+        message: `Review evidence is incomplete for Call ${'a'.repeat(32)}, basis 1.` }))
+      expect(warning).toHaveBeenCalledWith(expect.objectContaining({ level: 'warning', operation: 'caller.review-evidence-retention',
+        message: expect.stringContaining('safe retirement could not be proven') }))
+    } finally {
+      await maintenance.stopStorageMaintenanceRuntime()
+    }
+  })
+
+  it('runs Caller retention only for an available managed database and validates its report', async () => {
+    expect(await maintenance.expireReviewEvidence()).toBeNull()
+    vi.stubEnv('POISE_NATIVE_CONTROL', '{}')
+    const data = join(home, 'caller')
+    await mkdir(data, { recursive: true })
+    await writeFile(join(data, 'calls.sqlite3'), '')
+    const processes = await import('../server/process')
+    const run = vi.spyOn(processes, 'runFile').mockResolvedValue({
+      stdout: JSON.stringify({ version: 1, dry_run: false, retired: 1, records: 2, bytes: 512, more: true,
+        clock_unavailable: false, clock_waiting: false, erase_pending: false, open_gap: null, retirement_gap: null }), stderr: '',
+    })
+    expect(await maintenance.expireReviewEvidence()).toEqual({ retired: 1, records: 2, bytes: 512, more: true,
+      clockUnavailable: false, clockWaiting: false, erasePending: false, openGap: null, retirementGap: null })
+    expect(run).toHaveBeenCalledWith('agent-interface', ['--reclaim-review-evidence'], expect.any(Object))
+    run.mockResolvedValue({ stdout: JSON.stringify({ version: 1, dry_run: false, retired: 64, records: 0, bytes: 0, more: false,
+      clock_unavailable: false, clock_waiting: false, erase_pending: false, open_gap: null, retirement_gap: null }), stderr: '' })
+    expect((await maintenance.expireReviewEvidence())?.retired).toBe(64)
+    run.mockResolvedValue({ stdout: JSON.stringify({ version: 1, dry_run: false, retired: 65, records: 0, bytes: 0, more: false,
+      clock_unavailable: false, clock_waiting: false, erase_pending: false, open_gap: null, retirement_gap: null }), stderr: '' })
+    await expect(maintenance.expireReviewEvidence()).rejects.toThrow('invalid report')
+    run.mockResolvedValue({ stdout: JSON.stringify({ version: 1, dry_run: false, retired: 0, records: 0, bytes: 0, more: true,
+      clock_unavailable: false, clock_waiting: false, erase_pending: false, open_gap: null, retirement_gap: null }), stderr: '' })
+    await expect(maintenance.expireReviewEvidence()).rejects.toThrow('invalid report')
+  })
+})
+
 describe('disk pressure', () => {
   it('runs maintenance and alerts past the threshold, and resolves below the clear line', async () => {
     const alerts = await import('../server/alerts/store')

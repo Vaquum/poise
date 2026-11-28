@@ -216,6 +216,36 @@ describe('authoritative behavior journal', () => {
 })
 
 describe('completion-driven atomic behavior decisions', () => {
+  it.each(['review-pr', 'approve-pr'] as const)('immediately re-admits a released %s budget hold only for a verified changed packet', behavior => {
+    const { journal, chain } = setup(); const obs = observation(); pull(obs)
+    let current = reviewed(journal, chain, obs)
+    if (behavior === 'approve-pr') current = finish(journal, current, 'pr-review', 'review-pr', chainBasis(['pr', HEAD, CONTEXT]),
+      { status: 'completed', action: 'reviewed_clean', outcome: 'clean', review_id: 27, head_sha: HEAD })
+    const initial = decideBehaviorChain(current, obs, NOW)
+    if (initial.kind !== 'invoke' || initial.behavior !== behavior) throw new Error('expected review admission')
+    const root = 'a'.repeat(32), call = 'b'.repeat(32), basis = 'c'.repeat(64)
+    const link = { root_call: root, generation: 4, basis, slot: 'primary' }
+    current = record(journal, current, { type: 'invocation.admitted', invocation: invocation('held', behavior, initial.basis) })
+    current = record(journal, current, { type: 'invocation.settled', invocationId: 'held', callId: call,
+      outcome: 'incomplete', evidence: { status: 'failed', action: 'not_started', outcome: 'incomplete', head_sha: null,
+        review_id: null, receipts: null, error_code: 'review_continuation_held', error: 'cumulative review time allowance exhausted',
+        completedAt: NOW, resources_settled_at: new Date(NOW).toISOString(), resource_ownership: { version: 1, roots: [], errors: [] },
+        artifact: { phase: 'reviewing', review_resume: link } } })
+    const proof = { root, last_call: call, generation: 4, basis, actor: 'reviewer', slot: 'primary', model: REVIEWER.model,
+      behavior: behavior === 'review-pr' ? 'pr_review' as const : 'pr_approve' as const, source: 'poise:behavior-chain',
+      repository: chain.repository, number: '21', head: HEAD, changed: true, old_input_sha: 'd'.repeat(64), input_sha: 'e'.repeat(64), basis_available: true }
+    expect(decideBehaviorChain(current, obs, NOW)).toMatchObject({ kind: 'wait' })
+    for (const invalid of [{ ...proof, changed: false }, { ...proof, input_sha: proof.old_input_sha },
+      { ...proof, root: 'f'.repeat(32) }, { ...proof, slot: 'other' }, { ...proof, head: NEXT }, { ...proof, model: 'other' }]) {
+      expect(decideBehaviorChain(current, { ...obs, heldReviewInputs: [invalid] }, NOW)).toMatchObject({ kind: 'wait' })
+    }
+    expect(decideBehaviorChain(current, { ...obs, heldReviewInputs: [proof] }, NOW)).toMatchObject({ kind: 'invoke', behavior,
+      reason: 'review inputs changed after the released budget hold' })
+    const unsafe = structuredClone(current)
+    unsafe.invocations.at(-1)!.evidence!.review_id = 99
+    expect(decideBehaviorChain(unsafe, { ...obs, heldReviewInputs: [proof] }, NOW)).toMatchObject({ kind: 'wait' })
+  })
+
   it.each(['review-pr', 'approve-pr'] as const)('reuses a %s checkpoint after a preflight failure with no progress receipt', behavior => {
     const { journal, chain } = setup()
     const obs = observation()

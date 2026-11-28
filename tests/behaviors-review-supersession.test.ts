@@ -62,6 +62,37 @@ async function interruptReview(behavior: 'review-new-prs' | 'approve-prs' = 'rev
 }
 
 describe('verified replacement of a stale continuation', () => {
+  it.each(['review-new-prs', 'approve-prs'] as const)('only restarts a held %s when Caller observes changed inputs', async behavior => {
+    const { rejection, link, resumed } = await interruptReview(behavior)
+    try {
+      const held = { ...rejection, error: 'cumulative review execution attempts exhausted',
+        artifact: { phase: 'reviewing', review_resume: { ...link, generation: 8 } } }
+      fixture.agentLogs.push(held)
+      vi.setSystemTime(new Date(times.resumeEnded))
+      const previous = mocks.runFile.getMockImplementation()!
+      let changed = false
+      mocks.runFile.mockImplementation(async (command: string, args: string[], options?: { cwd?: string }) => {
+        if (command === 'agent-interface' && args[0] === '--probe-held-review') return { stdout: JSON.stringify({
+          root: link.root_call, last_call: held.id, generation: 8, basis: link.basis, actor: resumed.launchActor,
+          behavior: resumed.launchBehavior, repository: pr.repo, number: String(pr.number), head: HEAD_SHA, model,
+          slot: link.slot, source: resumed.launchSource, changed, old_input_sha: 'd'.repeat(64), input_sha: (changed ? 'e' : 'd').repeat(64), basis_available: true,
+        }), stderr: '' }
+        return previous(command, args, options)
+      })
+      const { behaviors } = await restartModules()
+      await behaviors.runEnabledBehaviorsOnce()
+      await behaviors.runEnabledBehaviorsOnce()
+      expect(mocks.spawnDetached).toHaveBeenCalledTimes(2)
+      changed = true
+      vi.setSystemTime(Date.now() + 10_001)
+      await resetLogCache()
+      await behaviors.runEnabledBehaviorsOnce()
+      await behaviors.runEnabledBehaviorsOnce()
+      expect(mocks.spawnDetached).toHaveBeenCalledTimes(3)
+      expect(mocks.spawnDetached.mock.lastCall![1]).toContain(behavior === 'review-new-prs' ? '--pr-review' : '--pr-approve')
+    } finally { vi.unstubAllEnvs() }
+  })
+
   it('restarts an already held review on the same commit and only then admits approval', async () => {
     const { behaviors, database, rejection, resumed } = await interruptReview()
     try {

@@ -1,6 +1,6 @@
 import { canCloseMergedReviewHold, chainBasis, ciRefreshBasis, reviewCanPassRepairHold, type BehaviorChain, type ChainBehavior, type ChainInvocation, type CiRefreshProof, type MergeReviewDecision } from './behavior-chain-store'
 import { resumeLink, validReviewResponse, type ReviewResponse } from './review-response'
-import { DEFAULT_PR_REVIEW_CAP, parseReviewCheckpoint, type ReviewCheckpoint } from './review-continuation'
+import { DEFAULT_PR_REVIEW_CAP, parseReviewCheckpoint, reviewContinuationNoWrite, type HeldReviewInputProbe, type ReviewCheckpoint } from './review-continuation'
 import { nativeResourcesPending, resourceReleaseProven } from './behavior-resource-receipt'
 import { matchingNativeActionReceipt } from './behavior-chain-action'
 import type { ProcessDiagnostic } from './process-diagnostic'
@@ -22,6 +22,7 @@ export interface ChainObservation extends Record<string, unknown> {
   repairer: ChainReviewer
   approver: ChainReviewer
   reviewCap?: number
+  heldReviewInputs?: HeldReviewInputProbe[]
   reviewsOutsideChain?: number
   publication: { pull_number: number | null, head_sha: string | null, head_invocation: string | null, state: string | null, merged: boolean, merge_sha: string | null }
   reviewPublication?: { callId: string, planSha?: string, complete: boolean, issueRevision: string,
@@ -411,7 +412,7 @@ function providerFailedBeforeWrite(invocation: ChainInvocation): boolean {
 }
 
 function propose(chain: BehaviorChain, behavior: ChainBehavior, basis: string, actor: string,
-  reviewer: ChainReviewer | null, reason: string, now: number): ChainDecision {
+  reviewer: ChainReviewer | null, reason: string, now: number, observation?: ChainObservation): ChainDecision {
   const history = settled(chain, behavior, basis, reviewer?.slot ?? null)
   const recent = [...history].reverse()
   const successful = recent.find(succeeded)
@@ -421,6 +422,19 @@ function propose(chain: BehaviorChain, behavior: ChainBehavior, basis: string, a
       || (item.actor === actor && (item.outcome === 'review_continuation_required' || item.evidence?.error_code === 'review_continuation_held')))
     : undefined
   if (latestReview?.evidence?.error_code === 'review_continuation_held' && resourceReleaseProven(latestReview.evidence, true)) {
+    const artifact = latestReview.evidence.artifact as Record<string, unknown> | null | undefined
+    const link = artifact?.review_resume as Record<string, unknown> | null | undefined
+    const changed = observation?.heldReviewInputs?.find(proof => proof.changed && proof.last_call === latestReview.callId
+      && proof.root === link?.root_call && proof.generation === link?.generation && proof.basis === link?.basis
+      && proof.actor === actor && proof.slot === reviewer?.slot && proof.model === latestReview.model && proof.model === reviewer?.model
+      && proof.behavior === (behavior === 'review-pr' ? 'pr_review' : 'pr_approve') && proof.source === 'poise:behavior-chain'
+      && proof.repository === chain.repository && proof.number === String(observation.pull?.number) && proof.head === observation.pull?.head
+      && proof.old_input_sha !== proof.input_sha && /^[a-f0-9]{64}$/.test(proof.old_input_sha) && /^[a-f0-9]{64}$/.test(proof.input_sha))
+    if (changed && reviewContinuationNoWrite({ behavior: changed.behavior, status: latestReview.evidence.status,
+      action: latestReview.evidence.action, outcome: latestReview.evidence.outcome, head_sha: latestReview.evidence.head_sha,
+      review_id: latestReview.evidence.review_id, receipts: latestReview.evidence.receipts, artifact })) {
+      return { kind: 'invoke', behavior, basis, actor, reviewer, reason: 'review inputs changed after the released budget hold' }
+    }
     return { kind: 'wait', reason: `${latestReview.evidence.error}; inspect review Call ${latestReview.callId} before changing the review input` }
   }
   if (behavior === 'repair-pr' && chain.repairRecovery) {
@@ -464,7 +478,7 @@ function propose(chain: BehaviorChain, behavior: ChainBehavior, basis: string, a
 }
 
 function proposeApproval(chain: BehaviorChain, observation: ChainObservation, basis: string, reason: string, now: number): ChainDecision {
-  const decision = propose(chain, 'approve-pr', basis, chain.reviewer, observation.approver, reason, now)
+  const decision = propose(chain, 'approve-pr', basis, chain.reviewer, observation.approver, reason, now, observation)
   if (decision.kind !== 'invoke') return decision
   const pull = observation.pull!
   for (let index = chain.invocations.length - 1; index >= 0; index--) {
@@ -580,7 +594,7 @@ function nextPrReview(chain: BehaviorChain, observation: ChainObservation, pull:
       if (completedChainReviewRounds(chain, reviewedHeadBasis, observation.reviewsOutsideChain) >= cap) {
         return { kind: 'wait', reason: `All ${cap} PR review rounds are complete; the current head needs a maintainer review` }
       }
-      return propose(chain, 'review-pr', reviewedHeadBasis, chain.reviewer, reviewer, 'review the actual current pull-request head', now)
+      return propose(chain, 'review-pr', reviewedHeadBasis, chain.reviewer, reviewer, 'review the actual current pull-request head', now, observation)
     }
   }
   return null

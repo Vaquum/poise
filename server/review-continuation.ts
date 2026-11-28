@@ -23,6 +23,12 @@ export interface ReviewCheckpoint {
 const callId = /^[a-f0-9]{32}$/
 const digest = /^[a-f0-9]{64}$/
 
+export interface HeldReviewInputProbe {
+  root: string, last_call: string, generation: number, actor: string, behavior: 'pr_review' | 'pr_approve',
+  repository: string, number: string, head: string, model: string, slot: string, source: string, basis: string,
+  changed: boolean, old_input_sha: string, input_sha: string, basis_available: boolean
+}
+
 /** A compact per-Call snapshot. The mutable root and the retained source
  * evidence remain Caller-owned. */
 export function parseReviewCheckpoint(artifact: Record<string, unknown> | null | undefined): ReviewCheckpoint | null {

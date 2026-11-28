@@ -748,6 +748,72 @@ interface NativeCleanupReport { examined: number, released: string[], held: { ca
 let nativeCleanupPending: Promise<NativeCleanupReport | null> | null = null
 let resourceRecovery: BehaviorResourceRecovery | undefined
 
+/** Caller owns review-evidence retention and its bounded database transaction. */
+type ReviewEvidenceGap = { root: string, epoch: number, coverage: 'unavailable' | 'incomplete' | 'native_stream_unverified' }
+type ReviewRetirementGap = { root: string, epoch: number }
+export async function expireReviewEvidence(): Promise<{ retired: number, records: number, bytes: number, more: boolean, clockUnavailable: boolean, clockWaiting: boolean, erasePending: boolean, openGap: ReviewEvidenceGap | null, retirementGap: ReviewRetirementGap | null } | null> {
+  if (!callerDatabase(process.env.AGENT_INTERFACE_DATA_DIR || join(agentInterfaceCwd(), 'data'), existsSync)) return null
+  const { stdout } = await runFile('agent-interface', ['--reclaim-review-evidence'],
+    { cwd: agentInterfaceCwd(), timeoutMs: 15_000, maxOutputBytes: 4096 })
+  const value: unknown = JSON.parse(stdout)
+  if (!value || typeof value !== 'object' || !('version' in value) || value.version !== 1
+    || !('dry_run' in value) || value.dry_run !== false
+    || !('retired' in value) || !Number.isSafeInteger(value.retired) || Number(value.retired) < 0 || Number(value.retired) > 64
+    || !('records' in value) || !Number.isSafeInteger(value.records) || Number(value.records) < 0 || Number(value.records) > 64
+    || !('bytes' in value) || !Number.isSafeInteger(value.bytes) || Number(value.bytes) < 0 || Number(value.bytes) > 33_000_000
+    || !('clock_unavailable' in value) || typeof value.clock_unavailable !== 'boolean'
+    || !('clock_waiting' in value) || typeof value.clock_waiting !== 'boolean'
+    || !('erase_pending' in value) || typeof value.erase_pending !== 'boolean'
+    || !('open_gap' in value) || value.open_gap !== null && (!value.open_gap || typeof value.open_gap !== 'object'
+      || !('root' in value.open_gap) || typeof value.open_gap.root !== 'string' || !/^[a-f0-9]{32}$/.test(value.open_gap.root)
+      || !('epoch' in value.open_gap) || !Number.isSafeInteger(value.open_gap.epoch) || Number(value.open_gap.epoch) < 0
+      || !('coverage' in value.open_gap) || !['unavailable', 'incomplete', 'native_stream_unverified'].includes(String(value.open_gap.coverage)))
+    || !('retirement_gap' in value) || value.retirement_gap !== null && (!value.retirement_gap || typeof value.retirement_gap !== 'object'
+      || !('root' in value.retirement_gap) || typeof value.retirement_gap.root !== 'string' || !/^[a-f0-9]{32}$/.test(value.retirement_gap.root)
+      || !('epoch' in value.retirement_gap) || !Number.isSafeInteger(value.retirement_gap.epoch) || Number(value.retirement_gap.epoch) < 0)
+    || !('more' in value) || typeof value.more !== 'boolean' || value.more && value.records === 0) {
+    throw new Error('Caller review evidence cleanup returned an invalid report')
+  }
+  return { retired: Number(value.retired), records: Number(value.records), bytes: Number(value.bytes), more: value.more,
+    clockUnavailable: value.clock_unavailable, clockWaiting: value.clock_waiting, erasePending: value.erase_pending,
+    openGap: value.open_gap as ReviewEvidenceGap | null, retirementGap: value.retirement_gap as ReviewRetirementGap | null }
+}
+
+let reviewEvidenceClockIssue: string | null = null
+let reviewEvidenceErasePending = false
+let reviewEvidenceOpenGap: string | null = null
+let reviewEvidenceRetirementGap: string | null = null
+
+function reportReviewEvidenceClock(report: Awaited<ReturnType<typeof expireReviewEvidence>>): void {
+  const retirement = report?.retirementGap ?? null
+  const retirementKey = retirement ? `${retirement.root}:${retirement.epoch}` : null
+  if (retirementKey && retirementKey !== reviewEvidenceRetirementGap) {
+    const message = `Review evidence for Call ${retirement!.root}, basis ${retirement!.epoch}, remains retained because safe retirement could not be proven.`
+    if (!diagnostic({ level: 'warning', operation: 'caller.review-evidence-retention', message })) console.warn(`[storage] ${message}`)
+  }
+  reviewEvidenceRetirementGap = retirementKey
+  const gap = report?.openGap ?? null
+  const gapKey = gap ? `${gap.root}:${gap.epoch}:${gap.coverage}` : null
+  if (gapKey && gapKey !== reviewEvidenceOpenGap) {
+    const message = `Review evidence is ${gap!.coverage} for Call ${gap!.root}, basis ${gap!.epoch}.`
+    if (!diagnostic({ level: 'warning', operation: 'caller.review-evidence', message })) console.warn(`[storage] ${message}`)
+  }
+  reviewEvidenceOpenGap = gapKey
+  const erasePending = report?.erasePending ?? false
+  if (erasePending && !reviewEvidenceErasePending) {
+    const message = 'Expired review evidence awaits database access before physical cleanup.'
+    if (!diagnostic({ level: 'warning', operation: 'caller.review-evidence-retention', message })) console.warn(`[storage] ${message}`)
+  }
+  reviewEvidenceErasePending = erasePending
+  const issue = report?.clockUnavailable ? 'Review evidence expiration is held because its elapsed-time proof is unavailable.'
+    : report?.clockWaiting ? 'Review evidence expiration is waiting for the full 72-hour elapsed-time proof.' : null
+  if (issue === reviewEvidenceClockIssue) return
+  reviewEvidenceClockIssue = issue
+  if (issue && !diagnostic({ level: 'warning', operation: 'caller.review-evidence-retention', message: issue })) {
+    console.warn(`[storage] ${issue}`)
+  }
+}
+
 async function nativeCleanup(dryRun = false): Promise<NativeCleanupReport | null> {
   const perform = async (): Promise<NativeCleanupReport | null> => {
     if (!process.env.POISE_NATIVE_CONTROL) return null
@@ -1094,6 +1160,8 @@ export function startStorageMaintenanceRuntime(): void {
     pressurePass = (async () => {
       try { await nativeCleanup() }
       catch (error) { console.error('[storage] native cleanup failed:', error) }
+      try { reportReviewEvidenceClock(await expireReviewEvidence()) }
+      catch (error) { console.error('[storage] review evidence retention failed:', error) }
       return checkWorkspacePressure()
     })().finally(() => { pressurePass = null; finished() })
   }

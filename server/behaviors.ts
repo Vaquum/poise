@@ -16,6 +16,7 @@ import { invalidateNativeCleanup, nativeCleanupSupport, nativeReviewContinuation
 import { callReviewResponse } from './review-response'
 import { reviewClearanceConfigured, runReviewClearance } from './review-clearance'
 import { DEFAULT_PR_REVIEW_CAP, reviewRoundArgs, reviewContinuationArgs, reviewContinuationCode, reviewContinuationNoWrite, yieldedFinalization, yieldedReview, type ReviewCheckpoint } from './review-continuation'
+import { requestHeldReviewInput } from './held-review-probe'
 import { chainBasis, type ChainBehavior } from './behavior-chain-store'
 import { addReviewBasis } from './behavior-chain-review-basis'
 import { prepareModelClis } from './provider-clis'
@@ -4516,6 +4517,41 @@ function budgetExhaustedProvenNoAction(call: LogEntry): boolean {
 
 // Caller receipts survive released slot/context claims and provider recovery.
 // Count actual, unambiguous automatic calls, never trips or repeated reads.
+const heldReviewProbeFailures = new Map<string, string>()
+
+function isHeldReviewBudget(call: LogEntry): boolean {
+  return call.error_code === 'review_continuation_held' && (call.error.startsWith('cumulative review time allowance exhausted')
+    || call.error.startsWith('cumulative review execution attempts exhausted')
+    || call.error === 'cumulative retained review storage allowance exhausted')
+}
+
+async function heldReviewInputChanged(call: LogEntry, repo: string, number: number, actor: string, source: string, head: string): Promise<boolean> {
+  const link = call.artifact?.review_resume as Record<string, unknown> | undefined
+  if (typeof link?.root_call !== 'string' || typeof link.basis !== 'string' || typeof link.slot !== 'string'
+    || !Number.isSafeInteger(link.generation) || !call.model || call.behavior !== 'pr_review' && call.behavior !== 'pr_approve') return false
+  try {
+    const result = requestHeldReviewInput({ root: link.root_call, generation: Number(link.generation), basis: link.basis,
+      last_call: call.id, actor, behavior: call.behavior, repository: repo, number: String(number), head, model: call.model,
+      slot: link.slot, source }, { priority: call.behavior === 'pr_review' ? getSetting('review-new-prs') : 'p2',
+      note: noteArgs(call.behavior === 'pr_review' ? 'review-new-prs' : 'approve-prs')[1] ?? '', scope: '',
+      cap: getReviewCap() ?? DEFAULT_PR_REVIEW_CAP,
+      round: Math.min(countReviewRounds(repo, number, call.behavior === 'pr_review' ? head : undefined) + 1,
+        getReviewCap() ?? DEFAULT_PR_REVIEW_CAP) }, () => { checkSlotRetryPending = true; onCheckSlotReleased() })
+    if (result.status === 'pending') return false
+    if (result.status === 'error') throw result.error
+    heldReviewProbeFailures.delete(call.id)
+    return result.proof.changed
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (heldReviewProbeFailures.get(call.id) !== message) {
+      if (heldReviewProbeFailures.size >= 256) heldReviewProbeFailures.delete(heldReviewProbeFailures.keys().next().value!)
+      heldReviewProbeFailures.set(call.id, message)
+      diagnosticFailure('caller.review-input-probe', error, { callId: call.id }, { level: 'warning' })
+    }
+    return false
+  }
+}
+
 function prReviewRetryState(
   snapshot: AgentLogSnapshot, behavior: 'review-new-prs' | 'approve-prs', repo: string, number: number,
   head: string, actor: string, model: string, target: string,
@@ -4922,11 +4958,19 @@ async function releaseFailedBehaviorIfNoAction(
   if (prReviewRetryState(snapshot, behavior, repo, number, failed.launchExpectedHead,
     failed.launchActor, configuredModel ?? call.model, target).stopped
     && (observedHead = await currentHead()) === failed.launchExpectedHead) return false
-  if (boundedReviewFailure(call) && !budgetExhaustedProvenNoAction(call)
+  if (boundedReviewFailure(call) && !isHeldReviewBudget(call) && !budgetExhaustedProvenNoAction(call)
     && (configuredModel == null || call.model === configuredModel)
     && (observedHead = await currentHead()) === failed.launchExpectedHead) return false
   if (call.error_code === 'review_continuation_held' && reviewContinuationNoWrite(call)
     && resourceReleaseProven({ ...call, completedAt: Date.parse(call.completed_at ?? '') }, true)) {
+    if (isHeldReviewBudget(call) && call.model === configuredModel) {
+      if (await currentHead() !== failed.launchExpectedHead) {
+        return releaseFailedBehaviorLaunch(behavior, target, failed.launchCallId, failed.launchExpectedHead)
+      }
+      if (!await heldReviewInputChanged(call, repo, number, failed.launchActor, failed.launchSource, failed.launchExpectedHead)) {
+        return false
+      }
+    }
     return releaseFailedBehaviorLaunch(behavior, target, failed.launchCallId, failed.launchExpectedHead)
   }
   const blockedPacket = call.action === 'not_started'
@@ -5209,7 +5253,7 @@ async function dismissedApprovalHeld(pr: DatastorePr, head: string, model: strin
   const snapshot = await readBehaviorLogSnapshot()
   if (prReviewRetryState(snapshot, 'approve-prs', pr.repo, pr.number, head,
     configuredReviewer(pr.author), model, '').stopped) return true
-  return failed.some((claim) => {
+  for (const claim of failed) {
     const call = snapshot.entries.find((row) => row.id === claim.launchCallId)
     if (claim.launchQuarantine || !call || !unambiguousAgentCall(snapshot, call)
       || logQuarantine(snapshot, claimLogIdentity(claim), true)
@@ -5221,13 +5265,19 @@ async function dismissedApprovalHeld(pr: DatastorePr, head: string, model: strin
       || call.source !== claim.launchSource || call.correlation_id !== claim.launchCorrelationId
       || call.expected_head !== head || !Number.isFinite(Date.parse(claim.launchRequestedAt))
       || !Number.isFinite(Date.parse(agentCallStartedAt(call)))
-      || Date.parse(agentCallStartedAt(call)) < Date.parse(claim.launchRequestedAt)
-      || (!budgetExhaustedProvenNoAction(call)
+      || Date.parse(agentCallStartedAt(call)) < Date.parse(claim.launchRequestedAt)) return true
+    if (isHeldReviewBudget(call) && call.model === model && reviewContinuationNoWrite(call)
+      && resourceReleaseProven({ ...call, completedAt: Date.parse(call.completed_at ?? '') }, true)) {
+      if (!await heldReviewInputChanged(call, pr.repo, pr.number, claim.launchActor, claim.launchSource, head)) return true
+      continue
+    }
+    if ((!budgetExhaustedProvenNoAction(call)
         && (call.action !== 'not_started' || call.outcome !== 'preflight_failed'))
       || call.head_sha !== null || call.review_id != null || call.receipts != null || call.review_comments != null) return true
-    return boundedReviewFailure(call) && !budgetExhaustedProvenNoAction(call) && call.model === model
-      || !behaviorRetryDue('approve-prs', claim.target)
-  })
+    if (boundedReviewFailure(call) && !budgetExhaustedProvenNoAction(call) && call.model === model
+      || !behaviorRetryDue('approve-prs', claim.target)) return true
+  }
+  return false
 }
 
 async function fireApprove(
