@@ -593,10 +593,13 @@ class TestReviewContinuation(TestCase):
 
     def test_each_material_basis_uses_a_fresh_codex_conversation(self):
         original = packet()
-        edited = json.loads(json.dumps(original))
-        edited["pull"]["body"] = "New verification evidence."
-        revised = json.loads(json.dumps(edited))
-        revised["linked_issues"] = [{"number": 19, "title": "New issue", "body": "Context"}]
+        bases = [original]
+        for index in range(1, 54):
+            updated = json.loads(json.dumps(bases[-1]))
+            updated["pull"]["body"] = f"New verification evidence {index}."
+            if index == 1:
+                updated["linked_issues"] = [{"number": 19, "title": "New issue", "body": "Context"}]
+            bases.append(updated)
         conversations = []
 
         def run_codex(command, *, input, **kwargs):
@@ -610,13 +613,11 @@ class TestReviewContinuation(TestCase):
         with self.call(original, units_per_call=6), \
                 patch.object(structured_review, "ReviewWatch", return_value=nullcontext(watch)), \
                 patch.object(structured_review, "codex_environment", return_value={}), \
-                patch.object(atoms, "packet", side_effect=[json.dumps(edited), json.dumps(revised), json.dumps(revised)]):
+                patch.object(atoms, "packet", side_effect=[json.dumps(value) for value in [*bases[1:], bases[-1]]]):
             self.run_review(original, structured_review.ask_codex)
-        self.assertEqual(len(conversations), 6)
-        self.assertEqual(conversations[0], conversations[1])
-        self.assertEqual(conversations[2], conversations[3])
-        self.assertEqual(conversations[4], conversations[5])
-        self.assertEqual(len(set(conversations)), 3)
+        self.assertEqual(len(conversations), 108)
+        self.assertTrue(all(conversations[index] == conversations[index + 1] for index in range(0, 108, 2)))
+        self.assertEqual(len(set(conversations)), 54)
         self.assertEqual(len(self.posts), 1)
 
     def test_review_restarts_immediately_for_repeated_material_changes(self):
