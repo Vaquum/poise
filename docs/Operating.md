@@ -1147,18 +1147,18 @@ drain, one Chat turn holds the drain at most 30 minutes: past that the workspace
 with a notice in its transcript, naming the update, and the agent keeps its
 context for the next prompt. After a fresh admitted drain confirms the workspace
 is idle, the gateway recreates it on the new image with the same home volume.
-A terminal cleanup failure can carry across replacement once Caller has
-recorded that the original process namespace is empty. The original Call,
-disk and reservation stay held. The gateway logs the retained cleanup with
-`workspace.upgrade.cleanup-retained` after all live work has finished.
+A terminal cleanup failure can carry across replacement when Caller recorded
+process settlement or the Call's registered boot ID differs from the current
+workspace boot ID. The original Call, disk and reservation stay held. The
+gateway logs `workspace.upgrade.cleanup-retained` after all live work finishes.
 With retained cleanup, the workspace lets Chat turns finish and the gateway
 defers replacement if they are still active at its deadline.
 Past the replacement attempt budget, the gateway still requires fresh
 cooperative settlement of Chat turns, native Calls, Caller processes and
 background operations, including launches before Call registration. Elapsed
 time never permits cutting an unsettled writer.
-Cleanup without that process proof, unreadable cleanup records and unconfirmed
-drains defer replacement and release the drain (`workspace.upgrade.aborted`,
+Other cleanup holds, unreadable cleanup records and unconfirmed drains
+defer replacement and release the drain (`workspace.upgrade.aborted`,
 `workspace.upgrade.native-pending`). An older workspace can still upgrade
 when it reports cooperative idle. When a hold blocks replacement, the gateway
 logs the Call and its available reason and retries resume while health still
