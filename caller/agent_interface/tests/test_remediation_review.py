@@ -73,10 +73,11 @@ def test_remediation_review_submission(tmp_path, monkeypatch, model, action, sco
     command = ["github-interface", flags[action], "#22"]
     if comments:
         command += ["--comments-json", json.dumps(comments)]
-    command += ["--assessment-json", json.dumps(assessment), "--expected-head", HEAD, "--token-user", "reviewer"]
+    command += ["--assessment-json", json.dumps(assessment), "--expected-head", HEAD, "--token-user", "reviewer", "--repository", "acme/repo"]
 
     def submit(argv, **kwargs):
         assert argv[0:3] == command[0:3]
+        assert argv[argv.index("--repository") + 1] == "acme/repo"
         payload = {"repository": "acme/repo", "pr": "22", "expected_head": HEAD, "token_user": "reviewer",
                    "assessment": json.loads(argv[argv.index("--assessment-json") + 1]),
                    "comments": json.loads(argv[argv.index("--comments-json") + 1]) if "--comments-json" in argv else []}
