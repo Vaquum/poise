@@ -219,11 +219,10 @@ export class BehaviorLedgerObserver {
     }
   }
 
-  private lose(count: number, reason: 'queue_saturated' | 'capture_oversized' | 'invalid_capture' | 'capture_rejected' | 'worker_failed' | 'shutdown_timeout', rejection: string | null = null): void {
+  private lose(count: number, reason: 'queue_saturated' | 'capture_oversized' | 'invalid_capture' | 'capture_rejected' | 'worker_failed' | 'shutdown_timeout', rejection: string | null = null, active = this.active): void {
     if (!count) return
     if (!this.unreportedLoss || this.lossReason !== reason) {
       const oldest = this.oldestCaptureAt()
-      const active = this.active
       const context = { reason, count, rejection, pending: this.captures, queuedBytes: this.captureBytes,
         queueAgeMs: oldest === Infinity ? null : Math.max(0, Date.now() - oldest),
         captureLimit: this.options.captureLimit ?? 1_000, captureBytes: this.options.captureBytes ?? 2 * 1024 * 1024,
@@ -346,7 +345,7 @@ export class BehaviorLedgerObserver {
         if (capture.observation?.type === 'loss') {
           if (message.status < 400) this.unreportedLoss = Math.max(0, this.unreportedLoss - capture.observation.count)
           else { this.fail(); return }
-        } else if (message.status >= 400) this.lose(1, this.stopTimedOut ? 'shutdown_timeout' : 'capture_rejected', message.body.error ?? null)
+        } else if (message.status >= 400) this.lose(1, this.stopTimedOut ? 'shutdown_timeout' : 'capture_rejected', message.body.error ?? null, job)
       }
     }
     if (job.operation === 'read') this.reads--
@@ -408,10 +407,11 @@ export class BehaviorLedgerObserver {
     clearTimeout(this.retryTimer)
     this.retryTimer = undefined
     const worker = this.worker
+    const active = this.active
     const jobs = [...(this.active ? this.active.batch ?? [this.active] : []), ...this.queue]
     this.active = null
     this.queue = []
-    this.lose(jobs.filter((job) => job.operation === 'capture' && job.observation?.type !== 'loss').length, 'worker_failed')
+    this.lose(jobs.filter((job) => job.operation === 'capture' && job.observation?.type !== 'loss').length, 'worker_failed', null, active)
     this.captures = 0
     this.captureBytes = 0
     this.admitted.clear()

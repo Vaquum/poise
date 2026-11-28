@@ -644,6 +644,17 @@ describe('bounded behavior ledger transport', () => {
     }
   })
 
+  it('retains the in-flight operation when the worker fails', async () => {
+    const diagnostic = vi.spyOn(logging, 'diagnostic')
+    const observer = await fixture(`
+      port.postMessage({ready:true,health,pending:[]});
+      port.on('message', request => { if(request.operation==='capture') throw new Error('fixture worker failure'); });`)
+    observer.capture(admission)
+    await vi.waitFor(() => expect(diagnostic).toHaveBeenCalledWith(expect.objectContaining({ operation: 'behavior-ledger.capture_loss',
+      context: expect.objectContaining({ reason: 'worker_failed', workerReady: false, workerFailed: true,
+        workerOperation: 'capture', workerCaptureType: 'admit', workerElapsedMs: expect.any(Number) }) })))
+  })
+
   it('retains worker evidence for the observed 1,013-capture, 22,995-ms backlog', async () => {
     const diagnostic = vi.spyOn(logging, 'diagnostic')
     const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
