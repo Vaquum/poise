@@ -114,6 +114,32 @@ def test_maintenance_retires_and_expires_a_settled_idle_review(database):
         assert len(evidence["inputs"][0]["sha256"]) == 64
 
 
+@pytest.mark.parametrize("case", ["proven", "same_head", "uncertain", "receipt", "unsettled"])
+def test_superseded_head_evidence_retires_only_with_no_write_proof(database, case):
+    expected, observed = "d" * 40, "e" * 40
+    artifact = {"phase": "reviewing", "review_context": {"head_sha": expected},
+                "review_resume": {"root_call": ROOT, "basis": BASIS, "generation": 1},
+                "review_progress": {"basis": BASIS, "supersessions": 0, "phase": "analyzing", "owner": ROOT,
+                                    "last_call": ROOT, "generation": 1}}
+    if case == "same_head":
+        observed = expected
+    if case == "uncertain":
+        artifact["github_failure"] = {"submission": "uncertain"}
+    review_id = "123" if case == "receipt" else None
+    settled = None if case == "unsettled" else 1
+    ownership = {"version": 1, "roots": [], "errors": []}
+    with sqlite3.connect(database) as conn:
+        record(conn)
+        conn.execute("insert into calls(id,status,actor,behavior,repo,pr_id,expected_head,head_sha,action,outcome,review_id,artifact,resource_ownership,resources_settled_at) "
+                     "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (ROOT, "superseded", "reviewer", "pr_review", "o/r", "12", expected,
+                     observed, None, "superseded", review_id, json.dumps(artifact), json.dumps(ownership), settled))
+        assert review_evidence.retire_idle(conn, now=100, clock=("boot", 10)) == (1 if case == "proven" else 0)
+        review_evidence.expire(conn, now=100 + review_evidence.RETENTION_SECONDS,
+                               clock=("boot", 10 + review_evidence.RETENTION_SECONDS))
+        retained = review_evidence.read(conn, ROOT, 0)["inputs"][0]["input"]
+        assert retained == (None if case == "proven" else snapshot())
+
+
 def test_exact_inputs_are_idempotent_and_conflicting_writes_are_rejected(database):
     with sqlite3.connect(database) as conn:
         assert record(conn) == record(conn)

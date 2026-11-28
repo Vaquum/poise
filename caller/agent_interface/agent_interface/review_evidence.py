@@ -186,7 +186,7 @@ def pending_gap(conn) -> dict | None:
                         "join calls l on l.id=json_extract(case when json_valid(r.artifact) then r.artifact else '{}' end, "
                         "'$.review_progress.last_call') where e.superseded_at is null and "
                         "(e.retired_at is null or e.retirement_kind='idle') "
-                        "and l.status in ('failed','completed','stopped','interrupted') "
+                        "and l.status in ('failed','completed','stopped','interrupted','superseded') "
                         "and exists(select 1 from review_evidence_inputs i where i.root=e.root and i.epoch=e.epoch and i.kind!='basis') "
                         "and ((select kind from review_evidence_inputs i where i.root=e.root and i.epoch=e.epoch "
                         "order by sequence desc limit 1) != 'response' "
@@ -338,17 +338,17 @@ def retire_idle(conn, *, now: float, clock: tuple[str | None, float | None] | No
         boot, elapsed = None, None
     logical = advance_clock(conn, (boot, elapsed), dry_run=dry_run)
     rows = conn.execute("select e.root,e.epoch,e.basis,r.actor,r.behavior,r.repo,r.pr_id,r.artifact, "
-                        "l.id,l.actor,l.behavior,l.repo,l.pr_id,l.status,l.action,l.outcome,l.head_sha,l.review_id, "
+                        "l.id,l.actor,l.behavior,l.repo,l.pr_id,l.status,l.action,l.outcome,l.head_sha,l.expected_head,l.review_id, "
                         "l.receipts,l.review_comments,l.artifact,l.resource_ownership,l.resources_settled_at "
                         "from review_evidence_epochs e join calls r on r.id=e.root join calls l on "
                         "l.id=json_extract(case when json_valid(r.artifact) then r.artifact else '{}' end, "
                         "'$.review_progress.last_call') where e.superseded_at is null and e.retired_at is null "
-                        "and l.status in ('failed','stopped','interrupted') and l.resources_settled_at is not null "
+                        "and l.status in ('failed','stopped','interrupted','superseded') and l.resources_settled_at is not null "
                         "order by coalesce(e.retirement_checked,0),e.rowid limit 64").fetchall()
     retired = 0
     for row in rows:
         (root, epoch, basis, actor, behavior, repo, number, original_raw, call, last_actor, last_behavior,
-         last_repo, last_number, status, action, outcome, head, review_id, receipts, comments, last_raw,
+         last_repo, last_number, status, action, outcome, head, expected, review_id, receipts, comments, last_raw,
          ownership, settled) = row
         if not dry_run:
             conn.execute("update review_evidence_epochs set retirement_checked=? where root=? and epoch=?", (now, root, epoch))
@@ -356,12 +356,18 @@ def retire_idle(conn, *, now: float, clock: tuple[str | None, float | None] | No
             saved = json.loads(original_raw or "{}").get("review_progress", {})
             last = json.loads(last_raw or "{}")
             link = last.get("review_resume") or {}
+            failed_without_write = (status in {"failed", "stopped", "interrupted"} and action == "not_started"
+                                    and outcome in {"continuation_required", "incomplete", "preflight_failed"} and head is None)
+            newer_head_without_write = (status == "superseded" and action is None and outcome == "superseded"
+                                       and isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{40}", expected)
+                                       and isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head)
+                                       and head != expected and (last.get("review_context") or {}).get("head_sha") == expected)
             safe = (behavior in {"pr_review", "pr_approve"} and (actor, behavior, repo, number) ==
                     (last_actor, last_behavior, last_repo, last_number)
-                    and status in {"failed", "stopped", "interrupted"} and action == "not_started"
-                    and outcome in {"continuation_required", "incomplete", "preflight_failed"}
-                    and all(value is None for value in (head, review_id, receipts, comments))
+                    and (failed_without_write or newer_head_without_write)
+                    and all(value is None for value in (review_id, receipts, comments))
                     and last.get("phase") == "reviewing" and last.get("review_response") is None
+                    and (last.get("github_failure") or {}).get("submission") != "uncertain"
                     and saved.get("basis") == basis and saved.get("supersessions", 0) == epoch
                     and saved.get("phase") in {"paused", "held", "analyzing", "awaiting_source"}
                     and saved.get("owner") in {None, call} and not saved.get("publisher") and not saved.get("finalization")
