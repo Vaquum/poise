@@ -112,7 +112,8 @@ elif sys.argv[1] == 'before':
         assert rows[0]['resources_settled_at'] and rows[0]['resource_ownership']['namespace']['state'] == 'settled'
         ready['receipt'] = rows
     else:
-        # The container replacement, not process-name matching, ends this original boundary.
+        assert answer['runningCallerCalls'] >= 1, answer
+        # This fixture interrupts the original container with its Call still running.
         worker.stdin.close()
     marker.write_text(json.dumps(ready))
     print(json.dumps({'kind': 'replacement-before', 'mode': mode, 'health': answer,
@@ -145,8 +146,12 @@ else:
         assert Path(original['root']).is_dir()
         assert (Path(original['root']) / 'owned-output').stat().st_blocks * 512 >= 8 * 1024 * 1024
         assert answer['unsettledNativeCalls'] == 2 and not answer['idle'], answer
-        assert (answer.get('nativeCleanupHold') or {}).get('retainedCalls', 0) < answer['unsettledNativeCalls'], answer
         assert row['status'] == 'failed' and row['error_code'] == 'interrupted', row
+        namespace = row['resource_ownership']['namespace']
+        assert namespace['state'] == 'active', row
+        current_boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        assert namespace['binding']['epoch']['boot'] != current_boot, row
+        assert answer['nativeCleanupHold']['retainedCalls'] == answer['unsettledNativeCalls'], answer
     with api.db() as database:
         assert database.execute('select count(*) from calls where correlation_id=?', (f'replacement-{mode}',)).fetchone()[0] == 1
     print(json.dumps({'kind': 'replacement-after', 'mode': mode, 'health': answer, 'receipt': rows,

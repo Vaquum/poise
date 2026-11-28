@@ -840,10 +840,11 @@ assertion may only resume, and anything else is refused with 403):
   - Optional `nativeCleanupHold` identifies one terminal Call with a recorded
     cleanup failure from that same snapshot. It exposes `callId` and a bounded,
     redacted `reason`, which is `null` while a retry owns the claim and has yet
-    to record its result. If every reported cleanup failure has a terminal Call
-    and durable settlement of its original process namespace, `retainedCalls`
-    counts those failures. The gateway can carry that cleanup across replacement
-    after a fresh drain confirms no other blocking work.
+    to record its result. If every reported cleanup failure belongs to a
+    terminal Call with recorded process settlement or a registered boot ID
+    different from the current workspace boot ID, `retainedCalls` counts those
+    failures. The gateway carries their existing holds across replacement after
+    a fresh drain confirms that all current work has settled.
   - Optional `nativeWorkBlocker` identifies a pending native Call separately
     from terminal cleanup, with `callId` and its settlement `reason` from that
     same bounded snapshot. Replacement waiting/timeout diagnostics retain it
@@ -884,8 +885,8 @@ assertion may only resume, and anything else is refused with 403):
   An expired budget still requires fresh admitted cooperative settlement,
   including Chat turns, Caller and background work, launches before Call
   registration, and native resources. It never authorizes cutting an unsettled
-  writer. Cleanup without settled process proof and
-  unreadable or unconfirmed answers defer replacement. The gateway releases
+  writer. Other cleanup holds and unreadable or unconfirmed answers defer
+  replacement. The gateway releases
   the drain for the next five-minute pass (`workspace.upgrade.aborted`) and
   observes `ok` with `draining: false`, probing health after a lost resume
   response. An unconfirmed recovery prevents another attempt against the same
@@ -1879,10 +1880,9 @@ proof; its first certificate survives a cleanup
 worker's death before the Caller receipt commits. Private claim attempts never
 enter journal evidence. A new container or lost supervisor without retained
 positive proof leaves the disk and reservation held. Managed replacement gives
-native cleanup its existing drain opportunity. A terminal Call with a recorded
-cleanup failure and original process settlement can retain its disk and
-reservation across replacement. Reclamation still requires the original
-positive proof.
+native cleanup its existing drain opportunity. The health contract above
+defines which terminal cleanup holds can carry across replacement.
+Reclamation still requires proof tied to the original resources.
 Before retrying registered child handles, each bounded cleanup pass commits
 coverage from verified original reclaimed ancestors. Coverage also runs after
 the pass's own reclamations, within the same 15-second budget. Later passes

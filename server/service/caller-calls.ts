@@ -8,7 +8,7 @@
 // alive, count those. Chat turns are `activeChatTurns`.
 
 import Database from 'better-sqlite3'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { BEHAVIOR_CALL_SOURCES, runningCallerLaunches } from '../process'
 import { callerDatabase } from '../caller-store'
 import { diagnosticFailure } from '../logging'
@@ -66,6 +66,55 @@ interface CallerActivity { live: number, pendingResources: number | null, cleanu
 type ResourceRead = 'skip' | 'count' | 'health'
 const pendingNative = `((source='poise:behavior-chain' and (resources_settled_at is null or resource_cleanup is not null))
   or (source in ('poise:review-new-prs','poise:approve-prs') and resource_cleanup is not null))`
+
+const BOOT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
+
+function workspaceBoot(): string | null {
+  try {
+    const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()
+    return BOOT_ID.test(boot) ? boot : null
+  } catch {
+    // Boot identity is unavailable on hosts without readable Linux procfs.
+    return null
+  }
+}
+
+// A boot value is only meaningful when it belongs to the original registered
+// Caller and the complete namespace binding. A corrupt or partial receipt must
+// not make an active namespace transferable across a replacement.
+function priorWorkspaceBoot(current: string | null, rawNamespace: unknown, rawProcess: unknown, rawPid: unknown,
+  rawControl: unknown, callId: unknown, correlation: unknown): number {
+  try {
+    if (!current || typeof rawNamespace !== 'string' || typeof rawProcess !== 'string' || typeof rawControl !== 'string'
+      || [rawNamespace, rawProcess, rawControl].some(value => Buffer.byteLength(value) > 64 * 1024)) return 0
+    const namespace = JSON.parse(rawNamespace) as Record<string, any>
+    const binding = namespace?.binding
+    const process = JSON.parse(rawProcess) as Record<string, any>
+    const control = JSON.parse(rawControl) as Record<string, any>
+    const epoch = process?.epoch, bound = binding?.epoch
+    const pid = Number(rawPid)
+    const digits = (value: unknown) => typeof value === 'string' && /^\d+$/.test(value)
+    const unsigned = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0
+    if (!binding || !process || !control || ![1, 2].includes(process.version) || !Number.isSafeInteger(pid) || pid <= 0
+      || String(pid) !== String(rawPid) || process.pid !== pid || !digits(process.start) || !epoch || !bound
+      || namespace.controller?.version !== 1 || typeof namespace.controller.instance !== 'string'
+      || !/^[0-9a-f]{32}$/.test(namespace.controller.instance) || control.address?.version !== 1
+      || control.address.instance !== namespace.controller.instance || control.callId !== callId || control.correlation !== correlation
+      || typeof control.address.path !== 'string' || !control.address.path.startsWith('/tmp/poise-native-')
+      || Buffer.byteLength(control.address.path) > 103 || !control.address.store
+      || typeof control.address.store !== 'object' || Array.isArray(control.address.store)
+      || typeof control.token !== 'string' || !/^[0-9a-f]{32}$/.test(control.token)
+      || typeof epoch.boot !== 'string' || !BOOT_ID.test(epoch.boot) || epoch.boot === current
+      || !digits(epoch.init_start) || !unsigned(epoch.namespace_dev) || !unsigned(epoch.namespace_ino)
+      || bound.boot !== epoch.boot || bound.init_start !== epoch.init_start
+      || bound.namespace_dev !== String(epoch.namespace_dev) || bound.namespace_ino !== String(epoch.namespace_ino)
+      || binding.owner?.pid !== pid || binding.owner?.start !== process.start
+      || !Number.isSafeInteger(binding.pid) || binding.pid <= 0 || !digits(binding.start)
+      || !Number.isSafeInteger(binding.holder?.pid) || binding.holder.pid <= 0 || !digits(binding.holder.start)
+      || typeof binding.namespace !== 'string' || !/^pid:\[\d+\]$/.test(binding.namespace)) return 0
+    return 1
+  } catch { return 0 }
+}
 
 /** Caller calls recorded as running whose process is alive, whichever server
  *  started them; null when the records exist but cannot be read. */
@@ -131,28 +180,38 @@ function readCallerActivity(path: string, behaviorOnly: boolean, resources: Reso
       const nativeWorkBlocker = pending && /^[a-f0-9]{32}$/.test(pending.id)
         ? { callId: pending.id, reason: pending.status === 'running' ? 'native Call is still running; waiting for its original completion and resource settlement'
           : 'native Call is awaiting original resource settlement' } : undefined
-      // Only the original namespace settlement can turn a cleanup failure
-      // into disk work that may be retained across container replacement.
+      const boot = workspaceBoot()
+      const columns = new Set((db.pragma('table_info(calls)') as Array<{ name: string }>).map(column => column.name))
+      db.function('prior_workspace_boot', { deterministic: true },
+        (namespace: unknown, identity: unknown, pid: unknown, control: unknown, callId: unknown, correlation: unknown) =>
+          priorWorkspaceBoot(boot, namespace, identity, pid, control, callId, correlation))
+      // A terminal Call bound to an earlier boot cannot belong to the
+      // workspace being replaced. Its ownership and cleanup stay pending.
       const hold = db.prepare(`
         with holds as (
           select id as callId, case when json_type(resource_cleanup, '$.last_error') = 'text'
             then substr(json_extract(resource_cleanup, '$.last_error'), 1, 2000) end as reason,
             case when status in ('completed', 'failed') and json_valid(resource_ownership) then
               json_extract(resource_ownership, '$.version') = 2
-              and json_extract(resource_ownership, '$.namespace.state') = 'settled'
-              and json_type(resource_ownership, '$.process_pending') = 'false'
               and json_extract(resource_ownership, '$.namespace.callId') = id
               and json_extract(resource_ownership, '$.namespace.correlation') = correlation_id
-              and json_type(resource_ownership, '$.namespace.settled_at') in ('integer', 'real')
-              and json_extract(resource_ownership, '$.namespace.settled_at') > 0
-            end as processesSettled
+              and (
+                (json_extract(resource_ownership, '$.namespace.state') = 'settled'
+                  and json_type(resource_ownership, '$.process_pending') = 'false'
+                  and json_type(resource_ownership, '$.namespace.settled_at') in ('integer', 'real')
+                  and json_extract(resource_ownership, '$.namespace.settled_at') > 0)
+                or (json_extract(resource_ownership, '$.namespace.state') in ('active', 'settled')
+                  and prior_workspace_boot(json_extract(resource_ownership, '$.namespace'), ${columns.has('process_identity') ? 'process_identity' : 'null'}, pid,
+                    ${columns.has('namespace_control') ? 'namespace_control' : 'null'}, id, correlation_id) = 1)
+              )
+            end as canRetain
           from calls where ${pendingNative} and status <> 'running'
             and case when json_valid(resource_cleanup) then json_type(resource_cleanup, '$.failures') = 'integer'
               and json_extract(resource_cleanup, '$.failures') > 0 end
         )
-        select callId, reason, case when min(coalesce(processesSettled, 0)) over () = 1
+        select callId, reason, case when min(coalesce(canRetain, 0)) over () = 1
           then count(*) over () end as retainedCalls
-        from holds order by coalesce(processesSettled, 0), callId limit 1
+        from holds order by coalesce(canRetain, 0), callId limit 1
       `).get() as { callId: string, reason: string | null, retainedCalls: number | null } | undefined
       if (!hold || !/^[a-f0-9]{32}$/.test(hold.callId)) return { live, pendingResources, nativeWorkBlocker }
       const { callId, reason, retainedCalls } = hold

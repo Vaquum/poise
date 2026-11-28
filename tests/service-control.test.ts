@@ -14,6 +14,25 @@ import Database from 'better-sqlite3'
 import { CURRENT_IMAGE_ID, OLD_IMAGE_ID, startHarness, workspaceHost } from '../gateway/tests/harness'
 import { REPLACEMENT_DRAIN_MS } from '../gateway/src/orchestrator'
 
+const observedBoot = vi.hoisted(() => ({ id: undefined as string | undefined }))
+vi.mock('node:fs', async (load) => {
+  const fs = await load<typeof import('node:fs')>()
+  return {
+    ...fs,
+    readFileSync: (path: Parameters<typeof fs.readFileSync>[0], options?: Parameters<typeof fs.readFileSync>[1]) =>
+      path === '/proc/sys/kernel/random/boot_id' && observedBoot.id !== undefined ? observedBoot.id : fs.readFileSync(path, options),
+  }
+})
+const CURRENT_BOOT = '26bee00e-661f-44ff-9c2f-8921e261e710'
+const PRIOR_BOOT = '701d593a-dbe7-40f0-aba5-860684c60507'
+const priorEpoch = { boot: PRIOR_BOOT, init_start: '10', namespace_dev: 1, namespace_ino: 2 }
+const priorProcess = { version: 2, pid: 123, start: '11', epoch: priorEpoch }
+const priorBinding = { pid: 124, start: '12', namespace: 'pid:[2]', owner: { pid: 123, start: '11' },
+  holder: { pid: 125, start: '13' }, epoch: { ...priorEpoch, namespace_dev: '1', namespace_ino: '2' } }
+const priorController = { version: 1, instance: '1'.repeat(32) }
+const priorControl = (callId: string, correlation: string) => ({ callId, correlation, token: '2'.repeat(32),
+  address: { ...priorController, path: '/tmp/poise-native-test/control.sock', store: {} } })
+
 let root = ''
 let control: typeof import('../server/service/control')
 let storage: typeof import('../server/chat/storage')
@@ -101,18 +120,54 @@ function call(method: string, path: string, authority: RequestAuthority, service
 }
 
 describe('service health', () => {
-  it('bounds replacement behind overlapping native Calls, recovers between attempts and eventually serves the retained target', async () => {
-    const h = await startHarness()
-    const records = join(root, 'replacement-records')
-    await mkdir(records)
+  it('keeps earlier-boot cleanup held when the Caller store lacks identity columns', async () => {
+    const { service } = serviceOf()
+    const records = join(root, 'legacy-cleanup-schema')
+    await mkdir(records, { recursive: true })
     const database = new Database(join(records, 'calls.sqlite3'))
     database.exec('create table calls (id text, status text, pid integer, runner text, source text, resources_settled_at real, resource_cleanup text, resource_ownership text, correlation_id text)')
-    const insert = database.prepare('insert into calls values (?,?,?,?,?,?,?,?,?)')
+    const id = 'd'.repeat(32)
+    const ownership = { version: 2, namespace: { callId: id, correlation: 'old', state: 'active', binding: priorBinding, controller: priorController } }
+    database.prepare('insert into calls values (?,?,?,?,?,?,?,?,?)').run(id, 'failed', 123, null, 'poise:behavior-chain', null,
+      JSON.stringify({ failures: 1 }), JSON.stringify(ownership), 'old')
+    observedBoot.id = CURRENT_BOOT
+    vi.stubEnv('AGENT_INTERFACE_DATA_DIR', records)
+    vi.stubEnv('POISE_MODE', 'service')
+    try {
+      expect(service.health().nativeCleanupHold).toEqual({ callId: id, reason: null })
+      ownership.namespace.state = 'settled'
+      database.prepare('update calls set resource_ownership=? where id=?').run(JSON.stringify({ ...ownership,
+        process_pending: false, namespace: { ...ownership.namespace, settled_at: 1 } }), id)
+      expect(service.health().nativeCleanupHold).toEqual({ callId: id, reason: null, retainedCalls: 1 })
+    } finally {
+      observedBoot.id = undefined
+      vi.stubEnv('AGENT_INTERFACE_DATA_DIR', '')
+      vi.stubEnv('POISE_MODE', undefined)
+      service.reset()
+      database.close()
+    }
+  })
+
+  it.each(['settled namespace', 'earlier boot'])('drains live Calls and replaces the workspace with retained cleanup (%s)', async (example) => {
+    const h = await startHarness()
+    const records = join(root, `replacement-${example}`)
+    await mkdir(records)
+    const database = new Database(join(records, 'calls.sqlite3'))
+    database.exec('create table calls (id text, status text, pid integer, runner text, source text, resources_settled_at real, resource_cleanup text, resource_ownership text, correlation_id text, process_identity text, namespace_control text)')
+    const insert = database.prepare('insert into calls (id,status,pid,runner,source,resources_settled_at,resource_cleanup,resource_ownership,correlation_id) values (?,?,?,?,?,?,?,?,?)')
     const a = 'a'.repeat(32), b = 'b'.repeat(32), cleanup = 'c'.repeat(32)
     for (const id of [a, b]) insert.run(id, 'running', process.pid, null, 'poise:behavior-chain', null, null, null, id)
+    const namespace = example === 'earlier boot'
+      ? { state: 'active', binding: priorBinding, controller: priorController }
+      : { state: 'settled', settled_at: 1 }
+    const ownership = { version: 2, namespace: { ...namespace, callId: cleanup, correlation: cleanup },
+      ...(namespace.state === 'settled' && { process_pending: false }) }
     insert.run(cleanup, 'failed', null, null, 'poise:behavior-chain', null,
       JSON.stringify({ failures: 1, last_error: 'original cleanup handle unavailable' }),
-      JSON.stringify({ version: 2, process_pending: false, namespace: { state: 'settled', callId: cleanup, correlation: cleanup, settled_at: 1 } }), cleanup)
+      JSON.stringify(ownership), cleanup)
+    if (example === 'earlier boot') database.prepare('update calls set pid=?, process_identity=?, namespace_control=? where id=?')
+      .run(priorProcess.pid, JSON.stringify(priorProcess), JSON.stringify(priorControl(cleanup, cleanup)), cleanup)
+    observedBoot.id = CURRENT_BOOT
     const cleanupReceipt = database.prepare('select * from calls where id=?').get(cleanup)
     vi.stubEnv('AGENT_INTERFACE_DATA_DIR', records)
     vi.stubEnv('POISE_MODE', 'service')
@@ -184,6 +239,7 @@ describe('service health', () => {
       expect(h.docker.calls.filter(call => call.method === 'POST' && call.path.endsWith('/stop'))).toHaveLength(1)
       expect(h.logs.filter(entry => entry.event === 'workspace.upgrade.finished')).toHaveLength(1)
     } finally {
+      observedBoot.id = undefined
       service.reset(); database.close(); vi.stubEnv('AGENT_INTERFACE_DATA_DIR', undefined); vi.stubEnv('POISE_MODE', undefined); await h.close()
     }
   })
@@ -229,8 +285,8 @@ describe('service health', () => {
     const records = join(root, 'native-cleanup-records')
     await mkdir(records, { recursive: true })
     const database = new Database(join(records, 'calls.sqlite3'))
-    database.exec('create table calls (id text, status text, pid integer, runner text, source text, resources_settled_at real, resource_cleanup text, resource_ownership text, correlation_id text)')
-    const insert = database.prepare('insert into calls values (?,?,?,?,?,?,?,?,?)')
+    database.exec('create table calls (id text, status text, pid integer, runner text, source text, resources_settled_at real, resource_cleanup text, resource_ownership text, correlation_id text, process_identity text, namespace_control text)')
+    const insert = database.prepare('insert into calls (id,status,pid,runner,source,resources_settled_at,resource_cleanup,resource_ownership,correlation_id) values (?,?,?,?,?,?,?,?,?)')
     const heldId = 'a'.repeat(32)
     const claim = { token: 'private-cleanup-token', failures: 2, last_error: 'Original handle missing: Bearer sample-credential' }
     insert.run(heldId, 'failed', null, null, 'poise:behavior-chain', null, JSON.stringify(claim), null, 'review-1')
@@ -257,6 +313,74 @@ describe('service health', () => {
       const setOwnership = database.prepare('update calls set resource_ownership=? where id=?')
       const namespace = { state: 'settled', callId: heldId, correlation: 'review-1', settled_at: 1 }
       const sessionId = session(runtime.instance, true)
+      observedBoot.id = CURRENT_BOOT
+      for (const boot of [CURRENT_BOOT, 'unknown', undefined]) {
+        setOwnership.run(JSON.stringify({ version: 2, namespace: {
+          ...namespace, state: 'active', binding: { epoch: { boot } },
+        } }), heldId)
+        expect(service.health().nativeCleanupHold).toEqual(hold)
+      }
+      const priorBoot = { version: 2, namespace: { ...namespace, state: 'active', binding: priorBinding, controller: priorController } }
+      setOwnership.run(JSON.stringify({ ...priorBoot, namespace: { ...priorBoot.namespace, correlation: 'different-call' } }), heldId)
+      expect(service.health().nativeCleanupHold).toEqual(hold)
+      setOwnership.run(JSON.stringify(priorBoot), heldId)
+      // A plausible boot value alone is not a registered Caller identity.
+      expect(service.health().nativeCleanupHold).toEqual(hold)
+      database.prepare('update calls set pid=?, process_identity=? where id=?').run(priorProcess.pid, JSON.stringify(priorProcess), heldId)
+      const setControl = database.prepare('update calls set namespace_control=? where id=?')
+      for (const invalid of [null, '{}', '{', JSON.stringify(priorControl('f'.repeat(32), 'review-1')),
+        JSON.stringify(priorControl(heldId, 'other')), JSON.stringify({ ...priorControl(heldId, 'review-1'), token: 'invalid' }),
+        JSON.stringify({ ...priorControl(heldId, 'review-1'), address: { ...priorController, instance: '3'.repeat(32) } }),
+        JSON.stringify({ ...priorControl(heldId, 'review-1'), address: { ...priorController, path: '/tmp/other', store: {} } }),
+        JSON.stringify({ ...priorControl(heldId, 'review-1'), address: { ...priorController, path: '/tmp/poise-native-x' } })]) {
+        setControl.run(invalid, heldId)
+        expect(service.health().nativeCleanupHold).toEqual(hold)
+      }
+      setControl.run(JSON.stringify(priorControl(heldId, 'review-1')), heldId)
+      setControl.run(JSON.stringify({ ...priorControl(heldId, 'review-1'), address: {
+        ...priorControl(heldId, 'review-1').address, path: '/tmp/poise-native-custom/nested.sock',
+      } }), heldId)
+      expect(service.health().nativeCleanupHold).toEqual({ ...hold, retainedCalls: 1 })
+      setControl.run(JSON.stringify(priorControl(heldId, 'review-1')), heldId)
+      const setIdentity = database.prepare('update calls set process_identity=? where id=?')
+      for (const invalid of [null, '{}', '{', JSON.stringify({ ...priorProcess, pid: 999 }),
+        JSON.stringify({ ...priorProcess, start: '99' }),
+        JSON.stringify({ ...priorProcess, oversized: 'x'.repeat(64 * 1024) }),
+        JSON.stringify({ ...priorProcess, epoch: { ...priorEpoch, boot: CURRENT_BOOT } }),
+        JSON.stringify({ ...priorProcess, epoch: { ...priorEpoch, namespace_ino: 3 } })]) {
+        setIdentity.run(invalid, heldId)
+        expect(service.health().nativeCleanupHold).toEqual(hold)
+      }
+      setIdentity.run(JSON.stringify(priorProcess), heldId)
+      setIdentity.run(JSON.stringify({ ...priorProcess, version: 1 }), heldId)
+      expect(service.health().nativeCleanupHold).toEqual({ ...hold, retainedCalls: 1 })
+      setIdentity.run(JSON.stringify(priorProcess), heldId)
+      for (const invalid of [
+        { ...priorBinding, owner: { ...priorBinding.owner, pid: 999 } },
+        { ...priorBinding, owner: { ...priorBinding.owner, start: '99' } },
+        { ...priorBinding, holder: null },
+        { ...priorBinding, pid: null },
+        { ...priorBinding, namespace: '' },
+        { ...priorBinding, epoch: { ...priorBinding.epoch, namespace_ino: '3' } },
+        { ...priorBinding, epoch: { boot: PRIOR_BOOT } },
+      ]) {
+        setOwnership.run(JSON.stringify({ ...priorBoot, namespace: { ...priorBoot.namespace, binding: invalid } }), heldId)
+        expect(service.health().nativeCleanupHold).toEqual(hold)
+      }
+      // A terminal row can coexist with a live writer. A mismatched old boot
+      // must never let replacement interrupt this workspace's process.
+      expect(() => process.kill(process.pid, 0)).not.toThrow()
+      database.prepare('update calls set pid=?, process_identity=? where id=?').run(process.pid,
+        JSON.stringify({ ...priorProcess, pid: process.pid, epoch: { ...priorEpoch, boot: CURRENT_BOOT } }), heldId)
+      setOwnership.run(JSON.stringify({ ...priorBoot, namespace: { ...priorBoot.namespace,
+        binding: { ...priorBinding, owner: { pid: process.pid, start: priorProcess.start } } } }), heldId)
+      expect(service.health().nativeCleanupHold).toEqual(hold)
+      database.prepare('update calls set pid=?, process_identity=? where id=?').run(priorProcess.pid, JSON.stringify(priorProcess), heldId)
+      setOwnership.run(JSON.stringify(priorBoot), heldId)
+      observedBoot.id = ''
+      expect(service.health().nativeCleanupHold).toEqual(hold)
+      observedBoot.id = CURRENT_BOOT
+      expect(service.health().nativeCleanupHold).toEqual({ ...hold, retainedCalls: 1 })
       setOwnership.run(JSON.stringify({ version: 2, process_pending: true, namespace }), heldId)
       expect(service.health().nativeCleanupHold).toEqual(hold)
       setOwnership.run(JSON.stringify({ version: 2, process_pending: false, namespace }), heldId)
@@ -288,6 +412,7 @@ describe('service health', () => {
       expect(service.health()).toMatchObject({ unsettledNativeCalls: 0, backgroundWork: 0, idle: true, draining: true })
       expect(service.health().nativeCleanupHold).toBeUndefined()
     } finally {
+      observedBoot.id = undefined
       service.resume()
       vi.stubEnv('AGENT_INTERFACE_DATA_DIR', '')
       vi.stubEnv('POISE_MODE', undefined)
