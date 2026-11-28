@@ -717,9 +717,11 @@ packet on the admitted head discards the old analysis and immediately reviews
 the refreshed packet within the same Call before publication. A resumed checkpoint can likewise
 restart after its previous claimant released resources, provided its target,
 reviewer and slot are unchanged and no publication was attempted. The existing
-cumulative limits still apply across these restarts. A changed base prepares a
-new pinned checkout. The same restart applies when a pre-publication guard
-refuses a stale context and the Call proves no write occurred. A changed head
+cumulative limits still apply across these restarts. Codex starts a fresh native
+conversation for the new basis while preserving the conversation across units
+of an unchanged basis. A changed base prepares a new pinned checkout. The same
+restart applies when a pre-publication guard refuses a stale context and the
+Call proves no write occurred. A changed head
 still ends the pinned Call and requires a newly admitted Call. Changes of
 authority and uncertain publication remain held. The checkpoint records the previous basis, restart count and changed input fields
 when available, so the restart remains visible in the Call's evidence.

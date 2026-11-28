@@ -822,6 +822,10 @@ def analyze(pwd, system, text, model, behavior, pr, actor, head, seconds, reposi
                 watch.check_closed()
                 text, repository, packet = refresh(pwd, pr, actor, head, text, repository, packet, changed.packet,
                                                    checkouts, warnings, session, model.identity, policy, review_scope)
+                # A new basis must not resume analysis of the superseded one.
+                # Codex otherwise reuses its native conversation across units.
+                if model.provider == "codex":
+                    (root / "codex-session.json").unlink(missing_ok=True)
 
 
 def refresh(pwd, pr, actor, head, text, repository, packet, fresh_packet, checkouts, warnings,

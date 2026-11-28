@@ -591,6 +591,35 @@ class TestReviewContinuation(TestCase):
         self.assertIn("No further inspection rounds will follow", final_rounds[0])
         self.assertEqual(len(self.posts), 1)
 
+    def test_each_material_basis_uses_a_fresh_codex_conversation(self):
+        original = packet()
+        bases = [original]
+        for index in range(1, 54):
+            updated = json.loads(json.dumps(bases[-1]))
+            updated["pull"]["body"] = f"New verification evidence {index}."
+            if index == 1:
+                updated["linked_issues"] = [{"number": 19, "title": "New issue", "body": "Context"}]
+            bases.append(updated)
+        conversations = []
+
+        def run_codex(command, *, input, **kwargs):
+            thread = command[command.index("resume") + 1] if "resume" in command else str(uuid4())
+            conversations.append(thread)
+            Path(command[command.index("--output-last-message") + 1]).write_text(verdict(input))
+            events = [{"type": "thread.started", "thread_id": thread}, {"type": "turn.completed"}]
+            return SimpleNamespace(returncode=0, stdout="\n".join(map(json.dumps, events)), stderr="")
+
+        watch = SimpleNamespace(check_closed=lambda: None, run=run_codex)
+        with self.call(original, units_per_call=6), \
+                patch.object(structured_review, "ReviewWatch", return_value=nullcontext(watch)), \
+                patch.object(structured_review, "codex_environment", return_value={}), \
+                patch.object(atoms, "packet", side_effect=[json.dumps(value) for value in [*bases[1:], bases[-1]]]):
+            self.run_review(original, structured_review.ask_codex)
+        self.assertEqual(len(conversations), 108)
+        self.assertTrue(all(conversations[index] == conversations[index + 1] for index in range(0, 108, 2)))
+        self.assertEqual(len(set(conversations)), 54)
+        self.assertEqual(len(self.posts), 1)
+
     def test_review_restarts_immediately_for_repeated_material_changes(self):
         original = packet()
         edited = json.loads(json.dumps(original))
