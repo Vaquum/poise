@@ -644,15 +644,18 @@ describe('bounded behavior ledger transport', () => {
     }
   })
 
-  it('retains the in-flight operation when the worker fails', async () => {
+  it.each(['capture', 'read'] as const)('retains the in-flight %s when the worker fails', async (operation) => {
     const diagnostic = vi.spyOn(logging, 'diagnostic')
     const observer = await fixture(`
       port.postMessage({ready:true,health,pending:[]});
-      port.on('message', request => { if(request.operation==='capture') throw new Error('fixture worker failure'); });`)
+      port.on('message', request => { if(request.operation===${JSON.stringify(operation)}) throw new Error('fixture worker failure'); });`)
+    const read = operation === 'read' ? observer.read({ operation: 'health' }) : null
     observer.capture(admission)
     await vi.waitFor(() => expect(diagnostic).toHaveBeenCalledWith(expect.objectContaining({ operation: 'behavior-ledger.capture_loss',
       context: expect.objectContaining({ reason: 'worker_failed', workerReady: false, workerFailed: true,
-        workerOperation: 'capture', workerCaptureType: 'admit', workerElapsedMs: expect.any(Number) }) })))
+        workerOperation: operation, workerReadOperation: operation === 'read' ? 'health' : null,
+        workerCaptureType: operation === 'capture' ? 'admit' : null, workerElapsedMs: expect.any(Number) }) })))
+    if (read) expect((await read).status).toBe(200)
   })
 
   it('retains worker evidence for the observed 1,013-capture, 22,995-ms backlog', async () => {
