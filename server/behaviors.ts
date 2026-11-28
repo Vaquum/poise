@@ -2180,6 +2180,7 @@ function agentCallStartedAt(call: LogEntry): string {
 
 async function reconcileBehaviorLaunchClaims(
   behavior: 'review-new-prs' | 'approve-prs',
+  fresh = false,
 ): Promise<void> {
   const claims = listBehaviorLaunchClaims(behavior).filter((claim) => {
     if (claim.launchQuarantine !== 'invalid_result') return true
@@ -2195,7 +2196,7 @@ async function reconcileBehaviorLaunchClaims(
 
   let snapshot: AgentLogSnapshot
   try {
-    snapshot = await readBehaviorLogSnapshot()
+    snapshot = await readBehaviorLogSnapshot(fresh)
   } catch (error) {
     const message = `agent log reconciliation unavailable: ${error instanceof Error ? error.message : String(error)}`
     for (const claim of claims) quarantineClaim(claim, 'unreadable', message)
@@ -3228,7 +3229,8 @@ function settleClaimAfterExit(
 ): (result: { code: number | null, signal: NodeJS.Signals | null, error?: Error }) => Promise<void> {
   const claim = behavior === 'review-new-prs' || behavior === 'approve-prs'
     ? listBehaviorLaunchClaims(behavior).find((row) => row.target === target && row.claimId === claimId) : undefined
-  return async ({ code, signal, error }) => {
+  const org = currentOrganization()
+  const settle = async ({ code, signal, error }: { code: number | null, signal: NodeJS.Signals | null, error?: Error }) => {
     if (claim?.launchReviewSlot) {
       retainClaimSafely(claim, 'review worker exited; awaiting its original Caller resource receipt')
       return
@@ -3361,6 +3363,13 @@ function settleClaimAfterExit(
       }
     }
     console.error(message)
+  }
+  return async (result) => {
+    try { await settle(result) } finally {
+      if (claim && (behavior === 'review-new-prs' || behavior === 'approve-prs')) {
+        requestReviewExitSweep(behavior, org)
+      }
+    }
   }
 }
 
@@ -3795,7 +3804,7 @@ async function retainPrSweepProgress(
   }
 }
 
-async function tickReviewNewPrs(): Promise<void> {
+async function tickReviewNewPrs(fresh = false): Promise<void> {
   if (!isEnabled('review-new-prs')) return
   const author = getMeta('me') || ''
   if (!author) return
@@ -3812,7 +3821,7 @@ async function tickReviewNewPrs(): Promise<void> {
   // position even though claiming moved after preparation. Contention
   // here defers before any slow CLI work runs.
   await withBehaviorProcessLock('review-new-prs', async () => {
-    await reconcileBehaviorLaunchClaims('review-new-prs')
+    await reconcileBehaviorLaunchClaims('review-new-prs', fresh)
   })
   // A pause holds new launches; the reconciliation above still settled
   // what already launched, and the ledger keeps new work for the resume.
@@ -8961,6 +8970,52 @@ async function runBehaviorCycle(
     correlationId: randomUUID(), behavior: key, target: null, repository: null, account: null,
     organization: currentOrganization()?.login, phase: 'reconciliation',
   }, cycle) : cycle()
+}
+
+// A Caller exit is a wake-up, not proof that its resources or publication
+// settled. Run the same reconciliation and admission gates as the tick, with
+// a fresh Caller snapshot, and coalesce exits from the same account/behavior.
+const pendingReviewExitSweeps = new Map<string, { generation: number, dirty: boolean }>()
+function requestReviewExitSweep(behavior: 'review-new-prs' | 'approve-prs', org: Organization | null): void {
+  const key = `${org?.login.toLowerCase() ?? 'legacy'}:${behavior}`
+  if (!tickerStarted) return
+  const generation = runtimeGeneration
+  const pending = pendingReviewExitSweeps.get(key)
+  if (pending?.generation === generation) { pending.dirty = true; return }
+  const request = { generation, dirty: true }
+  pendingReviewExitSweeps.set(key, request)
+  setImmediate(() => {
+    behaviorOrganization.run(org, () => behaviorOperationSignal.exit(() => sharedPrListing.exit(() => {
+      const allowed = () => tickerStarted && runtimeGeneration === generation && !behaviorAborted()
+        && !releaseBackgroundPaused() && !releaseSwitchPending() && !behaviorAdmissionDraining() && isEnabled(behavior)
+      const drain = async () => {
+        try {
+          while (request.dirty && allowed()) {
+            request.dirty = false
+            await runBehaviorCycle(behavior, async () => {
+              // The sweep may have waited behind another operation or a shutdown.
+              if (!allowed()) return false
+              if (behavior === 'review-new-prs') {
+                await tickReviewNewPrs(true)
+                return listBehaviorLaunchClaims(behavior).length === 0
+              }
+              return await withBehaviorProcessLock('approve-prs', async () => {
+                await reconcileBehaviorLaunchClaims('approve-prs', true)
+                if (claudeAuth.snapshot().status !== 'authenticated' && !await approvalSlot()) return false
+                await tickApprovePrs()
+                return listBehaviorLaunchClaims(behavior).length === 0
+              })
+            })
+          }
+        } finally {
+          if (pendingReviewExitSweeps.get(key) === request) pendingReviewExitSweeps.delete(key)
+        }
+      }
+      void drain().catch((error) => {
+        console.error('[behaviors] review exit sweep failed:', error)
+      })
+    })))
+  })
 }
 
 export async function runEnabledBehaviorsOnce(
