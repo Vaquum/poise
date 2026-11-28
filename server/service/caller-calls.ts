@@ -85,7 +85,8 @@ function workspaceBoot(): string | null {
 function priorWorkspaceBoot(current: string | null, rawNamespace: unknown, rawProcess: unknown, rawPid: unknown,
   rawControl: unknown, callId: unknown, correlation: unknown): number {
   try {
-    if (!current || typeof rawNamespace !== 'string' || typeof rawProcess !== 'string' || typeof rawControl !== 'string') return 0
+    if (!current || typeof rawNamespace !== 'string' || typeof rawProcess !== 'string' || typeof rawControl !== 'string'
+      || [rawNamespace, rawProcess, rawControl].some(value => Buffer.byteLength(value) > 64 * 1024)) return 0
     const namespace = JSON.parse(rawNamespace) as Record<string, any>
     const binding = namespace?.binding
     const process = JSON.parse(rawProcess) as Record<string, any>
@@ -99,7 +100,7 @@ function priorWorkspaceBoot(current: string | null, rawNamespace: unknown, rawPr
       || namespace.controller?.version !== 1 || typeof namespace.controller.instance !== 'string'
       || !/^[0-9a-f]{32}$/.test(namespace.controller.instance) || control.address?.version !== 1
       || control.address.instance !== namespace.controller.instance || control.callId !== callId || control.correlation !== correlation
-      || typeof control.address.path !== 'string' || !control.address.path.startsWith('/tmp/poise-native-')
+      || typeof control.address.path !== 'string' || !/^\/tmp\/poise-native-[A-Za-z0-9_-]+\/control\.sock$/.test(control.address.path)
       || Buffer.byteLength(control.address.path) > 103 || !control.address.store
       || typeof control.address.store !== 'object' || Array.isArray(control.address.store)
       || typeof control.token !== 'string' || !/^[0-9a-f]{32}$/.test(control.token)

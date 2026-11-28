@@ -332,6 +332,7 @@ describe('service health', () => {
         JSON.stringify(priorControl(heldId, 'other')), JSON.stringify({ ...priorControl(heldId, 'review-1'), token: 'invalid' }),
         JSON.stringify({ ...priorControl(heldId, 'review-1'), address: { ...priorController, instance: '3'.repeat(32) } }),
         JSON.stringify({ ...priorControl(heldId, 'review-1'), address: { ...priorController, path: '/tmp/other', store: {} } }),
+        JSON.stringify({ ...priorControl(heldId, 'review-1'), address: { ...priorController, path: '/tmp/poise-native-x/../control.sock', store: {} } }),
         JSON.stringify({ ...priorControl(heldId, 'review-1'), address: { ...priorController, path: '/tmp/poise-native-x' } })]) {
         setControl.run(invalid, heldId)
         expect(service.health().nativeCleanupHold).toEqual(hold)
@@ -340,6 +341,7 @@ describe('service health', () => {
       const setIdentity = database.prepare('update calls set process_identity=? where id=?')
       for (const invalid of [null, '{}', '{', JSON.stringify({ ...priorProcess, pid: 999 }),
         JSON.stringify({ ...priorProcess, start: '99' }),
+        JSON.stringify({ ...priorProcess, oversized: 'x'.repeat(64 * 1024) }),
         JSON.stringify({ ...priorProcess, epoch: { ...priorEpoch, boot: CURRENT_BOOT } }),
         JSON.stringify({ ...priorProcess, epoch: { ...priorEpoch, namespace_ino: 3 } })]) {
         setIdentity.run(invalid, heldId)
