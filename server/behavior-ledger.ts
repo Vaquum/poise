@@ -223,10 +223,17 @@ export class BehaviorLedgerObserver {
     if (!count) return
     if (!this.unreportedLoss || this.lossReason !== reason) {
       const oldest = this.oldestCaptureAt()
+      const active = this.active
       const context = { reason, count, rejection, pending: this.captures, queuedBytes: this.captureBytes,
         queueAgeMs: oldest === Infinity ? null : Math.max(0, Date.now() - oldest),
         captureLimit: this.options.captureLimit ?? 1_000, captureBytes: this.options.captureBytes ?? 2 * 1024 * 1024,
-        stallBudgetMs: this.options.stallTimeoutMs ?? LEDGER_STALL_TIMEOUT_MS }
+        stallBudgetMs: this.options.stallTimeoutMs ?? LEDGER_STALL_TIMEOUT_MS,
+        workerReady: this.ready, workerFailed: this.failed, workerOperation: active?.operation ?? null,
+        workerReadOperation: active?.operation === 'read' ? active.request?.operation ?? null : null,
+        workerCaptureType: active?.operation === 'capture' ? active.observation?.type ?? null : null,
+        workerBatchSize: active?.operation === 'capture' ? active.batch?.length ?? 1 : null,
+        workerElapsedMs: active?.dispatchedAt === undefined ? null : Math.max(0, Math.round(performance.now() - active.dispatchedAt)),
+        workerRetryMs: Math.max(0, this.retryAt - Date.now()) }
       // Logging may journal its own overflow; keep that I/O outside capture.
       // Only shutdown loss emits synchronously: stopPoiseRuntime stops
       // logging after waitForExit without yielding, so a deferred emit would

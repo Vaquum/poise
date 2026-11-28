@@ -238,6 +238,10 @@ immediate. These technical records do not depend on popup issuance or dismissal.
 The application starts a dedicated `logging.db` beside `POISE_DB` (otherwise
 `~/.poise/logging.db`). This is independent of alerts, dismissal and recovery.
 An adjacent private journal retains collection gaps and loss across restart.
+Behavior Ledger capture-loss diagnostics retain the active worker operation,
+its elapsed time and batch size, readiness and retry state. They name only the
+read operation or capture type, never the observation or read arguments. This
+evidence does not identify the cause inside a stalled worker or prevent loss.
 Full Caller history reads are capped at 128 MiB (134,217,728 bytes). A successful
 read at or above 96 MiB (75%) records one approaching-cap warning. A successful
 full-history read below 96 MiB rearms the warning.

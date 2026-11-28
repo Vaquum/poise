@@ -11,6 +11,8 @@ import { BehaviorLedgerObserver, captureBehaviorAdmission, captureBehaviorOutcom
 import { handleBehaviorLedger } from '../server/behavior-ledger-http'
 import { BehaviorLedgerStore } from '../server/behavior-ledger-store'
 import * as logging from '../server/logging'
+import { normalize } from '../gateway/src/diagnostics/contract'
+import { DiagnosticStore } from '../gateway/src/diagnostics/store'
 import type { LogEntry } from '../server/agent'
 import { DEFAULT_LEDGER_POLICY, type LedgerAdmission, type LedgerHealth, type LedgerRecord, type LedgerReply } from '../server/behavior-ledger-contract'
 
@@ -606,6 +608,76 @@ describe('bounded behavior ledger transport', () => {
         expect((await observer.read({ operation: 'health' })).body.health).toMatchObject({ pending: 0, dropped: 1, status: 'incomplete' })
       }, { timeout: 1500, interval: 25 })
     } finally { await writeFile(release, '') }
+  })
+
+  it.each(['capture', 'read'] as const)('records the active %s when a stalled queue loses captures', async (operation) => {
+    const diagnostic = vi.spyOn(logging, 'diagnostic')
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
+    const observer = await fixture(blockedWorker(operation), { captureLimit: 1, stallTimeoutMs: 60, readTimeoutMs: 5000 })
+    const release = join(directories.at(-1)!, 'release')
+    const read = operation === 'read' ? observer.read({ operation: 'health' }) : null
+    try {
+      observer.capture({ ...admission, nativeId: 'private-fixture-value' })
+      observer.capture({ ...admission, nativeId: 'second' })
+      clock.mockReturnValue(1_000_061)
+      observer.capture({ ...admission, nativeId: 'third' })
+      await vi.waitFor(() => expect(diagnostic).toHaveBeenCalledWith(expect.objectContaining({ operation: 'behavior-ledger.capture_loss',
+        context: expect.objectContaining({ reason: 'queue_saturated', workerReady: true, workerFailed: false,
+          workerOperation: operation, workerReadOperation: operation === 'read' ? 'health' : null,
+          workerCaptureType: operation === 'capture' ? 'admit' : null,
+          workerBatchSize: operation === 'capture' ? 1 : null, workerElapsedMs: expect.any(Number), workerRetryMs: 0 }) })))
+      const event = diagnostic.mock.calls.find(([value]) => value.operation === 'behavior-ledger.capture_loss')![0]
+      expect(JSON.stringify(event.context)).not.toContain('private-fixture-value')
+      const normalized = normalize({ ...event, source: 'poise', workspace: 'alice' }, Date.now(), [])!
+      const store = new DiagnosticStore(':memory:')
+      try {
+        store.append([normalized])
+        expect(store.query({ workspace: 'alice', operator: false }).events[0].context).toMatchObject({
+          workerOperation: operation, workerReadOperation: operation === 'read' ? 'health' : null,
+          workerCaptureType: operation === 'capture' ? 'admit' : null, workerElapsedMs: expect.any(Number),
+        })
+      } finally { store.close() }
+    } finally {
+      await writeFile(release, '')
+      await read
+      clock.mockRestore()
+    }
+  })
+
+  it('retains worker evidence for the observed 1,013-capture, 22,995-ms backlog', async () => {
+    const diagnostic = vi.spyOn(logging, 'diagnostic')
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
+    const observer = await fixture(`
+      import { existsSync, watch } from 'node:fs';
+      let blocked=false;
+      port.postMessage({ready:true,captureBatch:true,health,pending:[]});
+      port.on('message', request => {
+        const reply=()=>{
+          for(const item of request.observations ?? [request.observation])
+            if(item?.type==='loss') { health.dropped+=item.count; health.status='incomplete'; }
+          port.postMessage({id:request.id,status:200,body:{version:1,health},pending:[]});
+        };
+        if(request.operation!=='capture'||blocked) { reply(); return; }
+        blocked=true;
+        const release=new URL('./release',import.meta.url);
+        const watcher=watch(new URL('.',import.meta.url),()=>check());
+        function check() { if(existsSync(release)) { watcher.close(); reply(); } }
+        check();
+      });`)
+    const release = join(directories.at(-1)!, 'release')
+    try {
+      for (let index = 0; index < 1013; index++) observer.capture({ ...admission, nativeId: `fixture-${index}` })
+      expect(observer.snapshot().pending).toBe(1013)
+      clock.mockReturnValue(1_022_995)
+      observer.capture({ ...admission, nativeId: 'fixture-rejected' })
+      await vi.waitFor(() => expect(diagnostic).toHaveBeenCalledWith(expect.objectContaining({ operation: 'behavior-ledger.capture_loss',
+        context: expect.objectContaining({ reason: 'queue_saturated', pending: 1013, queueAgeMs: 22_995,
+          captureLimit: 1_000, stallBudgetMs: 10_000, workerOperation: 'capture', workerCaptureType: 'admit',
+          workerBatchSize: 1, workerElapsedMs: expect.any(Number) }) })))
+      await writeFile(release, '')
+      await vi.waitFor(() => expect(observer.snapshot()).toMatchObject({ pending: 0, unreportedLoss: 0,
+        health: { dropped: 1, status: 'incomplete' } }), { timeout: 5000, interval: 25 })
+    } finally { await writeFile(release, ''); clock.mockRestore() }
   })
 
   it('spills sustained overload after the stall budget even while captures succeed', async () => {
