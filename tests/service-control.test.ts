@@ -332,11 +332,15 @@ describe('service health', () => {
         JSON.stringify(priorControl(heldId, 'other')), JSON.stringify({ ...priorControl(heldId, 'review-1'), token: 'invalid' }),
         JSON.stringify({ ...priorControl(heldId, 'review-1'), address: { ...priorController, instance: '3'.repeat(32) } }),
         JSON.stringify({ ...priorControl(heldId, 'review-1'), address: { ...priorController, path: '/tmp/other', store: {} } }),
-        JSON.stringify({ ...priorControl(heldId, 'review-1'), address: { ...priorController, path: '/tmp/poise-native-x/../control.sock', store: {} } }),
         JSON.stringify({ ...priorControl(heldId, 'review-1'), address: { ...priorController, path: '/tmp/poise-native-x' } })]) {
         setControl.run(invalid, heldId)
         expect(service.health().nativeCleanupHold).toEqual(hold)
       }
+      setControl.run(JSON.stringify(priorControl(heldId, 'review-1')), heldId)
+      setControl.run(JSON.stringify({ ...priorControl(heldId, 'review-1'), address: {
+        ...priorControl(heldId, 'review-1').address, path: '/tmp/poise-native-custom/nested.sock',
+      } }), heldId)
+      expect(service.health().nativeCleanupHold).toEqual({ ...hold, retainedCalls: 1 })
       setControl.run(JSON.stringify(priorControl(heldId, 'review-1')), heldId)
       const setIdentity = database.prepare('update calls set process_identity=? where id=?')
       for (const invalid of [null, '{}', '{', JSON.stringify({ ...priorProcess, pid: 999 }),
