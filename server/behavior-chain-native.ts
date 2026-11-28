@@ -17,7 +17,8 @@ import { isExpectedFailure, runFile, spawnDetached } from './process'
 import { runDatastoreHealth, validatedHealth } from './datastore-health'
 import { requireCallerReceipts } from './service/caller-calls'
 import { releaseReplacementPending } from './release-background'
-import { DEFAULT_PR_REVIEW_CAP, reviewContinuationArgs, reviewRoundArgs } from './review-continuation'
+import { DEFAULT_PR_REVIEW_CAP, reviewContinuationArgs, reviewRoundArgs, type HeldReviewInputProbe } from './review-continuation'
+import { requestHeldReviewInput } from './held-review-probe'
 import { reviewClearanceOnly } from './review-clearance'
 import { diagnosticFailure } from './logging'
 import { countReviewRounds } from './db'
@@ -27,6 +28,55 @@ type Invoke = Extract<ChainDecision, { kind: 'invoke' }>
 // Caller contains a 30-second GitHub command in a 60-second execution scope.
 // Leave the outer client room for startup, receipt commits and teardown too.
 const NATIVE_ACTION_TIMEOUT_MS = 120_000
+const heldProbeFailures = new Map<string, string>()
+
+export async function observeHeldReviewInputs(chain: BehaviorChain, pull: NonNullable<ChainObservation['pull']>,
+  config?: (behavior: 'review-pr' | 'approve-pr') => Promise<{ priority: string, note: string, scope: string, round: number, cap: number }>,
+  wake: () => void = () => {}): Promise<HeldReviewInputProbe[]> {
+  if (pull.state !== 'open' || pull.merged || pull.draft) return []
+  const seen = new Set<string>()
+  const candidates = [...chain.invocations].reverse().filter(invocation => {
+    if (invocation.behavior !== 'review-pr' && invocation.behavior !== 'approve-pr' || !invocation.slot) return false
+    const key = `${invocation.behavior}:${invocation.slot}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    const artifact = invocation.evidence?.artifact as Record<string, unknown> | null | undefined
+    const context = artifact?.review_context as Record<string, unknown> | null | undefined
+    return invocation.state === 'settled' && invocation.actor === chain.reviewer && invocation.callId != null
+      && context?.head_sha === pull.head
+      && invocation.evidence?.error_code === 'review_continuation_held' && resourceReleaseProven(invocation.evidence, true)
+  }).slice(0, 3)
+  const results = await Promise.all(candidates.map(async invocation => {
+    const artifact = invocation.evidence?.artifact as Record<string, unknown> | null | undefined
+    const link = artifact?.review_resume as Record<string, unknown> | null | undefined
+    if (typeof link?.root_call !== 'string' || !/^[a-f0-9]{32}$/.test(link.root_call)
+      || !Number.isSafeInteger(link.generation) || Number(link.generation) < 1
+      || typeof link.basis !== 'string' || !/^[a-f0-9]{64}$/.test(link.basis)
+      || link.slot !== invocation.slot) return null
+    try {
+      if (!invocation.callId || !invocation.slot || !invocation.model) return null
+      const result = requestHeldReviewInput({ root: link.root_call, generation: Number(link.generation), basis: link.basis,
+        last_call: invocation.callId, actor: invocation.actor, slot: invocation.slot, model: invocation.model,
+        source: 'poise:behavior-chain', behavior: invocation.behavior === 'review-pr' ? 'pr_review' : 'pr_approve',
+        repository: chain.repository, number: String(pull.number), head: pull.head },
+      config ? await config(invocation.behavior === 'review-pr' ? 'review-pr' : 'approve-pr') : undefined, wake)
+      if (result.status === 'pending') return null
+      if (result.status === 'error') throw result.error
+      const proof = result.proof
+      heldProbeFailures.delete(link.root_call)
+      return proof
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (heldProbeFailures.get(link.root_call) !== message) {
+        if (heldProbeFailures.size >= 256) heldProbeFailures.delete(heldProbeFailures.keys().next().value!)
+        heldProbeFailures.set(link.root_call, message)
+        diagnosticFailure('caller.review-input-probe', error, { callId: invocation.callId }, { level: 'warning' })
+      }
+      return null
+    }
+  }))
+  return results.filter((proof): proof is HeldReviewInputProbe => proof !== null && proof.changed)
+}
 
 function repairDeadlinePredecessor(chain: BehaviorChain, observation: ChainObservation, decision: Invoke): string | null {
   const pull = observation.pull
@@ -592,6 +642,15 @@ export function nativeChainOperations(org: Organization, hooks: NativeChainHooks
             : baselineRecovered ? 'Verified shared-baseline checks recovered; current-head review and current-base merge gates still apply'
               : `Awaiting later success for merge-group ${queue.integration}: ${queue.failures.map(failure => `${failure.name} (${failure.url})`).join(', ')}; PR-head green checks do not establish recovery` }
       }
+      observation.heldReviewInputs = await observeHeldReviewInputs(chain, observation.pull, async behavior => {
+        const note = await hooks.note(behavior, chain, observation.pull)
+        const scope = await hooks.reviewScope?.(chain, observation.pull!) ?? ''
+        const cap = observation.reviewCap ?? DEFAULT_PR_REVIEW_CAP
+        const roundBasis = behavior === 'review-pr' ? chainBasis(['pr', observation.pull!.head, observation.pull!.reviewContext]) : undefined
+        const round = Math.min(completedChainReviewRounds(chain, roundBasis, observation.reviewsOutsideChain) + 1, cap)
+        return { priority: hooks.severity(behavior), scope, round, cap, note: scope
+          ? `${note}\n\nApply this scope directive when reviewing the remediation. Caller includes it once in the formal GitHub review.\n\n${scope}` : note }
+      }, hooks.wake)
       return observation
     },
     async request(chain, observation, decision, id) {

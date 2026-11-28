@@ -55,6 +55,15 @@ def warning() -> None:
                 current._event(message)
 
 
+def review_evidence_warning() -> None:
+    current = _current.get()
+    if current:
+        with current.lock:
+            message = "Superseded review replay evidence is incomplete or unverified."
+            current.state["warning"] = message
+            current._event(message)
+
+
 def review_context_warning(warnings: list[str]) -> None:
     current = _current.get()
     if not current:

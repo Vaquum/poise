@@ -716,8 +716,9 @@ issues), supplied policy/note/scope, actor, behavior, slot and model. A changed
 packet on the admitted head discards the old analysis and immediately reviews
 the refreshed packet within the same Call before publication. A resumed checkpoint can likewise
 restart after its previous claimant released resources, provided its target,
-reviewer and slot are unchanged and no publication was attempted. The existing
-cumulative limits still apply across these restarts. Codex starts a fresh native
+reviewer and slot are unchanged and no publication was attempted. A verified
+materially different analysis basis receives its own allowance; total spend,
+attempts and retained bytes remain recorded. Codex starts a fresh native
 conversation for the new basis while preserving the conversation across units
 of an unchanged basis. A changed base prepares a new pinned checkout. The same
 restart applies when a pre-publication guard refuses a stale context and the
@@ -730,6 +731,14 @@ Starting again without the saved root cannot reset the same basis's allowance.
 An immediate SQLite transaction claims the generation before work. A previous
 claimant must have settled its native resources; stale generations cannot spend,
 checkpoint, finalize or publish.
+
+For a released budget hold, a bounded read-only probe compares the current
+packet, policy, priority, instructions, scope and round with the original
+analysis identity. A changed input can be admitted on the next observation;
+an unchanged input does not start a provider. Legacy holds can use their
+retained analysis hash even when their original packet is unavailable; that
+evidence gap is reported separately. A changed head uses the normal new-head
+admission. Stops, unproven resource release and uncertain publication remain held.
 
 `github-interface --pr-review PR --manifest-only` returns bounded context and the
 required file inventory, separately from declared exclusions, with incomplete
@@ -764,10 +773,10 @@ automatic publication.
 Each Call retains its existing 1,413-second ceiling and its prompt and
 inspection-round bounds. A review obligation has a separate cumulative ceiling
 of 2,826 seconds across Calls, including the two 60-second finalization reserves.
-Each resume draws on the same saved balance. Execution allowance is charged
+Each resume on the same analysis basis draws on the same saved balance. Execution allowance is charged
 before launch; an interrupted execution keeps its reserved charge. The protocol
 admits at most 6,682 executions and 32,000,000 cumulative retained bytes, charged
-before allocation. Two attempts
+before allocation for the current basis. Two attempts
 at the same immutable unit without new validated evidence reach a target hold;
 heartbeats, provider prose and identical inspection results do not reset it.
 `review_continuation_required` returns an actionable `continuation_required`
@@ -812,6 +821,19 @@ resource release leaves this publication obligation owned while other eligible
 work can use the released resources.
 Large evidence stays behind digest/length-checked artifact references rather
 than enlarging Call responses.
+
+Newly recorded superseded exact inputs and evidence are retained for at least 72 hours; their
+hashes and available change summaries remain after expiration. Retention uses
+elapsed-time proof, so workspace downtime or an active database reader can delay
+physical deletion. A missing or unverified native stream produces a diagnostic.
+Records include staged provider prompts, native stdin, and the owned prompt and
+schema files supplied at launch. Native stream coverage is marked unverified when
+the provider does not expose enough evidence to establish the full history.
+Legacy unindexed response files are preserved until their ownership can be proven.
+Workspace operators can run `agent-interface --read-review-evidence --root
+ROOT_CALL_ID --epoch N` to list a basis and its hashes; add `--sequence N` or
+`--artifact ID` to retrieve one retained item. These local commands expose review
+content and require the same access as Caller's database.
 
 # Issue review
 

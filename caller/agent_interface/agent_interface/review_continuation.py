@@ -5,16 +5,19 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
+import zlib
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from datetime import datetime
 from functools import partial
 from hashlib import sha256
+from pathlib import Path
 from time import monotonic, time
 from uuid import uuid4
 
-from . import caller_store, progress, resource_ownership, review_budget, review_receipt, review_repository, review_stages
+from . import caller_store, progress, resource_ownership, review_budget, review_evidence, review_receipt, review_repository, review_stages
 from .process_diagnostic import diagnostic_envelope
 
 MAX_UNITS = 256
@@ -22,6 +25,7 @@ MAX_STORAGE_BYTES = 32_000_000
 MAX_STALLED_ATTEMPTS = 2
 FINALIZATION_RESERVE_SECONDS = 120
 OBLIGATION_TIME_MS = 2 * review_budget.REVIEW_TIMEOUT_SECONDS * 1000
+OBLIGATION_ATTEMPTS = 2 * (MAX_UNITS + 1) * 13
 CHANGED_BEFORE_SUBMISSION = "material review basis changed before submission; inspect the current review inputs"
 _request: ContextVar[tuple[str, str | None, int | None] | None] = ContextVar("review_continuation_request", default=None)
 
@@ -102,7 +106,7 @@ def analysis_basis(packet: dict, policy: str) -> str:
                    "body": pull.get("body") or "", "policy": policy})
 
 
-def changed_fields(old: dict, fresh: dict) -> list[str]:
+def changed_fields(old: dict, fresh: dict, *, identity_changed: bool = False) -> list[str]:
     """Record which material inputs moved, without storing their contents."""
     changed = [key for key in sorted(set(old) | set(fresh))
                if key != "pull" and old.get(key) != fresh.get(key)]
@@ -111,6 +115,8 @@ def changed_fields(old: dict, fresh: dict) -> list[str]:
     for key in ("title", "body"):
         if old["pull"].get(key) != fresh["pull"].get(key):
             changed.append("pull." + key)
+    if not changed and identity_changed:
+        changed.append("analysis identity changed; packet fields unchanged")
     return changed
 
 
@@ -126,6 +132,162 @@ def _write(conn, call_id: str, artifact: dict) -> None:
     if len(encoded.encode()) > 128 * 1024:
         raise RuntimeError("review continuation exceeds its receipt bound")
     conn.execute("update calls set artifact=? where id=?", (encoded, call_id))
+
+
+def fund_changed_basis(saved: dict) -> None:
+    """Retain lifetime charges while funding one verified new analysis basis."""
+    saved["allowance_ms"] = saved["spent_ms"] + OBLIGATION_TIME_MS
+    saved["attempt_limit"] = saved["attempts"] + OBLIGATION_ATTEMPTS
+    saved["basis_retained_bytes"] = 0
+
+
+def native_file_inputs(command: list[str], root: Path) -> list[dict]:
+    """Capture the controller-created prompt and schema files before launch."""
+    root = Path(root).resolve(strict=True)
+    files = []
+    for flag in ("--prompt-file", "--output-schema", "--json-schema"):
+        positions = [index for index, item in enumerate(command) if item == flag]
+        if len(positions) > 1 or positions and positions[0] + 1 >= len(command):
+            raise ValueError("provider input file arguments are ambiguous")
+        if not positions:
+            continue
+        value = command[positions[0] + 1]
+        if flag == "--json-schema" and value.lstrip().startswith("{"):
+            continue
+        path = Path(value)
+        if path.parent.resolve(strict=True) != root or path.name not in {"prompt.txt", "verdict.schema.json", "receipt.schema.json"}:
+            raise ValueError("provider input file escaped its owned review directory")
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            before = os.fstat(descriptor)
+            if not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid() or before.st_size > review_evidence.MAX_RECORD_BYTES:
+                raise ValueError("provider input file is not a bounded owned file")
+            with os.fdopen(descriptor, "rb", closefd=False) as source:
+                raw = source.read(review_evidence.MAX_RECORD_BYTES + 1)
+            after = os.fstat(descriptor)
+            if len(raw) != before.st_size or (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
+                raise ValueError("provider input file changed while it was captured")
+            files.append({"flag": flag, "name": path.name, "sha256": sha256(raw).hexdigest(), "content": raw.decode("utf-8")})
+        finally:
+            os.close(descriptor)
+    return files
+
+
+def current_analysis_identity(identity: dict, packet: dict, *, priority: str | None, round_number: int, cap: int) -> str:
+    """Rebuild the same policy identity as a fresh managed review admission."""
+    from . import atoms, pr_approve, pr_review, review_cap
+    from .model_catalog import CATALOG
+
+    if not 1 <= round_number <= cap:
+        raise ValueError("current review round configuration is invalid")
+    module = pr_review if identity["behavior"] == "pr_review" else pr_approve
+    spec = CATALOG.review_model(identity["behavior"], identity["model"])
+    tools = [review_repository.INSPECTION_RULE] if spec.provider == "claude" else []
+    capped = round_number == cap
+    policy = atoms.STRUCTURED_POLICY + " " + review_repository.REQUEST_POLICY
+    round_policy = review_cap.round_policy(round_number, cap, capped)
+    policy = " ".join(part for part in (policy, round_policy) if part)
+    raw = json.dumps(packet)
+    text = atoms.prompt(policy, module.SEVERITY, module.RULES, raw, tools, identity["note"], priority)
+    system = module.SYSTEM + " " + review_repository.POLICY
+    material = atoms.analysis_policy(system, text, raw) + "\n" + json.dumps([capped, round_number, cap])
+    return analysis_basis(packet, material + "\n" + identity["scope"])
+
+
+def probe_held(database, root: str, generation: int, fetch, *, note_sha: str | None = None,
+               scope_sha: str | None = None, current_analysis=None) -> dict:
+    """Compare a released budget hold with its actual current review packet."""
+    def snapshot():
+        with caller_store.connect(database) as conn:
+            row = conn.execute("select actor,behavior,repo,pr_id,model,source,artifact from calls where id=?", (root,)).fetchone()
+            if not row:
+                raise ValueError("held review root is missing")
+            actor, behavior, repo, number, model, source, raw = row
+            saved = json.loads(raw or "{}").get("review_progress", {})
+            reason = saved.get("reason", "")
+            budget = (reason.startswith("cumulative review time allowance exhausted") and analysis_remaining_ms(saved) <= 0
+                      or reason.startswith("cumulative review execution attempts exhausted")
+                      and saved.get("attempts", 0) >= saved.get("attempt_limit", OBLIGATION_ATTEMPTS)
+                      or reason == "cumulative retained review storage allowance exhausted")
+            if saved.get("phase") != "held" or saved.get("owner") is not None or saved.get("generation") != generation \
+                    or not budget or saved.get("finalization") or saved.get("publisher"):
+                raise ValueError("review is not a released budget hold")
+            last = saved.get("last_call")
+            item = conn.execute("select actor,behavior,repo,pr_id,model,source,status,action,outcome,head_sha,review_id,receipts,"
+                                "review_comments,error_code,artifact,resource_ownership,resources_settled_at,prompt,expected_head from calls where id=?",
+                                (last,)).fetchone()
+            if not item:
+                raise ValueError("held review Call is missing")
+            (last_actor, last_behavior, last_repo, last_number, last_model, last_source, status, action, outcome, head,
+             review_id, receipts, comments, code, last_raw, ownership, settled, note, expected_head) = item
+            last_artifact = json.loads(last_raw or "{}")
+            link, context = last_artifact.get("review_resume") or {}, last_artifact.get("review_context") or {}
+            slot = link.get("slot")
+            valid = ((actor, behavior, repo, number, model, source) == (last_actor, last_behavior, last_repo, last_number, last_model, last_source)
+                     and behavior in {"pr_review", "pr_approve"} and status == "failed" and action == "not_started"
+                     and outcome in {"incomplete", "preflight_failed"} and code == "review_continuation_held"
+                     and all(value is None for value in (head, review_id, receipts, comments))
+                     and last_artifact.get("phase") == "reviewing" and last_artifact.get("review_response") is None
+                     and link.get("root_call") == root and link.get("generation") == generation and link.get("basis") == saved.get("basis")
+                     and isinstance(slot, str) and context.get("model") == model
+                     and context.get("repository") == repo and str(context.get("pull_number")) == str(number)
+                     and context.get("head_sha") == expected_head
+                     and re.fullmatch(r"[0-9a-f]{40}", str(context.get("head_sha", "")))
+                     and re.fullmatch(r"[0-9a-f]{64}", str(context.get("analysis_sha", "")))
+                     and saved.get("basis") == digest({"analysis": context["analysis_sha"], "actor": actor,
+                                                       "behavior": behavior, "model": model, "slot": slot,
+                                                       "policy": review_budget.REVIEW_POLICY})
+                     and resource_ownership.publication_released(settled, ownership, last_artifact))
+            if not valid:
+                raise ValueError("held review lacks matching no-write and resource-release proof")
+            exists = conn.execute("select 1 from sqlite_master where type='table' and name='review_evidence_inputs'").fetchone()
+            try:
+                old = review_evidence.basis_packet(conn, root, saved.get("supersessions", 0)) if exists else None
+            except (ValueError, RuntimeError, TypeError):
+                old = None
+            epoch_row = conn.execute("select baseline_missing from review_evidence_epochs where root=? and epoch=?",
+                                     (root, saved.get("supersessions", 0))).fetchone() if exists else None
+            if old is None and current_analysis is None:
+                raise ValueError("held review's original input packet is unavailable")
+            if old is not None and (old.get("repository"), str(old.get("pull_number")), old.get("head_sha")) != (repo, str(number), context["head_sha"]):
+                raise ValueError("held review packet differs from its admitted target")
+            return {"root": root, "last_call": last, "generation": generation, "actor": actor, "behavior": behavior,
+                    "repository": repo, "number": str(number), "head": context["head_sha"], "model": model, "slot": slot,
+                    "source": source, "basis": saved["basis"], "packet": old,
+                    "basis_available": old is not None and not (epoch_row and epoch_row[0]),
+                    "analysis_sha": context["analysis_sha"], "note": note or "", "scope": last_artifact.get("review_scope") or "",
+                    "note_sha": sha256((note or "").encode()).hexdigest(),
+                    "scope_sha": sha256((last_artifact.get("review_scope") or "").encode()).hexdigest()}
+
+    before = snapshot()
+    if any(value is not None and not re.fullmatch(r"[0-9a-f]{64}", value) for value in (note_sha, scope_sha)):
+        raise ValueError("current review configuration hash is invalid")
+    fresh = fetch(before)
+    if not isinstance(fresh, dict) or (fresh.get("repository"), str(fresh.get("pull_number")), fresh.get("head_sha")) != \
+            (before["repository"], before["number"], before["head"]):
+        raise ValueError("current review packet differs from the held target")
+    old_analysis = before["analysis_sha"] if current_analysis else analysis_basis(before["packet"], "")
+    new_analysis = current_analysis(before, fresh) if current_analysis else analysis_basis(fresh, "")
+    if not isinstance(new_analysis, str) or not re.fullmatch(r"[0-9a-f]{64}", new_analysis):
+        raise ValueError("current review analysis identity is invalid")
+    old_digest = digest({"analysis": old_analysis, "note": before["note_sha"], "scope": before["scope_sha"]})
+    fresh_digest = digest({"analysis": new_analysis, "note": note_sha or before["note_sha"], "scope": scope_sha or before["scope_sha"]})
+    if snapshot() != before:
+        raise ValueError("held review changed during input observation")
+    return {key: before[key] for key in ("root", "last_call", "generation", "actor", "behavior", "repository", "number", "head", "model", "slot", "source", "basis")} | {
+        "changed": old_digest != fresh_digest, "old_input_sha": old_digest, "input_sha": fresh_digest,
+        "basis_available": before["basis_available"]}
+
+
+def record_evidence_gap(conn, call_id: str, current: dict, root: str, epoch: int, coverage: str) -> None:
+    if coverage == "native_stream_recorded":
+        return
+    current["review_evidence_gap"] = {"root_call": root, "epoch": epoch, "coverage": coverage}
+    message = "Superseded review replay evidence is incomplete or unverified."
+    diagnostic = diagnostic_envelope(operation="caller.review-evidence", phase="analysis", outcome="incomplete_evidence",
+                                     severity="warning", message=message, call_id=call_id)
+    conn.execute("update calls set diagnostic=case when diagnostic is null then ? else diagnostic end where id=?",
+                 (json.dumps(diagnostic), call_id))
 
 
 def authority(conn, call_id: str, artifact: dict, *, publishing: bool = False) -> str | None:
@@ -186,6 +348,8 @@ class Session:
         self.root = resume.split(":")[0] if resume else self.call
         self.saved = {}
         self.finalization = None
+        self.evidence_gap = None
+        transitioned = False
         expected = int(resume.split(":")[1]) if resume else 0
         self.generation = expected
         self.meter = monotonic()
@@ -207,10 +371,17 @@ class Session:
                     "and (json_extract(artifact,'$.review_progress.basis')=? or "
                     "(json_extract(artifact,'$.review_progress.finalization.slot')=? "
                     "and json_extract(artifact,'$.review_context.head_sha')=? "
-                    "and json_extract(artifact,'$.review_context.context_sha')=?)) "
-                    "order by json_extract(artifact,'$.review_progress.finalization.slot') is not null desc limit 1",
+                    "and json_extract(artifact,'$.review_context.context_sha')=?) or "
+                    "(source=? and model=? and json_extract(artifact,'$.review_resume.slot')=? "
+                    "and json_extract(artifact,'$.review_context.head_sha')=? "
+                    "and json_extract(artifact,'$.review_progress.phase')='held' "
+                    "and (json_extract(artifact,'$.review_progress.reason') like 'cumulative review time allowance exhausted%' "
+                    "or json_extract(artifact,'$.review_progress.reason') like 'cumulative review execution attempts exhausted%' "
+                    "or json_extract(artifact,'$.review_progress.reason')='cumulative retained review storage allowance exhausted'))) "
+                    "order by json_extract(artifact,'$.review_progress.finalization.slot') is not null desc, started_at desc limit 1",
                     (json.loads(packet)["repository"], str(json.loads(packet)["pull_number"]), row[0], row[1], basis,
-                     slot, current["review_context"]["head_sha"], current["review_context"]["context_sha"])).fetchone()
+                     slot, current["review_context"]["head_sha"], current["review_context"]["context_sha"],
+                     row[4], model, slot, current["review_context"]["head_sha"])).fetchone()
                 if existing:
                     self.root = existing[0]
                     self.saved = json.loads(existing[1])["review_progress"]
@@ -220,8 +391,51 @@ class Session:
                     paused = self.saved["phase"] == "paused" or (
                         self.saved["phase"] == "held" and self.saved.get("reason") == CHANGED_BEFORE_SUBMISSION)
                     waiting_for_source = self.saved["phase"] == "awaiting_source"
-                    if not ((paused and row[4] in {"poise:review-new-prs", "poise:approve-prs"} or waiting_for_source)
-                            and self.saved["basis"] == basis and self.saved["owner"] is None and not self.saved.get("finalization")
+                    held_budget = self.saved["phase"] == "held" and self.saved["basis"] != basis and (
+                        self.saved.get("reason", "").startswith("cumulative review time allowance exhausted")
+                        or self.saved.get("reason", "").startswith("cumulative review execution attempts exhausted")
+                        or self.saved.get("reason") == "cumulative retained review storage allowance exhausted")
+                    reason = self.saved.get("reason", "")
+                    unchanged_budget = (self.saved["phase"] == "held" and self.saved["basis"] == basis
+                        and self.saved["owner"] is None and not self.saved.get("finalization") and not self.saved.get("publisher")
+                        and (reason.startswith("cumulative review time allowance exhausted") and analysis_remaining_ms(self.saved) <= 0
+                             or reason.startswith("cumulative review execution attempts exhausted")
+                             and self.saved["attempts"] >= self.saved.get("attempt_limit", OBLIGATION_ATTEMPTS)
+                             or reason == "cumulative retained review storage allowance exhausted"))
+                    if unchanged_budget:
+                        previous = conn.execute("select actor,behavior,repo,pr_id,model,source,status,action,outcome,head_sha,review_id,receipts,"
+                                                "review_comments,error_code,artifact,resource_ownership,resources_settled_at,expected_head from calls where id=?",
+                                                (self.saved.get("last_call"),)).fetchone()
+                        if previous:
+                            (prev_actor, prev_behavior, prev_repo, prev_number, prev_model, prev_source, status, action, outcome, head,
+                             review_id, receipts, comments, code, prev_raw, ownership, settled, prev_expected) = previous
+                            prev_artifact = json.loads(prev_raw or "{}")
+                            prev_link = prev_artifact.get("review_resume") or {}
+                            safe = ((prev_actor, prev_behavior, prev_repo, prev_number, prev_model, prev_source)
+                                    == (row[0], row[1], row[6], row[7], model, row[4])
+                                    and status == "failed" and action == "not_started" and outcome in {"incomplete", "preflight_failed"}
+                                    and code == "review_continuation_held" and all(value is None for value in (head, review_id, receipts, comments))
+                                    and prev_artifact.get("phase") == "reviewing" and prev_artifact.get("review_response") is None
+                                    and prev_expected == context["head_sha"]
+                                    and (prev_artifact.get("review_context") or {}).get("analysis_sha") == context["analysis_sha"]
+                                    and prev_link.get("root_call") == self.root and prev_link.get("generation") == self.generation
+                                    and prev_link.get("basis") == basis and prev_link.get("slot") == slot
+                                    and resource_ownership.publication_released(settled, ownership, prev_artifact))
+                            if safe:
+                                self.generation += 1
+                                self.saved.update(generation=self.generation, last_call=self.call)
+                                original = _artifact(conn, self.root)
+                                original["review_progress"] = self.saved
+                                _write(conn, self.root, original)
+                                current["review_resume"] = {"root_call": self.root, "generation": self.generation, "basis": basis,
+                                    "slot": slot, "analysis_sha": context["analysis_sha"],
+                                    "verification_sha": digest(current.get("verification_candidates", {}))}
+                                _write(conn, self.call, current)
+                                conn.commit()
+                                self.stop(reason)
+                    if not (((paused and row[4] in {"poise:review-new-prs", "poise:approve-prs"} or waiting_for_source)
+                             and self.saved["basis"] == basis or held_budget)
+                            and self.saved["owner"] is None and not self.saved.get("finalization")
                             and not self.saved.get("publisher")):
                         self.stop(f"saved review already exists; resume {self.root}:{self.generation}")
                     expected = self.generation
@@ -231,6 +445,7 @@ class Session:
             if saved:
                 self.saved = saved
             if resume:
+                refreshed_basis = False
                 if not saved:
                     self.stop("review continuation checkpoint is missing")
                 original_source = conn.execute("select source from calls where id=?", (self.root,)).fetchone()[0]
@@ -268,26 +483,54 @@ class Session:
                     self.stop("review source acquisition was replaced by a later Call")
                 if saved["basis"] != basis and not reconciling:
                     previous_artifact = json.loads(previous[3] or "{}")
-                    previous_identity = conn.execute("select actor,behavior,repo,pr_id from calls where id=?", (saved["last_call"],)).fetchone()
+                    previous_identity = conn.execute("select actor,behavior,repo,pr_id,model from calls where id=?", (saved["last_call"],)).fetchone()
                     old_response = previous_artifact.get("review_response")
                     unsubmitted_finalization = (self.finalization is not None
                         and self.finalization.get("step") in {"remap", "ready"}
                         and not self.finalization.get("followup")
                         and old_response is not None
                         and self.finalization.get("response_sha") == digest(old_response))
+                    old_context = previous_artifact.get("review_context") or {}
+                    old_analysis = old_context.get("analysis_sha")
+                    refreshed_basis = (isinstance(old_analysis, str) and bool(re.fullmatch(r"[0-9a-f]{64}", old_analysis))
+                        and old_analysis != context.get("analysis_sha"))
+                    reason = saved.get("reason", "")
+                    budget_hold = saved["phase"] == "held" and saved.get("owner") is None and refreshed_basis and (
+                        reason.startswith("cumulative review time allowance exhausted") and analysis_remaining_ms(saved) <= 0
+                        or reason.startswith("cumulative review execution attempts exhausted")
+                        and saved["attempts"] >= saved.get("attempt_limit", OBLIGATION_ATTEMPTS)
+                        or reason == "cumulative retained review storage allowance exhausted")
                     safe = (waiting_for_source or saved["phase"] in {"paused", "finalizing"} or saved["phase"] == "held"
-                            and saved.get("reason") == CHANGED_BEFORE_SUBMISSION) \
+                            and (saved.get("reason") == CHANGED_BEFORE_SUBMISSION or budget_hold)) \
                         and (self.finalization is None and old_response is None or unsubmitted_finalization) \
                         and not saved.get("publisher") \
-                        and previous_identity == (row[0], row[1], row[6], row[7]) \
+                        and previous_identity == (row[0], row[1], row[6], row[7], model) \
                         and previous_artifact.get("phase") == "reviewing" \
                         and all(value is None for value in previous[4:]) \
                         and previous_artifact.get("review_resume", {}).get("slot") == slot
                     if not safe:
                         self.stop("material review basis changed; saved analysis and repair verifications are invalid")
+                    transitioned = True
+                    review_evidence.initialize(conn)
+                    old_epoch = saved.get("supersessions", 0)
+                    try:
+                        old_packet = review_evidence.basis_packet(conn, self.root, old_epoch)
+                        fields = changed_fields(old_packet, json.loads(packet), identity_changed=refreshed_basis) if old_packet else ["prior inputs unavailable"]
+                    except (ValueError, RuntimeError, KeyError, TypeError):
+                        old_packet = None
+                        fields = ["prior inputs unavailable"]
+                    evidence_status = review_evidence.supersede(conn, self.root, old_epoch, basis=saved["basis"],
+                                              next_basis=basis, changed_fields=fields, now=time())
+                    if old_packet is None and evidence_status == "native_stream_recorded":
+                        evidence_status = "incomplete"
+                        conn.execute("update review_evidence_epochs set coverage=? where root=? and epoch=?",
+                                     (evidence_status, self.root, old_epoch))
+                    saved["superseded_evidence"] = {"epoch": old_epoch, "coverage": evidence_status}
+                    if evidence_status != "native_stream_recorded":
+                        self.evidence_gap = (old_epoch, evidence_status)
                     saved["superseded_basis"] = saved["basis"]
                     saved["supersessions"] = saved.get("supersessions", 0) + 1
-                    saved["superseded_fields"] = ["prior inputs unavailable"]
+                    saved["superseded_fields"] = fields
                     if self.finalization:
                         saved["superseded_finalization"] = saved.pop("finalization")
                         self.finalization = None
@@ -310,6 +553,8 @@ class Session:
                         self.stop("material review basis changed; original finalization cannot publish")
                 used = review_budget.usage()
                 saved["spent_ms"] += math.ceil((used["used_seconds"] if used else 0) * 1000)
+                if refreshed_basis:
+                    fund_changed_basis(saved)
             else:
                 if saved is not None:
                     self.stop("review continuation already exists on this Call")
@@ -317,7 +562,7 @@ class Session:
                 saved = {"basis": basis, "generation": 0, "phase": "analyzing", "owner": None,
                          "allowance_ms": OBLIGATION_TIME_MS,
                          "spent_ms": math.ceil((used["used_seconds"] if used else 0) * 1000),
-                         "retained_bytes": 0, "attempts": 0, "complete": False}
+                         "retained_bytes": 0, "basis_retained_bytes": 0, "attempts": 0, "complete": False}
             saved.update(owner=self.call, last_call=self.call, generation=expected + 1,
                          phase="publishing" if self.finalization and self.finalization["step"] == "submitting"
                          else "finalizing" if self.finalization else "analyzing")
@@ -326,6 +571,8 @@ class Session:
             original["review_progress"] = saved
             _write(conn, self.root, original)
             current = _artifact(conn, self.call)
+            if self.evidence_gap:
+                record_evidence_gap(conn, self.call, current, self.root, *self.evidence_gap)
             if self.finalization:
                 current["review_response"] = response
                 if self.finalization["step"] == "submitting":
@@ -354,6 +601,8 @@ class Session:
                                        "verification_sha": digest(current.get("verification_candidates", {})),
                                        **publication}
             self.retain_progress(conn, saved, current)
+        if self.evidence_gap:
+            progress.review_evidence_warning()
         self.meter = monotonic()
         self.live_packet = packet
         self.packet = packet
@@ -365,6 +614,8 @@ class Session:
             self.state = {"unit": 0, "results": [], "inspection": [], "pending": [],
                           "provisional": [], "verified": {}, "stalled": 0}
             self.manifest = None
+        if saved["phase"] == "analyzing":
+            self.require_basis(packet, prior_missing=bool(resume) and not transitioned and self.root != self.call)
         if self.finalization:
             if self.state["unit"] != len(self.manifest["units"]) + 1 \
                     or len(self.state["results"]) != self.state["unit"]:
@@ -541,6 +792,14 @@ class Session:
                 or not isinstance(reference["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", reference["sha256"]) \
                 or type(reference["bytes"]) is not int or not 0 < reference["bytes"] <= MAX_STORAGE_BYTES:
             self.stop("review evidence reference is malformed")
+        try:
+            with caller_store.connect(self.database) as conn:
+                exists = conn.execute("select 1 from sqlite_master where type='table' and name='review_evidence_artifacts'").fetchone()
+                value, found = review_evidence.get_artifact(conn, self.root, reference) if exists else (None, False)
+            if found:
+                return value
+        except (OSError, ValueError, RuntimeError) as error:
+            self.stop(f"retained review evidence is missing or malformed: {error}")
         path = caller_store.response(self.responses / f"{reference['id']}.txt", self.responses)
         try:
             with path.open("rb") as handle:
@@ -552,19 +811,89 @@ class Session:
             self.stop(f"retained review evidence is missing or malformed: {error}")
 
     def put(self, value) -> dict:
-        raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-        reference = {"id": uuid4().hex, "sha256": sha256(raw.encode()).hexdigest(), "bytes": len(raw.encode())}
-        # Charge before allocation. An interruption or orphaned write cannot
-        # restore storage allowance on restart.
+        raw = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+        reference = {"id": uuid4().hex, "sha256": sha256(raw).hexdigest(), "bytes": len(raw)}
+        if reference["bytes"] > MAX_STORAGE_BYTES:
+            self.stop("cumulative retained review storage allowance exhausted")
+        compressed = zlib.compress(raw)
         with caller_store.connect(self.database) as conn:
             conn.execute("begin immediate")
             original, saved = self.owned(conn)
-            if saved["retained_bytes"] + reference["bytes"] > MAX_STORAGE_BYTES:
+            active = saved.get("basis_retained_bytes", saved["retained_bytes"])
+            if active + reference["bytes"] > MAX_STORAGE_BYTES:
                 self.stop("cumulative retained review storage allowance exhausted")
+            try:
+                review_evidence.admit_storage(caller_store.directory(self.database.parent), len(raw))
+            except (review_evidence.CapacityError, OSError) as error:
+                self.stop(f"review evidence storage admission failed: {error}")
             saved["retained_bytes"] += reference["bytes"]
+            saved["basis_retained_bytes"] = active + reference["bytes"]
+            review_evidence.initialize(conn)
+            epoch = saved.get("supersessions", 0)
+            review_evidence.open_epoch(conn, self.root, epoch, saved["basis"])
+            review_evidence.put_artifact(conn, self.root, epoch, reference, raw, compressed=compressed)
             _write(conn, self.root, original)
-        caller_store.write_response_text(self.responses / f"{reference['id']}.txt", self.responses, raw)
         return reference
+
+    def record_provider_event(self, value: dict) -> None:
+        try:
+            packed = review_evidence.prepare(value)
+        except review_evidence.CapacityError as error:
+            self.stop(str(error))
+        with caller_store.connect(self.database) as conn:
+            conn.execute("begin immediate")
+            original, saved = self.owned(conn)
+            try:
+                review_evidence.admit_storage(caller_store.directory(self.database.parent), len(packed[0]))
+            except (review_evidence.CapacityError, OSError) as error:
+                self.stop(f"review evidence storage admission failed: {error}")
+            review_evidence.initialize(conn)
+            sequence = saved.get("evidence_sequence", 0) + 1
+            review_evidence.record(conn, self.root, saved.get("supersessions", 0), sequence,
+                                   basis=saved["basis"], value=value, packed=packed)
+            saved["evidence_sequence"] = sequence
+            _write(conn, self.root, original)
+
+    def retain_basis(self, packet: str, *, prior_missing: bool = False) -> None:
+        """Retain the exact pre-staging packet once per material basis."""
+        with caller_store.connect(self.database) as conn:
+            exists = conn.execute("select 1 from sqlite_master where type='table' and name='review_evidence_inputs'").fetchone()
+            if exists and conn.execute("select 1 from review_evidence_inputs where root=? and epoch=? and kind='basis'",
+                                       (self.root, self.saved.get("supersessions", 0))).fetchone():
+                return
+        try:
+            packed = review_evidence.prepare({"type": "basis", "packet": json.loads(packet)})
+        except review_evidence.CapacityError as error:
+            self.stop(str(error))
+        with caller_store.connect(self.database) as conn:
+            conn.execute("begin immediate")
+            original, saved = self.owned(conn)
+            review_evidence.initialize(conn)
+            epoch = saved.get("supersessions", 0)
+            if conn.execute("select 1 from review_evidence_inputs where root=? and epoch=? and kind='basis'", (self.root, epoch)).fetchone():
+                return
+            try:
+                review_evidence.admit_storage(caller_store.directory(self.database.parent), len(packed[0]))
+            except (review_evidence.CapacityError, OSError) as error:
+                self.stop(f"review evidence storage admission failed: {error}")
+            sequence = saved.get("evidence_sequence", 0) + 1
+            review_evidence.record(conn, self.root, epoch, sequence, basis=saved["basis"], value={"type": "basis"}, packed=packed)
+            if prior_missing:
+                conn.execute("update review_evidence_epochs set baseline_missing=1 where root=? and epoch=?", (self.root, epoch))
+            saved["evidence_sequence"] = sequence
+            _write(conn, self.root, original)
+            if prior_missing:
+                current = _artifact(conn, self.call)
+                record_evidence_gap(conn, self.call, current, self.root, epoch, "incomplete")
+                _write(conn, self.call, current)
+        if prior_missing:
+            progress.review_evidence_warning()
+
+    def require_basis(self, packet: str, *, prior_missing: bool = False) -> None:
+        try:
+            self.retain_basis(packet, prior_missing=prior_missing)
+        except Continuation as error:
+            self.pause(str(error), terminal=True)
 
     def retain_progress(self, conn, saved: dict, current: dict) -> None:
         current["review_resume"]["generation"] = self.generation
@@ -642,10 +971,21 @@ class Session:
             slot = _request.get()[0]
             basis = digest({"analysis": context["analysis_sha"], "actor": row[0],
                             "behavior": row[1], "model": model, "slot": slot, "policy": review_budget.REVIEW_POLICY})
+            old_analysis = (current.get("review_context") or {}).get("analysis_sha")
+            fields = changed_fields(json.loads(self.live_packet), json.loads(packet),
+                                    identity_changed=old_analysis != context.get("analysis_sha"))
+            review_evidence.initialize(conn)
+            old_epoch = saved.get("supersessions", 0)
+            evidence_status = review_evidence.supersede(conn, self.root, old_epoch, basis=saved["basis"],
+                                      next_basis=basis, changed_fields=fields, now=time())
+            saved["superseded_evidence"] = {"epoch": old_epoch, "coverage": evidence_status}
             saved["spent_ms"] += math.ceil((monotonic() - self.meter) * 1000)
+            if isinstance(old_analysis, str) and re.fullmatch(r"[0-9a-f]{64}", old_analysis) \
+                    and old_analysis != context.get("analysis_sha"):
+                fund_changed_basis(saved)
             saved["superseded_basis"] = saved["basis"]
             saved["supersessions"] = saved.get("supersessions", 0) + 1
-            saved["superseded_fields"] = changed_fields(json.loads(self.live_packet), json.loads(packet))
+            saved["superseded_fields"] = fields
             if finalization:
                 saved["superseded_finalization"] = saved.pop("finalization")
                 self.finalization = None
@@ -655,6 +995,8 @@ class Session:
             saved.update(basis=basis, generation=self.generation, phase="analyzing", complete=False)
             _write(conn, self.root, original)
             current = _artifact(conn, self.call)
+            if evidence_status != "native_stream_recorded":
+                record_evidence_gap(conn, self.call, current, self.root, old_epoch, evidence_status)
             current.pop("review_checkpoint", None)
             current.pop("review_response", None)
             current["review_context"] = context
@@ -664,11 +1006,14 @@ class Session:
                 analysis_sha=current["review_context"]["analysis_sha"],
                 verification_sha=digest(current.get("verification_candidates", {})))
             _write(conn, self.call, current)
+        if evidence_status != "native_stream_recorded":
+            progress.review_evidence_warning()
         self.meter = monotonic()
         self.live_packet = self.packet = packet
         self.state = {"unit": 0, "results": [], "inspection": [], "pending": [],
                       "provisional": [], "verified": {}, "stalled": 0}
         self.manifest = None
+        self.require_basis(packet)
 
     def funded(self, function, seconds: float, *, reserve: float = 0):
         with caller_store.connect(self.database) as conn:
@@ -679,7 +1024,7 @@ class Session:
                 if saved["complete"] else analysis_remaining_ms(saved)
             if remaining_ms <= 0:
                 self.stop("cumulative review time allowance exhausted")
-            if saved["attempts"] >= 2 * (MAX_UNITS + 1) * 13:
+            if saved["attempts"] >= saved.get("attempt_limit", OBLIGATION_ATTEMPTS):
                 self.stop("cumulative review execution attempts exhausted")
             grant = min(seconds, remaining_ms / 1000)
             reserved = min(remaining_ms, math.ceil(grant * 1000))
@@ -892,7 +1237,40 @@ def _analyze_once(pwd, system, text, model, behavior, pr, actor, head, seconds, 
             session.checkpoint()
 
             def funded_ask(work, spec, policy, prompt, schema, observer, timeout):
-                return session.funded(lambda grant: ask(work, spec, policy, prompt, schema, observer, grant), timeout)
+                def invoke(grant):
+                    session.record_provider_event({"type": "request", "model": spec.identity, "system": policy,
+                                                   "prompt": prompt, "schema": schema})
+                    class EvidenceWatch:
+                        def __getattr__(self, name):
+                            return getattr(observer, name)
+
+                        def run(self, command, *, input, cwd, timeout, env, provider=None):
+                            try:
+                                files = native_file_inputs(command, work)
+                            except (OSError, UnicodeError, ValueError) as error:
+                                session.stop(f"provider input evidence could not be captured: {error}")
+                            session.record_provider_event({"type": "native_request", "provider": provider,
+                                                           "command": command, "input": input, "files": files})
+                            try:
+                                done = observer.run(command, input=input, cwd=cwd, timeout=timeout, env=env, provider=provider)
+                            except BaseException as error:
+                                session.record_provider_event({"type": "native_incomplete", "cause": type(error).__name__})
+                                raise
+                            if len(done.stdout) <= 4_000_000:
+                                session.record_provider_event({"type": "native_result", "returncode": done.returncode,
+                                                               "stdout": done.stdout})
+                            else:
+                                chunks = (len(done.stdout) + 3_999_999) // 4_000_000
+                                for index in range(chunks):
+                                    session.record_provider_event({"type": "native_chunk", "index": index,
+                                                                   "text": done.stdout[index * 4_000_000:(index + 1) * 4_000_000]})
+                                session.record_provider_event({"type": "native_result", "returncode": done.returncode, "chunks": chunks})
+                            return done
+
+                    response = ask(work, spec, policy, prompt, schema, EvidenceWatch(), grant)
+                    session.record_provider_event({"type": "response", "output": response})
+                    return response
+                return session.funded(invoke, timeout)
 
             class Inspection:
                 def inspect(self, requests, *, timeout_s):

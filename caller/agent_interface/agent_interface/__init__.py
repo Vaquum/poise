@@ -3381,6 +3381,101 @@ def _main():
     if sys.argv[1:] == ["--native-capability"]:
         print(json.dumps(native_namespace.capability()))
         return
+    if sys.argv[1] == "--probe-held-review":
+        import argparse
+        import tempfile
+        parser = argparse.ArgumentParser(prog="agent-interface --probe-held-review")
+        parser.add_argument("--root", required=True)
+        parser.add_argument("--generation", required=True, type=int)
+        parser.add_argument("--priority", choices=["p0", "p1", "p2", "p3", "p4"])
+        parser.add_argument("--note-sha")
+        parser.add_argument("--scope-sha")
+        parser.add_argument("--review-round", type=int)
+        parser.add_argument("--review-cap", type=int)
+        args = parser.parse_args(sys.argv[2:])
+        if not re.fullmatch(r"[0-9a-f]{32}", args.root) or args.generation < 1:
+            raise ValueError("invalid held review identity")
+        if (args.review_round is None) != (args.review_cap is None):
+            raise ValueError("held review probe requires both round and cap")
+        if not (caller_store.directory(DB.parent) / DB.name).is_file():
+            raise RuntimeError("Caller database is unavailable for held review observation")
+        with tempfile.TemporaryDirectory(prefix="caller-review-probe-") as cwd, review_budget.ReviewBudget(seconds=25, cap=25):
+            def fetch(identity):
+                url = f"https://github.com/{identity['repository']}/pull/{identity['number']}"
+                since = atoms.last_reviewed_head(cwd, url, identity["actor"]) if identity["behavior"] == "pr_approve" else None
+                if since == identity["head"]:
+                    since = None
+                try:
+                    packet = atoms.packet(cwd, url, identity["actor"], identity["head"], args.priority or (identity["packet"] or {}).get("p"),
+                                          since, manifest=True, fresh=True)
+                except atoms.AgentPreflightError as error:
+                    if since is None or error.code != "review_since_head_unknown":
+                        raise
+                    packet = atoms.packet(cwd, url, identity["actor"], identity["head"], args.priority or (identity["packet"] or {}).get("p"),
+                                          None, manifest=True, fresh=True)
+                return json.loads(packet)
+            result = review_continuation.probe_held(DB, args.root, args.generation, fetch,
+                note_sha=args.note_sha, scope_sha=args.scope_sha,
+                current_analysis=(lambda identity, packet: review_continuation.current_analysis_identity(identity, packet,
+                    priority=args.priority or (identity["packet"] or {}).get("p"), round_number=args.review_round, cap=args.review_cap))
+                if args.review_round is not None else None)
+        print(json.dumps(result))
+        return
+    if sys.argv[1] == "--read-review-evidence":
+        import argparse
+        from . import review_evidence
+        parser = argparse.ArgumentParser(prog="agent-interface --read-review-evidence")
+        parser.add_argument("--root", required=True)
+        parser.add_argument("--epoch", required=True, type=int)
+        selection = parser.add_mutually_exclusive_group()
+        selection.add_argument("--sequence", type=int)
+        selection.add_argument("--artifact")
+        args = parser.parse_args(sys.argv[2:])
+        if not re.fullmatch(r"[0-9a-f]{32}", args.root) or args.epoch < 0 \
+                or args.sequence is not None and args.sequence < 0 \
+                or args.artifact is not None and not re.fullmatch(r"[0-9a-f]{32}", args.artifact):
+            raise ValueError("invalid review evidence identifier")
+        if not (caller_store.directory(DB.parent) / DB.name).is_file():
+            raise RuntimeError("Caller database is unavailable for review evidence")
+        with caller_store.connect(DB, timeout=2) as conn:
+            exists = conn.execute("select 1 from sqlite_master where type='table' and name='review_evidence_epochs'").fetchone()
+            if not exists:
+                raise ValueError("review evidence not found")
+            if args.sequence is None and args.artifact is None:
+                result = review_evidence.inventory(conn, args.root, args.epoch)
+                if result is None:
+                    raise ValueError("review evidence not found")
+            else:
+                result = review_evidence.read_item(conn, args.root, args.epoch,
+                                                   sequence=args.sequence, artifact=args.artifact)
+        print(json.dumps(result, ensure_ascii=False))
+        return
+    if sys.argv[1] == "--reclaim-review-evidence":
+        import argparse
+        from . import review_evidence
+        parser = argparse.ArgumentParser(prog="agent-interface --reclaim-review-evidence")
+        parser.add_argument("--dry-run", action="store_true")
+        args = parser.parse_args(sys.argv[2:])
+        if not (caller_store.directory(DB.parent) / DB.name).is_file():
+            raise RuntimeError("Caller database is unavailable for review evidence retention")
+        with closing(caller_store.connect(DB, timeout=2)) as conn:
+            with conn:
+                if not args.dry_run:
+                    conn.execute("pragma secure_delete=on")
+                conn.execute("begin immediate")
+                exists = conn.execute("select 1 from sqlite_master where type='table' and name='review_evidence_epochs'").fetchone()
+                now = time()
+                unproven = []
+                retired = review_evidence.retire_completed(conn, now=now, dry_run=args.dry_run, unproven=unproven) if exists else 0
+                result = review_evidence.expire(conn, now=now, dry_run=args.dry_run) if exists else {
+                    "records": 0, "bytes": 0, "more": False, "clock_unavailable": False, "clock_waiting": False}
+                pending_row = conn.execute("select erase_pending from review_evidence_clock where singleton=1").fetchone() if exists else None
+                pending = bool(pending_row and pending_row[0])
+            result["open_gap"] = review_evidence.pending_gap(conn) if exists else None
+            result["retirement_gap"] = unproven[0] if unproven else None
+        result["erase_pending"] = review_evidence.finish_erasure(DB) if exists and not args.dry_run else pending
+        print(json.dumps({"version": 1, "dry_run": args.dry_run, "retired": retired, **result}))
+        return
     if sys.argv[1] == "--reclaim-native-resources":
         import argparse
         from . import native_cleanup
