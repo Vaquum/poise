@@ -1734,7 +1734,7 @@ class TestReviewContinuation(TestCase):
         self.assertEqual(len(self.posts), 1)
 
     def test_returning_head_never_replaces_an_unproven_superseded_review(self):
-        for cause in ("unsettled", "receipt", "uncertain", "operator_stop", "different_slot"):
+        for cause in ("unsettled", "receipt", "uncertain", "operator_stop", "other_error", "different_slot"):
             with self.subTest(cause=cause):
                 node = packet()
                 node["pull"]["title"] = cause
@@ -1750,7 +1750,8 @@ class TestReviewContinuation(TestCase):
                     conn.execute("update calls set status='superseded',action=null,outcome='superseded',head_sha=?,artifact=?, "
                                  "resources_settled_at=?,review_id=?,error_code=? where id=?",
                                  ("c" * 40, json.dumps(artifact), None if cause == "unsettled" else 1,
-                                  "123" if cause == "receipt" else None, "stopped" if cause == "operator_stop" else None, old))
+                                  "123" if cause == "receipt" else None,
+                                  "stopped" if cause == "operator_stop" else "unknown" if cause == "other_error" else None, old))
                 with self.call(node, units_per_call=6):
                     with self.assertRaisesRegex(continuation.Continuation, "saved review already exists"):
                         continuation.Session(json.dumps(node), MODEL.identity)

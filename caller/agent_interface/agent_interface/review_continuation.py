@@ -149,7 +149,7 @@ def replaced_head_checkpoint(conn, root: str, original: dict, identity: tuple, s
         link = artifact.get("review_resume") or {}
         return ((actor, behavior, repo, number, model, source) == identity
                 and status == "superseded" and action is None and outcome == "superseded"
-                and code not in {"stopping", "stopped"}
+                and code is None
                 and expected == head and isinstance(observed, str) and re.fullmatch(r"[0-9a-f]{40}", observed)
                 and observed != head and all(value is None for value in (review_id, receipts, comments))
                 and artifact.get("phase") == "reviewing" and artifact.get("review_response") is None
