@@ -3467,6 +3467,8 @@ def _main():
                 now = time()
                 unproven = []
                 retired = review_evidence.retire_completed(conn, now=now, dry_run=args.dry_run, unproven=unproven) if exists else 0
+                if exists:
+                    retired += review_evidence.retire_idle(conn, now=now, dry_run=args.dry_run, unproven=unproven)
                 result = review_evidence.expire(conn, now=now, dry_run=args.dry_run) if exists else {
                     "records": 0, "bytes": 0, "more": False, "clock_unavailable": False, "clock_waiting": False}
                 pending_row = conn.execute("select erase_pending from review_evidence_clock where singleton=1").fetchone() if exists else None

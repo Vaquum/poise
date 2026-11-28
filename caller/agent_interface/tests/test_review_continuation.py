@@ -748,6 +748,80 @@ class TestReviewContinuation(TestCase):
             evidence = review_evidence.inventory(conn, root, 0)
         self.assertEqual(evidence["changed_fields"], ["analysis identity changed; packet fields unchanged"])
 
+    def test_expired_idle_checkpoint_restarts_without_resetting_spend(self):
+        node = packet()
+        with self.call(node, units_per_call=6) as root:
+            session = continuation.Session(json.dumps(node), MODEL.identity)
+            session.require_basis(json.dumps(node))
+            session.initialize(self.repository)
+            session.funded(lambda _grant: setattr(self.clock, "now", self.clock.now + 10), 20)
+            with self.assertRaises(continuation.Continuation):
+                session.pause("checkpoint ready")
+        before = self.saved(root)
+        self.assertIsNotNone(before["checkpoint"])
+        with sqlite3.connect(api.DB) as conn:
+            conn.execute("update calls set action='not_started',outcome='incomplete' where id=?", (root,))
+            self.assertEqual(review_evidence.retire_idle(conn, now=100, clock=("boot", 10)), 1)
+            review_evidence.expire(conn, now=100 + review_evidence.RETENTION_SECONDS,
+                                   clock=("boot", 10 + review_evidence.RETENTION_SECONDS))
+        with self.call(node, self.resume(root), units_per_call=6):
+            resumed = continuation.Session(json.dumps(node), MODEL.identity)
+            self.assertIsNone(resumed.manifest)
+            self.assertEqual(resumed.state["unit"], 0)
+            self.assertGreaterEqual(resumed.saved["spent_ms"], before["spent_ms"])
+            self.assertEqual(resumed.saved["attempts"], before["attempts"])
+            self.assertEqual(resumed.saved["basis_retained_bytes"], before["basis_retained_bytes"])
+            resumed.require_basis(json.dumps(node))
+        with sqlite3.connect(api.DB) as conn:
+            evidence = review_evidence.inventory(conn, root, 0)
+            self.assertTrue(evidence["baseline_missing"])
+            self.assertEqual(evidence["coverage"], "incomplete")
+            self.assertEqual(review_evidence.basis_packet(conn, root, 0), node)
+        self.assertEqual(self.posts, [])
+
+    def test_unchanged_idle_checkpoint_remains_usable_before_expiry(self):
+        node = packet()
+        with self.call(node, units_per_call=6) as root:
+            session = continuation.Session(json.dumps(node), MODEL.identity)
+            session.require_basis(json.dumps(node))
+            session.initialize(self.repository)
+            with self.assertRaises(continuation.Continuation):
+                session.pause("checkpoint ready")
+        before = self.saved(root)
+        with sqlite3.connect(api.DB) as conn:
+            conn.execute("update calls set action='not_started',outcome='incomplete' where id=?", (root,))
+            self.assertEqual(review_evidence.retire_idle(conn, now=100, clock=("boot", 10)), 1)
+        with self.call(node, self.resume(root), units_per_call=6):
+            resumed = continuation.Session(json.dumps(node), MODEL.identity)
+            self.assertEqual(resumed.saved["checkpoint"], before["checkpoint"])
+            self.assertIsNotNone(resumed.manifest)
+        with sqlite3.connect(api.DB) as conn:
+            self.assertIsNone(review_evidence.inventory(conn, root, 0)["retired_at"])
+
+    def test_changed_inputs_resume_after_idle_evidence_expiry(self):
+        original = packet()
+        changed = json.loads(json.dumps(original))
+        changed["pull"]["body"] = "new review input"
+        with self.call(original, units_per_call=6) as root:
+            session = continuation.Session(json.dumps(original), MODEL.identity)
+            session.require_basis(json.dumps(original))
+            session.initialize(self.repository)
+            with self.assertRaises(continuation.Continuation):
+                session.pause("checkpoint ready")
+        with sqlite3.connect(api.DB) as conn:
+            conn.execute("update calls set action='not_started',outcome='incomplete' where id=?", (root,))
+            self.assertEqual(review_evidence.retire_idle(conn, now=100, clock=("boot", 10)), 1)
+            review_evidence.expire(conn, now=100 + review_evidence.RETENTION_SECONDS,
+                                   clock=("boot", 10 + review_evidence.RETENTION_SECONDS))
+        with self.call(changed, self.resume(root), units_per_call=6), \
+                patch.object(atoms, "packet", return_value=json.dumps(changed)):
+            self.run_review(changed, lambda *args: verdict(args[3]))
+        with sqlite3.connect(api.DB) as conn:
+            evidence = review_evidence.inventory(conn, root, 0)
+        self.assertEqual(evidence["changed_fields"], ["prior inputs unavailable"])
+        self.assertEqual(evidence["coverage"], "incomplete")
+        self.assertEqual(len(self.posts), 1)
+
     def test_reverting_a_material_change_restarts_and_keeps_both_prior_records(self):
         original = packet()
         edited = json.loads(json.dumps(original))
@@ -963,6 +1037,31 @@ class TestReviewContinuation(TestCase):
                 self.assertEqual(review_evidence.basis_packet(conn, root, 0), original)
             self.assertEqual((diagnostic["severity"], diagnostic["operation"], diagnostic["outcome"]),
                              ("warning", "caller.review-evidence", "incomplete_evidence"))
+        self.assertEqual(len(self.posts), 1)
+
+    def test_expired_budget_hold_stays_fenced_until_inputs_change(self):
+        original = packet()
+        changed = json.loads(json.dumps(original))
+        changed["pull"]["body"] = "new review input"
+        with patch.object(continuation, "OBLIGATION_TIME_MS", 125_000):
+            with self.call(original, units_per_call=6) as root:
+                session = continuation.Session(json.dumps(original), MODEL.identity)
+                session.require_basis(json.dumps(original))
+                session.initialize(self.repository)
+                session.funded(lambda grant: setattr(self.clock, "now", self.clock.now + grant), 5)
+                with self.assertRaises(continuation.Continuation):
+                    session.pause("old basis exhausted")
+            with sqlite3.connect(api.DB) as conn:
+                conn.execute("update calls set action='not_started',outcome='incomplete',error_code='review_continuation_held' where id=?", (root,))
+                self.assertEqual(review_evidence.retire_idle(conn, now=100, clock=("boot", 10)), 1)
+                review_evidence.expire(conn, now=100 + review_evidence.RETENTION_SECONDS,
+                                       clock=("boot", 10 + review_evidence.RETENTION_SECONDS))
+            with self.call(original, self.resume(root), units_per_call=6):
+                with self.assertRaises(continuation.Continuation):
+                    self.run_review(original, lambda *_: self.fail("unchanged held basis resumed"))
+            with self.call(changed, self.resume(root), units_per_call=6), \
+                    patch.object(atoms, "packet", return_value=json.dumps(changed)):
+                self.run_review(changed, lambda *args: verdict(args[3]))
         self.assertEqual(len(self.posts), 1)
 
     def test_changed_basis_does_not_override_a_stopped_review(self):

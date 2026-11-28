@@ -53,6 +53,67 @@ def test_active_inputs_never_expire_and_72_hours_starts_at_supersession(database
         assert result["changed_fields"] == ["pull.body"]
 
 
+@pytest.mark.parametrize("unsafe", ["running", "unsettled", "resource_pending", "publication", "receipt", "wrong_generation"])
+def test_idle_retirement_requires_proof_of_no_write_and_released_resources(database, unsafe):
+    progress = {"basis": BASIS, "supersessions": 0, "phase": "paused", "owner": None,
+                "last_call": ROOT, "generation": 1}
+    artifact = {"phase": "reviewing", "review_progress": progress,
+                "review_resume": {"root_call": ROOT, "basis": BASIS, "generation": 1}}
+    ownership = {"version": 1, "roots": [], "errors": []}
+    status, settled, review_id = "failed", 1, None
+    if unsafe == "running":
+        status = "running"
+    elif unsafe == "unsettled":
+        settled = None
+    elif unsafe == "resource_pending":
+        ownership["errors"] = [{"reason": "still running"}]
+    elif unsafe == "publication":
+        progress["publisher"] = ROOT
+    elif unsafe == "receipt":
+        review_id = "123"
+    elif unsafe == "wrong_generation":
+        artifact["review_resume"]["generation"] = 2
+    with sqlite3.connect(database) as conn:
+        record(conn)
+        conn.execute("insert into calls(id,status,actor,behavior,repo,pr_id,action,outcome,review_id,artifact,resource_ownership,resources_settled_at) "
+                     "values (?,?,?,?,?,?,?,?,?,?,?,?)", (ROOT, status, "reviewer", "pr_review", "o/r", "12", "not_started",
+                     "incomplete", review_id, json.dumps(artifact), json.dumps(ownership), settled))
+        assert review_evidence.retire_idle(conn, now=100, clock=("boot", 10)) == 0
+        review_evidence.expire(conn, now=100 + 2 * review_evidence.RETENTION_SECONDS,
+                               clock=("boot", 10 + 2 * review_evidence.RETENTION_SECONDS))
+        assert review_evidence.read(conn, ROOT, 0)["inputs"][0]["input"] == snapshot()
+
+
+def test_maintenance_retires_and_expires_a_settled_idle_review(database):
+    artifact = {"phase": "reviewing", "review_resume": {"root_call": ROOT, "basis": BASIS, "generation": 1},
+                "review_progress": {"basis": BASIS, "supersessions": 0, "phase": "held", "owner": None,
+                                    "last_call": ROOT, "generation": 1}}
+    ownership = {"version": 1, "roots": [], "errors": []}
+    with sqlite3.connect(database) as conn:
+        record(conn)
+        conn.execute("insert into calls(id,status,actor,behavior,repo,pr_id,action,outcome,artifact,resource_ownership,resources_settled_at) "
+                     "values (?,?,?,?,?,?,?,?,?,?,?)", (ROOT, "failed", "reviewer", "pr_review", "o/r", "12", "not_started",
+                     "incomplete", json.dumps(artifact), json.dumps(ownership), 1))
+
+    def maintenance(now, elapsed):
+        output = io.StringIO()
+        with patch("sys.argv", ["agent-interface", "--reclaim-review-evidence"]), \
+                patch.object(api, "time", return_value=now), \
+                patch.object(review_evidence, "read_clock", return_value=("boot", elapsed)), redirect_stdout(output):
+            api._main()
+        return json.loads(output.getvalue())
+
+    first = maintenance(100, 10)
+    assert first["retired"] == 1
+    assert first["open_gap"] == {"root": ROOT, "epoch": 0, "coverage": "incomplete"}
+    assert maintenance(100 + review_evidence.RETENTION_SECONDS - 1, 10 + review_evidence.RETENTION_SECONDS)["records"] == 0
+    assert maintenance(100 + review_evidence.RETENTION_SECONDS, 10 + review_evidence.RETENTION_SECONDS)["records"] == 1
+    with sqlite3.connect(database) as conn:
+        evidence = review_evidence.inventory(conn, ROOT, 0)
+        assert evidence["inputs"][0]["available"] is False
+        assert len(evidence["inputs"][0]["sha256"]) == 64
+
+
 def test_exact_inputs_are_idempotent_and_conflicting_writes_are_rejected(database):
     with sqlite3.connect(database) as conn:
         assert record(conn) == record(conn)

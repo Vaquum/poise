@@ -826,6 +826,10 @@ Newly recorded superseded exact inputs and evidence are retained for at least 72
 hashes and available change summaries remain after expiration. Retention uses
 elapsed-time proof, so workspace downtime or an active database reader can delay
 physical deletion. A missing or unverified native stream produces a diagnostic.
+An inactive review with a settled, no-write receipt also starts the retention
+clock. If it resumes after its checkpoint expires, it repeats that analysis
+with its previous spending limits and reports the missing original evidence.
+Uncertain publication or resource ownership remains held for reconciliation.
 Records include staged provider prompts, native stdin, and the owned prompt and
 schema files supplied at launch. Native stream coverage is marked unverified when
 the provider does not expose enough evidence to establish the full history.

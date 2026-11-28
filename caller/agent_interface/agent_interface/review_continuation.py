@@ -513,6 +513,7 @@ class Session:
                     transitioned = True
                     review_evidence.initialize(conn)
                     old_epoch = saved.get("supersessions", 0)
+                    review_evidence.revive_idle(conn, self.root, old_epoch, saved["basis"])
                     try:
                         old_packet = review_evidence.basis_packet(conn, self.root, old_epoch)
                         fields = changed_fields(old_packet, json.loads(packet), identity_changed=refreshed_basis) if old_packet else ["prior inputs unavailable"]
@@ -537,6 +538,14 @@ class Session:
                     for key in ("checkpoint", "manifest", "coverage", "unit", "required_units", "last_progress_at", "progress_call", "reason"):
                         saved.pop(key, None)
                     saved.update(basis=basis, phase="analyzing", complete=False)
+                elif saved["phase"] != "held":
+                    review_evidence.initialize(conn)
+                    epoch = saved.get("supersessions", 0)
+                    if review_evidence.revive_idle(conn, self.root, epoch, saved["basis"]):
+                        for key in ("checkpoint", "manifest", "coverage", "unit", "required_units", "last_progress_at", "progress_call", "reason"):
+                            saved.pop(key, None)
+                        saved.update(phase="analyzing", complete=False)
+                        self.evidence_gap = (epoch, "incomplete")
                 if saved["phase"] == "held" and not (requested[1] is None and saved.get("reason") == CHANGED_BEFORE_SUBMISSION):
                     self.stop(saved["reason"])
                 if self.finalization:
@@ -858,7 +867,7 @@ class Session:
         """Retain the exact pre-staging packet once per material basis."""
         with caller_store.connect(self.database) as conn:
             exists = conn.execute("select 1 from sqlite_master where type='table' and name='review_evidence_inputs'").fetchone()
-            if exists and conn.execute("select 1 from review_evidence_inputs where root=? and epoch=? and kind='basis'",
+            if exists and conn.execute("select 1 from review_evidence_inputs where root=? and epoch=? and kind='basis' and payload is not null",
                                        (self.root, self.saved.get("supersessions", 0))).fetchone():
                 return
         try:
@@ -870,7 +879,7 @@ class Session:
             original, saved = self.owned(conn)
             review_evidence.initialize(conn)
             epoch = saved.get("supersessions", 0)
-            if conn.execute("select 1 from review_evidence_inputs where root=? and epoch=? and kind='basis'", (self.root, epoch)).fetchone():
+            if conn.execute("select 1 from review_evidence_inputs where root=? and epoch=? and kind='basis' and payload is not null", (self.root, epoch)).fetchone():
                 return
             try:
                 review_evidence.admit_storage(caller_store.directory(self.database.parent), len(packed[0]))

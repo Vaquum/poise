@@ -88,7 +88,7 @@ def initialize(conn) -> None:
     conn.execute("create table if not exists review_evidence_epochs "
                  "(root text not null, epoch integer not null, basis text not null, "
                  "next_basis text, changed_fields text, superseded_at real, coverage text, boot text, monotonic_at real, "
-                 "retired_at real, retirement_checked real, clock_recovered integer not null default 0, logical_at real, "
+                 "retired_at real, retirement_kind text, retirement_checked real, clock_recovered integer not null default 0, logical_at real, "
                  "baseline_missing integer not null default 0, "
                  "primary key(root,epoch))")
     conn.execute("create table if not exists review_evidence_inputs "
@@ -151,11 +151,11 @@ def coverage(conn, root: str, epoch: int) -> str:
     events = conn.execute("select kind,provider from review_evidence_inputs where root=? and epoch=? order by sequence",
                           (root, epoch)).fetchall()
     events = [event for event in events if event[0] != "basis"]
-    if not events:
-        return "unavailable"
     missing = conn.execute("select baseline_missing from review_evidence_epochs where root=? and epoch=?", (root, epoch)).fetchone()
     if missing and missing[0]:
         return "incomplete"
+    if not events:
+        return "unavailable"
     open_request = pending = False
     native = completed = 0
     unverified = False
@@ -184,7 +184,8 @@ def pending_gap(conn) -> dict | None:
     """Expose interrupted or unverified provider evidence after its Call ends."""
     rows = conn.execute("select e.root,e.epoch from review_evidence_epochs e join calls r on r.id=e.root "
                         "join calls l on l.id=json_extract(case when json_valid(r.artifact) then r.artifact else '{}' end, "
-                        "'$.review_progress.last_call') where e.superseded_at is null and e.retired_at is null "
+                        "'$.review_progress.last_call') where e.superseded_at is null and "
+                        "(e.retired_at is null or e.retirement_kind='idle') "
                         "and l.status in ('failed','completed','stopped','interrupted') "
                         "and exists(select 1 from review_evidence_inputs i where i.root=e.root and i.epoch=e.epoch and i.kind!='basis') "
                         "and ((select kind from review_evidence_inputs i where i.root=e.root and i.epoch=e.epoch "
@@ -285,7 +286,7 @@ def read_item(conn, root: str, epoch: int, *, sequence: int | None = None, artif
 
 def basis_packet(conn, root: str, epoch: int) -> dict | None:
     row = conn.execute("select input_sha256,bytes,payload from review_evidence_inputs "
-                       "where root=? and epoch=? and kind='basis' order by sequence limit 1", (root, epoch)).fetchone()
+                       "where root=? and epoch=? and kind='basis' and payload is not null order by sequence limit 1", (root, epoch)).fetchone()
     if row is None or row[2] is None:
         return None
     value = json.loads(unpack(row[2], row[1], row[0]))
@@ -325,6 +326,77 @@ def get_artifact(conn, root: str, reference: dict):
     if owner != root or checksum != reference["sha256"] or size != reference["bytes"] or payload is None:
         raise RuntimeError("review artifact differs from its original receipt or has expired")
     return json.loads(unpack(payload, size, checksum)), True
+
+
+def retire_idle(conn, *, now: float, clock: tuple[str | None, float | None] | None = None,
+                dry_run: bool = False, unproven: list | None = None) -> int:
+    """Start retention for settled no-write Calls whose review is not active."""
+    from . import resource_ownership
+
+    boot, elapsed = read_clock() if clock is None else clock
+    if not isinstance(boot, str) or not boot or type(elapsed) not in (float, int) or not math.isfinite(elapsed) or elapsed < 0:
+        boot, elapsed = None, None
+    logical = advance_clock(conn, (boot, elapsed), dry_run=dry_run)
+    rows = conn.execute("select e.root,e.epoch,e.basis,r.actor,r.behavior,r.repo,r.pr_id,r.artifact, "
+                        "l.id,l.actor,l.behavior,l.repo,l.pr_id,l.status,l.action,l.outcome,l.head_sha,l.review_id, "
+                        "l.receipts,l.review_comments,l.artifact,l.resource_ownership,l.resources_settled_at "
+                        "from review_evidence_epochs e join calls r on r.id=e.root join calls l on "
+                        "l.id=json_extract(case when json_valid(r.artifact) then r.artifact else '{}' end, "
+                        "'$.review_progress.last_call') where e.superseded_at is null and e.retired_at is null "
+                        "and l.status in ('failed','stopped','interrupted') and l.resources_settled_at is not null "
+                        "order by coalesce(e.retirement_checked,0),e.rowid limit 64").fetchall()
+    retired = 0
+    for row in rows:
+        (root, epoch, basis, actor, behavior, repo, number, original_raw, call, last_actor, last_behavior,
+         last_repo, last_number, status, action, outcome, head, review_id, receipts, comments, last_raw,
+         ownership, settled) = row
+        if not dry_run:
+            conn.execute("update review_evidence_epochs set retirement_checked=? where root=? and epoch=?", (now, root, epoch))
+        try:
+            saved = json.loads(original_raw or "{}").get("review_progress", {})
+            last = json.loads(last_raw or "{}")
+            link = last.get("review_resume") or {}
+            safe = (behavior in {"pr_review", "pr_approve"} and (actor, behavior, repo, number) ==
+                    (last_actor, last_behavior, last_repo, last_number)
+                    and status in {"failed", "stopped", "interrupted"} and action == "not_started"
+                    and outcome in {"continuation_required", "incomplete", "preflight_failed"}
+                    and all(value is None for value in (head, review_id, receipts, comments))
+                    and last.get("phase") == "reviewing" and last.get("review_response") is None
+                    and saved.get("basis") == basis and saved.get("supersessions", 0) == epoch
+                    and saved.get("phase") in {"paused", "held", "analyzing", "awaiting_source"}
+                    and saved.get("owner") in {None, call} and not saved.get("publisher") and not saved.get("finalization")
+                    and link.get("root_call") == root and link.get("basis") == basis
+                    and link.get("generation") == saved.get("generation") and saved.get("last_call") == call
+                    and resource_ownership.publication_released(settled, ownership, last))
+        except (ValueError, TypeError, KeyError, AttributeError):
+            safe = False
+        if not safe:
+            if unproven is not None:
+                unproven.append({"root": root, "epoch": epoch})
+            continue
+        if not dry_run:
+            conn.execute("update review_evidence_epochs set retired_at=?,retirement_kind='idle',coverage=?,boot=?,monotonic_at=?,logical_at=? "
+                         "where root=? and epoch=? and superseded_at is null and retired_at is null",
+                         (now, coverage(conn, root, epoch), boot, elapsed, logical, root, epoch))
+        retired += 1
+    return retired
+
+
+def revive_idle(conn, root: str, epoch: int, basis: str) -> bool:
+    """Reopen a claimed idle basis; return whether any saved content expired."""
+    row = conn.execute("select basis,superseded_at,retired_at,retirement_kind from review_evidence_epochs "
+                       "where root=? and epoch=?", (root, epoch)).fetchone()
+    if row is None or row[2] is None:
+        return False
+    if row != (basis, None, row[2], "idle"):
+        raise RuntimeError("review evidence epoch is no longer active")
+    expired = bool(conn.execute("select 1 from review_evidence_inputs where root=? and epoch=? and payload is null "
+                                "union all select 1 from review_evidence_artifacts where root=? and epoch=? and payload is null limit 1",
+                                (root, epoch, root, epoch)).fetchone())
+    conn.execute("update review_evidence_epochs set retired_at=null,retirement_kind=null,coverage=null,boot=null, "
+                 "monotonic_at=null,logical_at=null,baseline_missing=max(baseline_missing,?) where root=? and epoch=?",
+                 (int(expired), root, epoch))
+    return expired
 
 
 def retire_completed(conn, *, now: float, clock: tuple[str | None, float | None] | None = None,
