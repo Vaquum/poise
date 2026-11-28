@@ -591,6 +591,34 @@ class TestReviewContinuation(TestCase):
         self.assertIn("No further inspection rounds will follow", final_rounds[0])
         self.assertEqual(len(self.posts), 1)
 
+    def test_each_material_basis_uses_a_fresh_codex_conversation(self):
+        original = packet()
+        edited = json.loads(json.dumps(original))
+        edited["pull"]["body"] = "New verification evidence."
+        revised = json.loads(json.dumps(edited))
+        revised["linked_issues"] = [{"number": 19, "title": "New issue", "body": "Context"}]
+        conversations = []
+
+        def run_codex(command, *, input, **kwargs):
+            thread = command[command.index("resume") + 1] if "resume" in command else str(uuid4())
+            conversations.append(thread)
+            Path(command[command.index("--output-last-message") + 1]).write_text(verdict(input))
+            events = [{"type": "thread.started", "thread_id": thread}, {"type": "turn.completed"}]
+            return SimpleNamespace(returncode=0, stdout="\n".join(map(json.dumps, events)), stderr="")
+
+        watch = SimpleNamespace(check_closed=lambda: None, run=run_codex)
+        with self.call(original, units_per_call=6), \
+                patch.object(structured_review, "ReviewWatch", return_value=nullcontext(watch)), \
+                patch.object(structured_review, "codex_environment", return_value={}), \
+                patch.object(atoms, "packet", side_effect=[json.dumps(edited), json.dumps(revised), json.dumps(revised)]):
+            self.run_review(original, structured_review.ask_codex)
+        self.assertEqual(len(conversations), 6)
+        self.assertEqual(conversations[0], conversations[1])
+        self.assertEqual(conversations[2], conversations[3])
+        self.assertEqual(conversations[4], conversations[5])
+        self.assertEqual(len(set(conversations)), 3)
+        self.assertEqual(len(self.posts), 1)
+
     def test_review_restarts_immediately_for_repeated_material_changes(self):
         original = packet()
         edited = json.loads(json.dumps(original))
