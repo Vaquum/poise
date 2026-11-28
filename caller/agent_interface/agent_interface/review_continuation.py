@@ -134,6 +134,36 @@ def _write(conn, call_id: str, artifact: dict) -> None:
     conn.execute("update calls set artifact=? where id=?", (encoded, call_id))
 
 
+def replaced_head_checkpoint(conn, root: str, original: dict, identity: tuple, slot: str, head: str) -> bool:
+    """Prove an old head's claimant stopped without publication or resources."""
+    try:
+        saved = original["review_progress"]
+        previous = conn.execute("select actor,behavior,repo,pr_id,model,source,status,action,outcome,error_code,expected_head,head_sha, "
+                                "review_id,receipts,review_comments,artifact,resource_ownership,resources_settled_at "
+                                "from calls where id=?", (saved["last_call"],)).fetchone()
+        if not previous:
+            return False
+        (actor, behavior, repo, number, model, source, status, action, outcome, code, expected, observed,
+         review_id, receipts, comments, raw, ownership, settled) = previous
+        artifact = json.loads(raw or "{}")
+        link = artifact.get("review_resume") or {}
+        return ((actor, behavior, repo, number, model, source) == identity
+                and status == "superseded" and action is None and outcome == "superseded"
+                and code not in {"stopping", "stopped"}
+                and expected == head and isinstance(observed, str) and re.fullmatch(r"[0-9a-f]{40}", observed)
+                and observed != head and all(value is None for value in (review_id, receipts, comments))
+                and artifact.get("phase") == "reviewing" and artifact.get("review_response") is None
+                and (artifact.get("github_failure") or {}).get("submission") != "uncertain"
+                and (artifact.get("review_context") or {}).get("head_sha") == head
+                and link.get("root_call") == root and link.get("basis") == saved.get("basis")
+                and link.get("generation") == saved.get("generation") and link.get("slot") == slot
+                and saved.get("phase") == "analyzing" and saved.get("owner") in {None, saved["last_call"]}
+                and not saved.get("publisher") and not saved.get("finalization")
+                and resource_ownership.publication_released(settled, ownership, artifact))
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
 def fund_changed_basis(saved: dict) -> None:
     """Retain lifetime charges while funding one verified new analysis basis."""
     saved["allowance_ms"] = saved["spent_ms"] + OBLIGATION_TIME_MS
@@ -368,6 +398,7 @@ class Session:
             if not resume:
                 existing = conn.execute("select id,artifact from calls where repo=? and pr_id=? and actor=? and behavior=? "
                     "and json_extract(artifact,'$.review_progress.source_replaced_by') is null "
+                    "and json_extract(artifact,'$.review_progress.head_replaced_by') is null "
                     "and (json_extract(artifact,'$.review_progress.basis')=? or "
                     "(json_extract(artifact,'$.review_progress.finalization.slot')=? "
                     "and json_extract(artifact,'$.review_context.head_sha')=? "
@@ -382,6 +413,15 @@ class Session:
                     (json.loads(packet)["repository"], str(json.loads(packet)["pull_number"]), row[0], row[1], basis,
                      slot, current["review_context"]["head_sha"], current["review_context"]["context_sha"],
                      row[4], model, slot, current["review_context"]["head_sha"])).fetchone()
+                if existing:
+                    previous = json.loads(existing[1])
+                    identity = (row[0], row[1], row[6], row[7], model, row[4])
+                    if replaced_head_checkpoint(conn, existing[0], previous, identity, slot, context["head_sha"]):
+                        previous["review_progress"]["head_replaced_by"] = self.call
+                        _write(conn, existing[0], previous)
+                        current["prior_superseded_review"] = existing[0]
+                        _write(conn, self.call, current)
+                        existing = None
                 if existing:
                     self.root = existing[0]
                     self.saved = json.loads(existing[1])["review_progress"]

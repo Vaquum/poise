@@ -1720,6 +1720,65 @@ class TestReviewContinuation(TestCase):
         api.resource_ownership.cleanup_remaining(api.DB, call_id)
         self.assertEqual(self.posts, [])
 
+    def test_returning_to_a_superseded_head_creates_a_new_review(self):
+        node = packet()
+        with self.call(node, units_per_call=6) as old:
+            session = continuation.Session(json.dumps(node), MODEL.identity)
+            session.initialize(self.repository)
+        with sqlite3.connect(api.DB) as conn:
+            conn.execute("update calls set status='superseded',action=null,outcome='superseded',head_sha=? where id=?", ("c" * 40, old))
+        with self.call(node, units_per_call=6) as current, patch.object(atoms, "packet", return_value=json.dumps(node)):
+            self.run_review(node, lambda *args: verdict(args[3]))
+            self.assertEqual(self.artifact(current)["prior_superseded_review"], old)
+        self.assertEqual(self.saved(old)["head_replaced_by"], current)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_returning_head_never_replaces_an_unproven_superseded_review(self):
+        for cause in ("unsettled", "receipt", "uncertain", "operator_stop", "different_slot"):
+            with self.subTest(cause=cause):
+                node = packet()
+                node["pull"]["title"] = cause
+                with self.call(node, units_per_call=6) as old:
+                    session = continuation.Session(json.dumps(node), MODEL.identity)
+                    session.initialize(self.repository)
+                with sqlite3.connect(api.DB) as conn:
+                    artifact = self.artifact(old)
+                    if cause == "uncertain":
+                        artifact["github_failure"] = {"submission": "uncertain"}
+                    if cause == "different_slot":
+                        artifact["review_resume"]["slot"] = "other"
+                    conn.execute("update calls set status='superseded',action=null,outcome='superseded',head_sha=?,artifact=?, "
+                                 "resources_settled_at=?,review_id=?,error_code=? where id=?",
+                                 ("c" * 40, json.dumps(artifact), None if cause == "unsettled" else 1,
+                                  "123" if cause == "receipt" else None, "stopped" if cause == "operator_stop" else None, old))
+                with self.call(node, units_per_call=6):
+                    with self.assertRaisesRegex(continuation.Continuation, "saved review already exists"):
+                        continuation.Session(json.dumps(node), MODEL.identity)
+                self.assertNotIn("head_replaced_by", self.saved(old))
+        self.assertEqual(self.posts, [])
+
+    def test_fifty_four_alternating_head_changes_allow_the_final_review(self):
+        heads = (HEAD, "c" * 40)
+        for index in range(54):
+            node = packet()
+            node["head_sha"] = heads[index % 2]
+            call = api.track(MODEL.identity, "", "12", "o/r", "reviewer", "pr_review",
+                             expected_head=node["head_sha"], source="poise:behavior-chain", managed_review=True)
+            review_receipt.bind(api.DB, call)
+            with review_budget.ReviewBudget(), review_receipt.invocation_environment(api.DB, call, True), \
+                    continuation.request("sol", None, 6):
+                review_receipt.prepare_response(json.dumps(node), MODEL.identity, policy="policy")
+                session = continuation.Session(json.dumps(node), MODEL.identity)
+                session.require_basis(json.dumps(node))
+            api.resource_ownership.cleanup_remaining(api.DB, call)
+            with sqlite3.connect(api.DB) as conn:
+                conn.execute("update calls set status='superseded',action=null,outcome='superseded',head_sha=?,resources_settled_at=1 where id=?",
+                             (heads[(index + 1) % 2], call))
+        node = packet()
+        with self.call(node, units_per_call=6), patch.object(atoms, "packet", return_value=json.dumps(node)):
+            self.run_review(node, lambda *args: verdict(args[3]))
+        self.assertEqual(len(self.posts), 1)
+
     def test_changed_policy_discards_progress_and_changed_slot_is_refused(self):
         node = packet()
         node.update(verification_candidates=[17], review_threads=[{"root_comment_id": 17, "id": "thread",
