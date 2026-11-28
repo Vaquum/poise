@@ -426,6 +426,105 @@ class TestReviewContinuation(TestCase):
             artifact = json.loads(conn.execute("select artifact from calls where id=?", (root,)).fetchone()[0])
         self.assertEqual(artifact["review_response"]["coverage"], "incomplete")
 
+    def test_staged_review_recovers_the_complete_packet_when_checkout_cannot_supply_source(self):
+        ordinary = {**packet(12), "author_pr_comments": [{"id": 1, "body": "Earlier context"}]}
+        manifest = {**ordinary, "diff": "", "diff_deferred": True, "coverage": "incomplete",
+                    "author_pr_comments": [{"id": 2, "body": "Current context"}]}
+        self.repository = review_repository.Repository(Path(self.directory.name), {"head_sha": HEAD},
+                                                      unavailable="pinned checkout unavailable")
+        commands = []
+        seen = []
+
+        def command(args, **kwargs):
+            if "--pr-review" not in args:
+                return self.submit(args, **kwargs)
+            commands.append("--manifest-only" in args)
+            return SimpleNamespace(returncode=0, stdout=json.dumps(manifest if commands[-1] else ordinary), stderr="")
+
+        def ask(*args):
+            value = supplied(args[3])
+            self.assertEqual(value["author_pr_comments"], manifest["author_pr_comments"])
+            if "required_cross_unit_evidence" not in value:
+                seen.extend(file["filename"] for file in value["files"])
+            return verdict(args[3])
+
+        with self.call(manifest, units_per_call=6) as root, patch.object(atoms.subprocess, "run", side_effect=command):
+            selected = atoms.packet(self.directory.name, "https://github.com/o/r/pull/12", "reviewer", HEAD)
+            self.run_review(json.loads(selected), ask)
+        self.assertEqual(commands, [False, True, True])
+        self.assertEqual(seen, [file["filename"] for file in ordinary["files"]])
+        self.assertEqual(len(self.posts), 1)
+        self.assertNotIn("--partial-note", self.posts[0][0])
+        self.assertEqual(self.artifact(root)["review_response"]["coverage"], "complete")
+        self.assertTrue(any("pinned checkout unavailable" in warning for warning in self.repository.warnings))
+
+    def test_source_outage_retries_on_a_new_root_after_settlement(self):
+        ordinary = packet(12)
+        manifest = {**ordinary, "diff": "", "diff_deferred": True, "coverage": "incomplete"}
+        message = "pinned checkout unavailable"
+        self.repository = review_repository.Repository(Path(self.directory.name), {"head_sha": HEAD}, unavailable=message)
+        with self.call(manifest, units_per_call=1) as failed:
+            with self.assertRaises(atoms.AgentPreflightError) as caught:
+                self.run_review(manifest, lambda *_: self.fail("reviewer ran without required source"))
+            error = caught.exception
+            self.assertEqual(error.code, review_repository.SOURCE_UNAVAILABLE)
+            self.assertIn(message, error.diagnostic["stderr"])
+            self.assertEqual(error.diagnostic["submission"], "none")
+            api.finish(failed, "failed", action="not_started", outcome="preflight_failed",
+                       error=str(error), error_code=error.code, diagnostic=error.diagnostic)
+        self.assertIsNone(self.artifact(failed).get("review_checkpoint"))
+        self.assertIsNone(self.artifact(failed).get("review_response"))
+        self.assertEqual(self.posts, [])
+
+        self.repository = SimpleNamespace(diff_packet=lambda *_args, **_kwargs: json.dumps(ordinary), inspect=self.inspect)
+        with sqlite3.connect(api.DB) as conn:
+            conn.execute("update calls set resources_settled_at=null where id=?", (failed,))
+        with self.call(manifest, units_per_call=1):
+            with self.assertRaisesRegex(continuation.Continuation, "has not released its resources"):
+                self.run_review(manifest, lambda *_: self.fail("reviewer ran before settlement"))
+        with sqlite3.connect(api.DB) as conn:
+            conn.execute("update calls set resources_settled_at=1 where id=?", (failed,))
+        with self.call(manifest, units_per_call=1) as root:
+            with self.assertRaises(continuation.Continuation) as caught:
+                self.run_review(manifest, lambda *args: verdict(args[3]))
+            self.assertEqual(caught.exception.result["outcome"], "continuation_required")
+        self.assertEqual(self.artifact(root)["review_checkpoint"]["root_call"], root)
+        self.assertEqual(self.saved(root)["attempts"], self.saved(failed)["attempts"] + 2)
+        self.assertEqual(self.posts, [])
+
+        with self.call(manifest, self.resume(root), units_per_call=6), \
+                patch.object(atoms, "packet", return_value=json.dumps(manifest)):
+            self.run_review(manifest, lambda *args: verdict(args[3]))
+        self.assertEqual(len(self.posts), 1)
+        self.assertNotIn("--partial-note", self.posts[0][0])
+
+    def test_source_outage_retries_the_checkpoint_admitted_before_context_moved(self):
+        original, changed = packet(12), packet(12)
+        changed["pull"]["body"] = "Updated context while the review was paused"
+        manifest = {**changed, "diff": "", "diff_deferred": True, "coverage": "incomplete"}
+        with self.call(original, units_per_call=1) as root:
+            with self.assertRaises(continuation.Continuation):
+                self.run_review(original, lambda *args: verdict(args[3]))
+        admitted = self.resume(root)
+        self.repository = review_repository.Repository(Path(self.directory.name), {"head_sha": HEAD},
+                                                      unavailable="pinned checkout unavailable")
+        with self.call(manifest, admitted, units_per_call=6) as failed:
+            with self.assertRaises(atoms.AgentPreflightError) as caught:
+                self.run_review(manifest, lambda *_: self.fail("reviewer ran without refreshed source"))
+            self.assertEqual(caught.exception.code, review_repository.SOURCE_UNAVAILABLE)
+            api.finish(failed, "failed", action="not_started", outcome="preflight_failed",
+                       error=str(caught.exception), error_code=caught.exception.code)
+        self.assertNotEqual(admitted, self.resume(root))
+        self.assertEqual(self.posts, [])
+
+        self.repository = SimpleNamespace(diff_packet=lambda *_args, **_kwargs: json.dumps(changed), inspect=self.inspect)
+        with self.call(manifest, admitted, units_per_call=6) as resumed, \
+                patch.object(atoms, "packet", return_value=json.dumps(manifest)):
+            self.run_review(manifest, lambda *args: verdict(args[3]))
+        self.assertEqual(self.artifact(resumed)["review_checkpoint"]["root_call"], root)
+        self.assertEqual(len(self.posts), 1)
+        self.assertNotIn("--partial-note", self.posts[0][0])
+
     def test_inspection_cap_defers_nonbreaking_findings_without_pr_round_flags(self):
         node = packet(37)
         read = {"operation": "read", "path": "src/f016.py", "query": "", "start_line": 1}

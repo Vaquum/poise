@@ -25,7 +25,7 @@ export interface LogEntry {
   time_elapsed: string
   status: string
   progress?: ModelProgress | null
-  outcome: 'clean' | 'changes_requested' | 'approved' | 'superseded' | 'preflight_failed' | 'commented' | null
+  outcome: 'clean' | 'changes_requested' | 'approved' | 'incomplete' | 'superseded' | 'preflight_failed' | 'commented' | null
   response: string | null
   error: string
   error_code?: string | null
@@ -235,6 +235,8 @@ export function statusOf(e: LogEntry, now = Date.now()): { state: StateKey, word
   if (e.outcome === 'changes_requested') return { state: 'done', word: 'Changes requested', note: reviewNote(e), warn: false }
   if (e.outcome === 'commented') return { state: 'done', word: 'Commented', note: '', warn: false }
   if (e.outcome === 'superseded' || status === 'superseded') return { state: 'idle', word: 'Superseded', note: reviewNote(e), warn: false }
+  if (e.outcome === 'incomplete' && status === 'completed') return { state: 'blocked', word: 'Incomplete review', note: 'Required review source was unavailable', warn: false }
+  if (e.outcome === 'preflight_failed' && e.error_code === 'review_source_unavailable') return { state: 'failed', word: 'Review source unavailable', note: failure, warn: false }
   if (e.outcome === 'preflight_failed') return { state: 'failed', word: 'Preflight failed', note: failure, warn: false }
   if (e.error_code === 'stopped') return { state: 'idle', word: 'Stopped by you', note: '', warn: false }
   if (status === 'cancelled' || status === 'canceled' || status === 'stopped') return { state: 'idle', word: 'Cancelled', note: failure, warn: false }

@@ -130,6 +130,10 @@ describe('runs in the seven state words', () => {
     expect(statusOf(run({ outcome: 'approved' }))).toMatchObject({ state: 'done', word: 'Approved' })
     expect(statusOf(run({ outcome: 'changes_requested', review_comments: 2 }))).toMatchObject({ state: 'done', word: 'Changes requested', note: '2 comments' })
     expect(statusOf(run({ outcome: 'clean' }))).toMatchObject({ state: 'done', word: 'No comments' })
+    expect(statusOf(run({ outcome: 'incomplete' }))).toMatchObject({ state: 'blocked', word: 'Incomplete review' })
+    expect(statusOf(run({ status: 'failed', outcome: 'preflight_failed', error_code: 'review_source_unavailable',
+      error: 'No readable diff for any of 12 required review files' }))).toMatchObject({ state: 'failed',
+      word: 'Review source unavailable', note: 'No readable diff for any of 12 required review files' })
     expect(statusOf(run({ outcome: 'superseded', head_sha: 'a', expected_head: 'b' }))).toMatchObject({ state: 'idle', word: 'Superseded', note: 'New commits arrived while it ran' })
     expect(statusOf(run({ status: 'failed', error_code: 'stopped' }))).toMatchObject({ state: 'idle', word: 'Stopped by you' })
     expect(statusOf(run({ status: 'timeout' }))).toMatchObject({ state: 'failed', word: 'Timed out' })

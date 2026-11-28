@@ -714,6 +714,8 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
     warnings = getattr(repository, "warnings", [])
     from . import review_continuation
     try:
+        if packet and not review_continuation.enabled():
+            review_repository.require_source(json.loads(packet), warnings)
         total = review_stages.stage_count(packet) if packet and not review_continuation.enabled() else 1
         staged = total > 1
         candidates = set(json.loads(packet).get("verification_candidates", [])) if packet else set()
