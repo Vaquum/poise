@@ -743,8 +743,13 @@ unit, claimant, cumulative spend and bounded evidence references in the existing
 response store. Validated inspection pages, unfinished cursors, provisional
 findings and verified repair revisions survive interruption before a group
 verdict. Providers must account for the supplied evidence IDs. When a checkout
-or diff page is unavailable, Caller retains the cause as a warning and reviews
-the source it received. A required final integration unit receives every unit's
+or diff page is unavailable, Caller retains the cause as a warning. It can
+reuse a complete diff fetched by the same Call for the same repository, pull
+request, revisions and file inventory. The current manifest supplies the review
+conversation. If every required diff is missing, Caller records
+`review_source_unavailable` before running a provider or posting to GitHub.
+A scheduler retry requires the earlier Call's resource release and keeps the
+review's cumulative allowance. A required final integration unit receives every unit's
 assessment, findings and boundary evidence, and can inspect cross-file contracts
 before returning the single verdict.
 
@@ -774,8 +779,8 @@ identity and whether position remapping finished. After a proven pre-write
 deadline and positive resource settlement, the next claimant resumes that step
 without provider analysis. Already remapped LEFT locations are never remapped
 again. Changed review input, altered retained evidence and more than 100 inline
-findings remain held with all findings retained. Partial source produces a
-GitHub review with its limitations and any supported findings. A neutral note
+findings remain held with all findings retained. Readable partial source produces
+a GitHub review with its limitations and any supported findings. A neutral note
 from partial source retains an `incomplete` result. Approval and review clearance
 require complete source coverage.
 

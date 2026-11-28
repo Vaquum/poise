@@ -10,7 +10,7 @@ from threading import current_thread, main_thread
 from time import monotonic
 
 from . import atoms, progress, review_budget, resource_ownership
-from .process_diagnostic import command_failure, diagnostic_from_stderr, diagnostic_message
+from .process_diagnostic import command_failure, diagnostic_envelope, diagnostic_from_stderr, diagnostic_message
 from .review_watch import ReviewSuperseded
 
 INSPECTION_RULE = "Bash(github-interface --review-context --requests-json *)"
@@ -36,6 +36,7 @@ REQUEST_POLICY = (
 
 _INSPECTION_FIELDS = {"read": "lines", "search": "matches", "list": "paths"}
 _MAX_WARNINGS = 16
+SOURCE_UNAVAILABLE = "review_source_unavailable"
 
 
 def warn(warnings: list[str], message: str) -> None:
@@ -44,6 +45,17 @@ def warn(warnings: list[str], message: str) -> None:
         return
     warnings.append(message if len(warnings) < _MAX_WARNINGS else "Additional repository inspection warnings omitted.")
     progress.review_context_warning(warnings)
+
+
+def require_source(packet: dict, warnings: list[str]) -> None:
+    omitted = packet.get("omitted_files")
+    if packet.get("coverage") != "incomplete" or packet.get("files") or not isinstance(omitted, list) or not omitted:
+        return
+    reason = f"No readable diff for any of {len(omitted)} required review files"
+    detail = "\n".join(warnings) or "Required files were omitted from the PR packet."
+    raise atoms.AgentPreflightError(reason, SOURCE_UNAVAILABLE, diagnostic_envelope(
+        operation="github-interface.review-context", phase="packet_acquisition", outcome="incomplete",
+        stderr=detail, submission="none"))
 
 
 def inspection_target(request: object) -> str:

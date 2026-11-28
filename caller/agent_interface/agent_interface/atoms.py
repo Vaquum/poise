@@ -203,6 +203,7 @@ def packet(
 ) -> str:
     from . import review_continuation, review_stages
     if manifest is None and review_continuation.select_automatically():
+        complete = None
         try:
             ordinary = packet(pwd, pr, actor_name, head, p, since_head, reserve=reserve, manifest=False, fresh=fresh)
         except AgentPreflightError as error:
@@ -210,12 +211,19 @@ def packet(
                 raise
         else:
             value = json.loads(ordinary)
-            if review_receipt.coverage_disposition(value) == "complete" and isinstance(value.get("diff"), str) \
-                    and len(value["files"]) <= review_stages.STAGE_MAX_FILES \
-                    and len(value["diff"].encode()) <= review_stages.STAGE_MAX_DIFF_BYTES:
-                review_continuation.ordinary_review()
-                return ordinary
-        manifest, since_head = True, None
+            if review_receipt.coverage_disposition(value) == "complete" and isinstance(value.get("diff"), str):
+                if len(value["files"]) <= review_stages.STAGE_MAX_FILES \
+                        and len(value["diff"].encode()) <= review_stages.STAGE_MAX_DIFF_BYTES:
+                    review_continuation.ordinary_review()
+                    return ordinary
+                complete = value
+        deferred = packet(pwd, pr, actor_name, head, p, reserve=reserve, manifest=True, fresh=fresh)
+        cache = review_budget.packet_cache()
+        if complete is not None and cache is not None:
+            key = _staged_source_key(complete)
+            if key is not None:
+                cache[key] = complete["diff"]
+        return deferred
     manifest = review_continuation.enabled() if manifest is None else manifest
     cache = None if fresh else review_budget.packet_cache()
     key = (pwd, pr, actor_name, head, p, since_head, manifest)
@@ -276,6 +284,26 @@ def packet(
     if cache is not None:
         cache[key] = done.stdout
     return done.stdout
+
+
+def _staged_source_key(packet: dict) -> tuple | None:
+    # Discussion can change across packet reads without changing the source.
+    repository, number, since = packet.get("repository"), packet.get("pull_number"), packet.get("since_head_sha")
+    if not isinstance(repository, str) or type(number) is not int or (since is not None and not isinstance(since, str)):
+        return None
+    try:
+        commits = tuple(expected_head(sha) for sha in
+                        (packet["pull"]["base"]["sha"], packet["merge_base_sha"], packet["head_sha"]))
+        return ("staged_source", repository, number, commits, since,
+                json.dumps([packet["files"], packet.get("excluded_files", [])], sort_keys=True))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def cached_staged_diff(manifest: dict) -> str | None:
+    if manifest.get("diff_deferred") is True:
+        return (review_budget.packet_cache() or {}).get(_staged_source_key(manifest))
+    return None
 
 
 def fixed_mutation_args(actor_name: str, head: str) -> str:
@@ -345,6 +373,9 @@ def run_agent(
         policy += "\n" + json.dumps([capped, review_round, review_cap])
     review_receipt.prepare_response(packet, spec.identity, review_scope, policy=policy)
     if spec.provider == "claude" and review_round is None and not review_continuation.enabled():
+        from .review_repository import require_source
+        if packet:
+            require_source(json.loads(packet), getattr(repository, "warnings", []))
         prompt_bytes = len(text.encode("utf-8"))
         if prompt_bytes > MAX_GOVERNED_PROMPT_BYTES:
             raise AgentPreflightError(

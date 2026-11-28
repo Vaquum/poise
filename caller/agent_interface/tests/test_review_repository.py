@@ -131,6 +131,22 @@ class TestRepositoryLifecycle(TestCase):
         self.assertEqual(fresh["merge_base_sha"], "c" * 40)
         self.assertEqual(fetch.call_count, 4)
 
+    def test_cached_staged_source_requires_the_same_pinned_file_inventory(self):
+        complete = json.loads(INSPECTION_PACKET)
+        complete["files"] *= 9
+        manifest = {**complete, "diff": "", "diff_deferred": True, "coverage": "incomplete"}
+        with review_budget.ReviewBudget(), review_continuation.request("slot", None, 6), \
+                patch.object(atoms.subprocess, "run", side_effect=[
+                    SimpleNamespace(returncode=0, stdout=json.dumps(node), stderr="") for node in (complete, manifest)]):
+            atoms.packet("/repo", PR, "bot", HEAD)
+            self.assertEqual(atoms.cached_staged_diff(manifest), complete["diff"])
+            for changed in ({"pull": {"base": {"sha": HEAD}}}, {"head_sha": BASE}, {"merge_base_sha": HEAD},
+                            {"repository": "o/other"}, {"pull_number": 13}, {"since_head_sha": BASE},
+                            {"files": complete["files"][:-1]}, {"excluded_files": [{"path": "other.zip"}]}):
+                with self.subTest(changed=changed):
+                    self.assertIsNone(atoms.cached_staged_diff({**manifest, **changed}))
+        self.assertIsNone(atoms.cached_staged_diff(manifest))
+
     def test_packet_refetches_immediately_after_repeated_same_head_base_moves(self):
         moved = {"action": "read", "repository": "o/r", "pull_number": 12,
                  "outcome": "superseded", "head_sha": HEAD}

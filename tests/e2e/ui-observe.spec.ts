@@ -127,6 +127,9 @@ const RUNS = [
   ...['f', '9'].map(seed => run(hex(32, seed), { behavior: 'issue_review', status: 'failed', outcome: 'preflight_failed',
     error_code: 'issue_revision_changed', action: 'not_started', error: 'seed issue changed during review; no comments posted',
     receipts: seed === 'f' ? null : [] })),
+  run(hex(32, '7'), { outcome: 'incomplete', action: 'reviewed_clean', pr_id: '510' }),
+  run(hex(32, '8'), { status: 'failed', outcome: 'preflight_failed', action: 'not_started',
+    error_code: 'review_source_unavailable', error: 'No readable diff for any of 12 required review files', pr_id: '511' }),
 ]
 async function serveRuns(page: Page): Promise<void> {
   await page.route((url) => url.pathname === '/api/agent-logs', (route) => {
@@ -498,6 +501,17 @@ test('a stale issue review shows supersession while uncertain posting remains a 
   await expect(stale).toContainText('Superseded')
   await expect(stale).toContainText('Issue changed')
   await expect(behaviors.locator(`tr[data-run="${hex(32, '9')}"] [data-ref="bh.status"]`)).toContainText('Failed · Preflight failed')
+})
+
+test('a partial review and a source outage each show the missing coverage', async ({ page }) => {
+  await open(page, '/?view=observe&part=behaviors')
+  const behaviors = page.locator('[data-panel="behaviors"]')
+  const partial = behaviors.locator(`tr[data-run="${hex(32, '7')}"] [data-ref="bh.status"]`)
+  await expect(partial).toContainText('Blocked · Incomplete review')
+  await expect(partial).toContainText('Required review source was unavailable')
+  const unavailable = behaviors.locator(`tr[data-run="${hex(32, '8')}"] [data-ref="bh.status"]`)
+  await expect(unavailable).toContainText('Failed · Review source unavailable')
+  await expect(unavailable).toContainText('No readable diff for any of 12 required review files')
 })
 
 test('Logging shows confirmed handoffs as Warning while keeping an absent successor or current hold at Error', async ({ page }) => {

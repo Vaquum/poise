@@ -14,7 +14,7 @@ from hashlib import sha256
 from time import monotonic, time
 from uuid import uuid4
 
-from . import caller_store, progress, resource_ownership, review_budget, review_receipt, review_stages
+from . import caller_store, progress, resource_ownership, review_budget, review_receipt, review_repository, review_stages
 from .process_diagnostic import diagnostic_envelope
 
 MAX_UNITS = 256
@@ -203,6 +203,7 @@ class Session:
                             "behavior": row[1], "model": model, "slot": slot, "policy": review_budget.REVIEW_POLICY})
             if not resume:
                 existing = conn.execute("select id,artifact from calls where repo=? and pr_id=? and actor=? and behavior=? "
+                    "and json_extract(artifact,'$.review_progress.source_replaced_by') is null "
                     "and (json_extract(artifact,'$.review_progress.basis')=? or "
                     "(json_extract(artifact,'$.review_progress.finalization.slot')=? "
                     "and json_extract(artifact,'$.review_context.head_sha')=? "
@@ -218,8 +219,9 @@ class Session:
                     # before an edit. Keep the original budget and ownership.
                     paused = self.saved["phase"] == "paused" or (
                         self.saved["phase"] == "held" and self.saved.get("reason") == CHANGED_BEFORE_SUBMISSION)
-                    if not (row[4] in {"poise:review-new-prs", "poise:approve-prs"} and self.saved["basis"] == basis
-                            and paused and self.saved["owner"] is None and not self.saved.get("finalization")
+                    waiting_for_source = self.saved["phase"] == "awaiting_source"
+                    if not ((paused and row[4] in {"poise:review-new-prs", "poise:approve-prs"} or waiting_for_source)
+                            and self.saved["basis"] == basis and self.saved["owner"] is None and not self.saved.get("finalization")
                             and not self.saved.get("publisher")):
                         self.stop(f"saved review already exists; resume {self.root}:{self.generation}")
                     expected = self.generation
@@ -238,13 +240,32 @@ class Session:
                     self.stop(f"review finalization belongs to Call {saved.get('publisher') or saved['owner']}; reconcile that Call")
                 self.finalization = saved.get("finalization")
                 reconciling = self.finalization and self.finalization["step"] == "submitting"
-                if saved["generation"] != expected:
+                waiting_for_source = saved["phase"] == "awaiting_source" and not saved.get("source_replaced_by")
+                if saved["generation"] != expected and not (waiting_for_source and expected == saved.get("source_resume_generation")):
                     self.stop("review continuation generation changed; refresh the saved receipt")
+                expected = saved["generation"]
                 previous = conn.execute("select status,resources_settled_at,resource_ownership,artifact,review_id,receipts,head_sha from calls where id=?",
                                         (saved["last_call"],)).fetchone()
                 if not previous or previous[0] == "running" or not resource_ownership.publication_released(
                         previous[1], previous[2], json.loads(previous[3] or "{}")):
                     self.stop("previous review claimant has not released its resources")
+                if waiting_for_source:
+                    no_write = conn.execute("select 1 from calls where id=? and status='failed' and action='not_started' "
+                        "and outcome='preflight_failed' and error_code=? and review_id is null and receipts is null "
+                        "and head_sha is null and json_extract(artifact,'$.phase')='reviewing' "
+                        "and json_extract(artifact,'$.review_response') is null",
+                        (saved["last_call"], review_repository.SOURCE_UNAVAILABLE)).fetchone()
+                    if not no_write or saved.get("manifest") or self.finalization or saved.get("publisher"):
+                        self.stop("previous review did not prove a source failure before publication")
+                    saved.pop("source_resume_generation", None)
+                    if requested[1] is None:
+                        # A fresh admission must yield its first checkpoint on
+                        # its own Call. Carry forward the source-read charges.
+                        retired = {**saved, "source_replaced_by": self.call}
+                        _write(conn, self.root, {**original, "review_progress": retired})
+                        self.root, original, expected = self.call, current, 0
+                elif saved["phase"] == "awaiting_source":
+                    self.stop("review source acquisition was replaced by a later Call")
                 if saved["basis"] != basis and not reconciling:
                     previous_artifact = json.loads(previous[3] or "{}")
                     previous_identity = conn.execute("select actor,behavior,repo,pr_id from calls where id=?", (saved["last_call"],)).fetchone()
@@ -254,7 +275,7 @@ class Session:
                         and not self.finalization.get("followup")
                         and old_response is not None
                         and self.finalization.get("response_sha") == digest(old_response))
-                    safe = (saved["phase"] in {"paused", "finalizing"} or saved["phase"] == "held"
+                    safe = (waiting_for_source or saved["phase"] in {"paused", "finalizing"} or saved["phase"] == "held"
                             and saved.get("reason") == CHANGED_BEFORE_SUBMISSION) \
                         and (self.finalization is None and old_response is None or unsubmitted_finalization) \
                         and not saved.get("publisher") \
@@ -573,10 +594,22 @@ class Session:
         packet = self.funded(lambda grant: repository.diff_packet(self.packet, MAX_STORAGE_BYTES // 3, timeout_s=grant / 2),
                              review_budget.timeout(review_budget.REVIEW_TIMEOUT_SECONDS,
                                                    reserve=FINALIZATION_RESERVE_SECONDS))
-        from .review_repository import warn
+        from .atoms import cached_staged_diff
         packet, missing = review_stages.available_source(packet)
+        node = json.loads(packet)
+        if node.get("coverage") == "incomplete":
+            manifest = json.loads(self.packet)
+            diff = cached_staged_diff(manifest)
+            if diff is not None:
+                recovered = {**manifest, "diff": diff, "diff_deferred": False, "coverage": "complete"}
+                candidate = json.dumps(recovered)
+                _, unread = review_stages.available_source(candidate)
+                if not unread:
+                    packet, node, missing = candidate, recovered, []
+        warnings = self.state.setdefault("warnings", getattr(repository, "warnings", []))
         for reason in missing:
-            warn(self.state["warnings"], reason)
+            review_repository.warn(warnings, reason)
+        review_repository.require_source(node, warnings)
         self.packet = packet
         self.manifest = {"packet": self.put(packet), "units": [self.put(unit) for unit in
             review_stages.required_stages(packet, max_units=MAX_UNITS)]}
@@ -585,7 +618,7 @@ class Session:
             conn.execute("begin immediate")
             original, saved = self.owned(conn)
             saved["manifest"] = reference
-            saved["coverage"] = review_receipt.coverage_disposition(json.loads(packet))
+            saved["coverage"] = review_receipt.coverage_disposition(node)
             _write(conn, self.root, original)
         self.checkpoint(advanced=True)
 
@@ -793,7 +826,6 @@ def analyze(pwd, system, text, model, behavior, pr, actor, head, seconds, reposi
 
 def refresh(pwd, pr, actor, head, text, repository, packet, fresh_packet, checkouts, warnings,
             session, model, policy, review_scope, *, reserved=False, force_checkout=False):
-    from . import review_repository
     old, fresh = json.loads(packet), json.loads(fresh_packet)
     if (fresh.get("repository"), fresh.get("pull_number"), fresh.get("head_sha")) != \
             (old.get("repository"), old.get("pull_number"), head):
@@ -920,7 +952,11 @@ def _analyze_once(pwd, system, text, model, behavior, pr, actor, head, seconds, 
         with caller_store.connect(session.database) as conn:
             conn.execute("begin immediate")
             original, saved = session.owned(conn)
-            saved.update(phase="held", owner=None, reason=f"{error.code}: {error}")
+            phase = "awaiting_source" if error.code == review_repository.SOURCE_UNAVAILABLE else "held"
+            if phase == "awaiting_source":
+                resume = _request.get()[1]
+                saved["source_resume_generation"] = int(resume.split(":")[1]) if resume else None
+            saved.update(phase=phase, owner=None, reason=f"{error.code}: {error}")
             _write(conn, session.root, original)
         raise
     except (ValueError, OSError) as error:
