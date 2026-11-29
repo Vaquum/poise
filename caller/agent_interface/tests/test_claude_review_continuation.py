@@ -317,6 +317,45 @@ class TestGovernedClaudeContinuation(TestCase):
         self.assertEqual(json.loads(row["artifact"])["review_response"]["model"], recovery.identity)
         self.assertEqual(len(self.posts), 1)
 
+    def test_small_approval_keeps_governed_terminal_tools(self):
+        self.node = packet(1)
+        def approve(_prompt):
+            command = self.launches[-1][1]
+            rules = json.loads(command[command.index("--settings") + 1])["permissions"]["allow"]
+            self.assertEqual(rules, pr_approve.allowed("https://github.com/o/r/pull/12", "reviewer", HEAD)
+                             + [review_repository.INSPECTION_RULE])
+            review_receipt.complete_response(ASSESSMENT, HEAD)
+            done = self.github(["github-interface", "--approve-pr", "#12", "--repository", "o/r"])
+            review_receipt.record(done.stdout)
+            return "Completed the ordinary governed approval."
+        self.reply = approve
+        row, _result = self.execute("pr_approve", units=6)
+        self.assertEqual((row["status"], row["action"]), ("completed", "approved"), row["error"])
+        self.assertEqual(len(self.posts), 1)
+
+    def test_small_structured_approvals_keep_their_pinned_repository(self):
+        raw = json.dumps(packet(1))
+        for model, round_number, cap, expected_tools in (
+            ("gpt-6-astra-ultra", None, None, []),
+            (MODEL.identity, 2, 2, [review_repository.INSPECTION_RULE]),
+        ):
+            with self.subTest(model=model):
+                def select_small(*_args, **_kwargs):
+                    continuation.ordinary_review()
+                    return raw
+                with continuation.request("primary", None, 6), \
+                        patch.object(atoms, "packet", side_effect=select_small), \
+                        patch.object(atoms, "last_reviewed_head", return_value=None), \
+                        patch.object(review_repository, "prepare_current", return_value=nullcontext((self.repository, raw))) as prepare, \
+                        patch.object(atoms, "run_agent", return_value="done") as run:
+                    pr_approve.run(str(self.root), "https://github.com/o/r/pull/12", "reviewer", HEAD,
+                                   model=model, capped=round_number is not None,
+                                   review_round=round_number, review_cap=cap)
+                prepare.assert_called_once()
+                self.assertIs(run.call_args.kwargs["repository"], self.repository)
+                self.assertEqual(run.call_args.args[3], expected_tools)
+                self.assertIn(atoms.STRUCTURED_POLICY, run.call_args.args[2])
+
     def test_small_review_keeps_ordinary_governed_terminal_tools(self):
         self.node = packet(1)
         def review(_prompt):
