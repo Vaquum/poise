@@ -75,8 +75,6 @@ def run(
         raise ValueError("a capped approval round needs its round and cap numbers")
     spec = atoms.CATALOG.review_model("pr_approve", model)
     bounded = review_continuation.enabled() or (review_round is not None and spec.provider == "claude")
-    governed = spec.provider == "claude" and not bounded
-    tools = allowed(pr, actor, expected_head) if governed else []
     # A follow-up round reviews the diff since the last reviewed head, not
     # the whole PR again. The same head (or no prior review) reviews everything.
     since = atoms.last_reviewed_head(pwd, pr, actor)
@@ -94,11 +92,16 @@ def run(
         # round: review the full diff once, and say so in the prompt.
         lost_since = since
         packet_text = atoms.packet(pwd, pr, actor, expected_head, p, since_head=None)
+    # Packet admission may select the ordinary path for a small review.
+    # Choose the provider's tools only after that selection is complete.
+    governed = spec.provider == "claude" and review_round is None and not review_continuation.enabled()
+    tools = allowed(pr, actor, expected_head) if governed else []
     policy = POLICY if governed else atoms.STRUCTURED_POLICY
     if bounded:
         if spec.provider == "claude":
-            tools = [review_repository.INSPECTION_RULE]
-        policy += " " + review_repository.REQUEST_POLICY
+            tools.append(review_repository.INSPECTION_RULE)
+        if not governed:
+            policy += " " + review_repository.REQUEST_POLICY
     round_note = followup.round_policy(review_round, review_cap, capped)
     if round_note:
         policy += " " + round_note
