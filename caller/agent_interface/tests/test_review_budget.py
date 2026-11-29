@@ -62,6 +62,16 @@ def stored_response(call_id):
     return Path(path).read_text()
 
 class TestReviewBudget(TestCase):
+    def test_changed_basis_receives_the_original_bounded_allowance(self):
+        with patch.object(budget, 'monotonic', return_value=100) as clock, budget.ReviewBudget(10, cap=10):
+            clock.return_value = 109
+            budget.renew_material_basis()
+            self.assertEqual(budget.timeout(100), 10)
+            self.assertEqual(budget.usage(), {'used_seconds': 9, 'total_seconds': 19})
+            clock.return_value = 119
+            with self.assertRaises(budget.ReviewLimitError):
+                budget.timeout(100)
+
     def test_total_budget_includes_elapsed_time_and_cannot_be_extended(self):
         with patch.object(budget, 'monotonic', return_value=100) as clock, budget.ReviewBudget(3600):
             self.assertEqual(budget.timeout(3600), 1413)

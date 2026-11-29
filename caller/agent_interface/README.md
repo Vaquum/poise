@@ -718,7 +718,9 @@ the refreshed packet within the same Call before publication. A resumed checkpoi
 restart after its previous claimant released resources, provided its target,
 reviewer and slot are unchanged and no publication was attempted. A verified
 materially different analysis basis receives its own allowance; total spend,
-attempts and retained bytes remain recorded. Codex starts a fresh native
+attempts and retained bytes remain recorded. The native process deadline also
+renews once for each committed change owned by that Call; unchanged inputs,
+stale proofs and operator stops do not extend it. Codex starts a fresh native
 conversation for the new basis while preserving the conversation across units
 of an unchanged basis. A changed base prepares a new pinned checkout. The same
 restart applies when a pre-publication guard refuses a stale context and the

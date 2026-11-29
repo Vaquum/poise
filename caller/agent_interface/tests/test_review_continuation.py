@@ -671,9 +671,101 @@ class TestReviewContinuation(TestCase):
                            continuation.OBLIGATION_TIME_MS / 1000 - continuation.FINALIZATION_RESERVE_SECONDS)
             previous_spent = self.saved(call_id)["spent_ms"]
             session.restart(json.dumps(edited), MODEL.identity, "policy", "")
+            from agent_interface.review_deadline import DeadlineRenewal
+            renewal = DeadlineRenewal(api.DB, call_id)
+            self.assertTrue(renewal.consume())
+            self.assertFalse(renewal.consume())
+            self.assertEqual(review_budget.timeout(review_budget.REVIEW_TIMEOUT_SECONDS), review_budget.REVIEW_TIMEOUT_SECONDS)
+            usage = review_budget.usage()
+            self.assertEqual(usage["total_seconds"] - usage["used_seconds"], review_budget.REVIEW_TIMEOUT_SECONDS)
             session.funded(lambda _grant: None, 1)
             self.assertGreaterEqual(self.saved(call_id)["spent_ms"], previous_spent)
         self.assertEqual(self.posts, [])
+
+    def test_unchanged_basis_does_not_renew_the_call_deadline(self):
+        original = packet()
+        with self.call(original, units_per_call=6) as call_id:
+            session = continuation.Session(json.dumps(original), MODEL.identity)
+            self.clock.now += 100
+            before = review_budget.timeout(review_budget.REVIEW_TIMEOUT_SECONDS)
+            with patch.object(review_budget, "renew_material_basis") as renew:
+                session.restart(json.dumps(original), MODEL.identity, "policy", "")
+            renew.assert_not_called()
+            self.assertEqual(review_budget.timeout(review_budget.REVIEW_TIMEOUT_SECONDS), before)
+            self.assertNotIn("review_deadline", self.artifact(call_id))
+
+    def test_unchanged_restart_does_not_erase_a_pending_changed_basis_grant(self):
+        from agent_interface.review_deadline import DeadlineRenewal
+
+        original = packet()
+        changed = json.loads(json.dumps(original))
+        changed["pull"]["body"] = "Changed evidence"
+        with self.call(original, units_per_call=6) as call_id:
+            session = continuation.Session(json.dumps(original), MODEL.identity)
+            renewal = DeadlineRenewal(api.DB, call_id)
+            session.restart(json.dumps(changed), MODEL.identity, "policy", "")
+            session.restart(json.dumps(changed), MODEL.identity, "policy", "")
+            self.assertTrue(renewal.consume())
+            self.assertFalse(renewal.consume())
+
+    def test_unchanged_restart_cannot_reuse_an_already_consumed_grant(self):
+        from agent_interface.review_deadline import DeadlineRenewal
+
+        original = packet()
+        changed = json.loads(json.dumps(original))
+        changed["pull"]["body"] = "Changed evidence"
+        again = json.loads(json.dumps(changed))
+        again["pull"]["body"] = "Changed again"
+        with self.call(original, units_per_call=6) as call_id:
+            session = continuation.Session(json.dumps(original), MODEL.identity)
+            renewal = DeadlineRenewal(api.DB, call_id)
+            session.restart(json.dumps(changed), MODEL.identity, "policy", "")
+            self.assertTrue(renewal.consume())
+            session.restart(json.dumps(changed), MODEL.identity, "policy", "")
+            self.assertFalse(renewal.consume())
+            session.restart(json.dumps(again), MODEL.identity, "policy", "")
+            self.assertTrue(renewal.consume())
+
+    def test_restarted_review_uses_fresh_call_time_and_finishes(self):
+        original = packet()
+        fresh = json.loads(json.dumps(original))
+        fresh["pull"]["body"] = "Changed verification evidence"
+        observed = []
+
+        def ask(*args):
+            observed.append(supplied(args[3]))
+            if len(observed) <= 2:
+                self.clock.now += 600
+            elif len(observed) == 3:
+                self.clock.now += 100
+            return verdict(args[3])
+
+        with self.call(original, units_per_call=6) as call_id, \
+                patch.object(atoms, "packet", return_value=json.dumps(fresh)):
+            self.run_review(original, ask)
+            self.assertEqual(self.saved(call_id)["supersessions"], 1)
+            self.assertEqual(len(self.posts), 1)
+            self.assertEqual(observed[-1]["pull"]["body"], fresh["pull"]["body"])
+            self.assertEqual(review_budget.usage()["used_seconds"], 1300)
+
+    def test_fifty_four_basis_changes_each_renew_the_bounded_deadlines(self):
+        from agent_interface.review_deadline import DeadlineRenewal
+
+        original = packet()
+        with self.call(original, units_per_call=6) as call_id:
+            session = continuation.Session(json.dumps(original), MODEL.identity)
+            renewal = DeadlineRenewal(api.DB, call_id)
+            for index in range(54):
+                changed = json.loads(session.live_packet)
+                changed["pull"]["body"] = f"Changed evidence {index}"
+                self.clock.now += 1
+                session.restart(json.dumps(changed), MODEL.identity, "policy", "")
+                self.assertTrue(renewal.consume())
+                self.assertFalse(renewal.consume())
+                self.assertEqual(review_budget.timeout(review_budget.REVIEW_TIMEOUT_SECONDS), review_budget.REVIEW_TIMEOUT_SECONDS)
+            self.assertEqual(self.saved(call_id)["supersessions"], 54)
+            self.assertEqual(review_budget.usage()["used_seconds"], 54)
+            self.assertEqual(review_budget.usage()["total_seconds"], 54 + review_budget.REVIEW_TIMEOUT_SECONDS)
 
     def test_provider_file_evidence_captures_exact_bytes_and_rejects_foreign_paths(self):
         root = Path(self.directory.name)
@@ -827,11 +919,18 @@ class TestReviewContinuation(TestCase):
         edited = json.loads(json.dumps(original))
         edited["pull"]["body"] = "Temporary change"
         with self.call(original, units_per_call=6) as root:
+            from agent_interface.review_deadline import DeadlineRenewal
+            renewal = DeadlineRenewal(api.DB, root)
+            self.assertFalse(renewal.consume())
             session = continuation.Session(json.dumps(original), MODEL.identity)
             session.record_provider_event({"type": "request", "prompt": "original"})
             session.restart(json.dumps(edited), MODEL.identity, "policy", "")
+            self.assertTrue(renewal.consume())
+            self.assertFalse(renewal.consume())
             session.record_provider_event({"type": "request", "prompt": "temporary"})
             session.restart(json.dumps(original), MODEL.identity, "policy", "")
+            self.assertTrue(renewal.consume())
+            self.assertFalse(renewal.consume())
             self.assertEqual(self.saved(root)["supersessions"], 2)
         with sqlite3.connect(api.DB) as conn:
             first = review_evidence.read(conn, root, 0)
