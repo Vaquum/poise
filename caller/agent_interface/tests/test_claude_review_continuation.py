@@ -396,6 +396,63 @@ class TestGovernedClaudeContinuation(TestCase):
         self.assertEqual(json.loads(row["artifact"])["review_response"]["model"], MODEL.identity)
         self.assertEqual(len(self.posts), 1)
 
+    def test_ordinary_post_result_input_check_budget_failure_keeps_no_action_unpublished(self):
+        from agent_interface.process_diagnostic import diagnostic_envelope
+        self.node = packet(1)
+        self.reply = lambda _prompt: "The provider finished without submitting a review."
+        evidence = diagnostic_envelope(operation="fetch", phase="git", outcome="timed_out", timeout_seconds=1)
+        with patch.object(atoms, "fresh_review_packet", side_effect=review_budget.ReviewLimitError(
+                "Review reached its total time limit; needs attention", "review_budget_exhausted", evidence)):
+            row, result = self.execute(units=6)
+        self.assertEqual(len(self.launches), 1)
+        self.assertEqual(self.posts, [])
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(row["error_code"], "review_contract_violation", result)
+        artifact = json.loads(row["artifact"])
+        monitor = artifact["review_input_monitor"]
+        self.assertIn("ordinary review input check unavailable", monitor["active_reasons"])
+        self.assertEqual(artifact["review_input_monitor_last_failure"]["outcome"], "timed_out")
+
+    def test_ordinary_post_result_input_check_cannot_override_a_published_receipt(self):
+        self.node = packet(1)
+        def review(_prompt):
+            review_receipt.complete_response(ASSESSMENT, HEAD)
+            done = self.github(["github-interface", "--reviewed-clean", "#12", "--repository", "o/r"])
+            review_receipt.record(done.stdout)
+            return "Completed the ordinary governed review."
+        self.reply = review
+        with patch.object(atoms, "fresh_review_packet", side_effect=review_budget.ReviewLimitError(
+                "review budget exhausted", "review_budget_exhausted")) as check:
+            row, _ = self.execute(units=6)
+        check.assert_not_called()
+        self.assertEqual((row["status"], row["action"]), ("completed", "reviewed_clean"))
+        self.assertEqual(len(self.posts), 1)
+
+    def test_ordinary_input_monitor_keeps_failure_evidence_after_recovery(self):
+        from agent_interface.process_diagnostic import diagnostic_envelope
+        self.node = packet(1)
+        self.reply = lambda _prompt: "The provider finished without submitting a review."
+        evidence = diagnostic_envelope(operation="fetch", phase="git", outcome="timed_out", timeout_seconds=1)
+        class Watch:
+            gate_path = str(self.root / "gate")
+            receipt_path = str(self.root / "receipt")
+            def __enter__(watch): return watch
+            def __exit__(watch, *_args): pass
+            def prepare_submission_input(watch, *_args, **_kwargs): pass
+            def set_input_probe(watch, probe, **_kwargs): watch.probe = probe
+            def run(watch, command, **kwargs):
+                self.assertIsNone(watch.probe(1, self.github))
+                self.assertIsNone(watch.probe(1, self.github))
+                return self.launch(command, **kwargs)
+        with patch.object(review_watch, "ReviewWatch", return_value=Watch()), \
+                patch.object(atoms, "fresh_review_packet", side_effect=[
+                    atoms.AgentPreflightError("git timed out", diagnostic=evidence), json.dumps(self.node), json.dumps(self.node)]):
+            row, _ = self.execute(units=6)
+        artifact = json.loads(row["artifact"])
+        self.assertEqual(artifact["review_input_monitor_last_failure"]["outcome"], "timed_out")
+        self.assertEqual(artifact["review_input_monitor"]["active_reasons"], [])
+        self.assertEqual(self.posts, [])
+
     def test_small_single_pass_review_stops_when_inputs_move_before_submission(self):
         self.node = packet(1)
         (self.root / "gate").unlink()

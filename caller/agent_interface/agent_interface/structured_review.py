@@ -803,9 +803,9 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                         progress.review_input_monitor_recovered("GitHub input check unavailable")
                         if moved:
                             return fresh
-                    except AgentPreflightError as error:
+                    except (AgentPreflightError, review_budget.ReviewLimitError) as error:
                         progress.review_input_monitor_failure("GitHub input check unavailable", error.diagnostic)
-                    except (review_budget.ReviewLimitError, OSError, ValueError, KeyError, TypeError):
+                    except (OSError, ValueError, KeyError, TypeError):
                         progress.review_input_monitor_warning("GitHub input check unavailable")
                     return None
                 context, _ = review_receipt.response_context(packet, model.identity, review_scope, policy=continuation_policy)

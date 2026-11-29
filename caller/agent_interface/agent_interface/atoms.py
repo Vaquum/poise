@@ -508,7 +508,9 @@ def run_agent(
                     progress.review_input_monitor_recovered("GitHub input check unavailable")
                     if moved:
                         return fresh
-                except (AgentPreflightError, review_budget.ReviewLimitError, OSError, ValueError, KeyError, TypeError):
+                except (AgentPreflightError, review_budget.ReviewLimitError) as error:
+                    progress.review_input_monitor_failure("GitHub input check unavailable", error.diagnostic)
+                except (OSError, ValueError, KeyError, TypeError):
                     progress.review_input_monitor_warning("GitHub input check unavailable")
                 return None
             context, _ = review_receipt.response_context(packet, spec.identity, review_scope, policy=policy)
@@ -550,9 +552,7 @@ def run_agent(
                 if review_receipt.get() is None:
                     raise
                 evidence.flag_incomplete()
-        # EXPERIMENTAL: the ordinary managed path needs the same in-run
-        # restart as continuation. Evidence retention and funding are still
-        # required before this can ship.
+        # Recheck before returning an unsubmitted ordinary review result.
         if done.returncode == 0 and packet and review_receipt.get() is None and review_continuation._ordinary.get():
             from .review_gate import cancel_for_restart, restart_may_be_safe
             try:
@@ -569,7 +569,9 @@ def run_agent(
                         evidence.supersede(fresh, repository=identity[0], number=identity[1], actor=identity[2],
                                            head=identity[3], behavior=identity[4])
                         raise review_continuation.InputsChanged(fresh, gate_revoked=True)
-            except (AgentPreflightError, OSError, ValueError, KeyError, TypeError):
+            except (AgentPreflightError, review_budget.ReviewLimitError) as error:
+                progress.review_input_monitor_failure("ordinary review input check unavailable", error.diagnostic)
+            except (OSError, ValueError, KeyError, TypeError):
                 progress.review_input_monitor_warning("ordinary review input check unavailable")
     result = claude_result(done.stdout)
     if done.returncode:
