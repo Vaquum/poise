@@ -292,6 +292,29 @@ class TestRepositoryLifecycle(TestCase):
                 self.assertIn("--merge-base-sha", argv)
                 self.assertEqual(argv[argv.index("--repository") + 1], "o/r")
 
+    def test_followup_checkout_binds_the_diff_base_and_uses_the_pr_base_for_guidance(self):
+        previous = "c" * 40
+        facts = {**json.loads(PACKET), "merge_base_sha": previous, "since_head_sha": previous}
+        def interface(args, **_kwargs):
+            self.assertEqual(args[args.index("--since-head") + 1], previous)
+            root = Path(args[args.index("--path") + 1])
+            root.mkdir()
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({
+                "action": "checkout_review", "repository": "o/r", "path": str(root), "head_sha": HEAD,
+                "merge_base_sha": BASE, "diff_base_sha": previous, "instructions": []}))
+        with patch.object(rr.subprocess, "run", side_effect=interface):
+            with rr.prepare("/repo", PR, "bot", HEAD, json.dumps(facts)) as repository:
+                self.assertEqual(repository.info["merge_base_sha"], BASE)
+        def wrong_receipt(args, **_kwargs):
+            root = Path(args[args.index("--path") + 1])
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({
+                "action": "checkout_review", "repository": "o/r", "path": str(root), "head_sha": HEAD,
+                "merge_base_sha": BASE, "diff_base_sha": "d" * 40, "instructions": []}))
+        with patch.object(rr.subprocess, "run", side_effect=wrong_receipt), \
+                self.assertRaisesRegex(atoms.AgentPreflightError, "receipt differs"):
+            with rr.prepare("/repo", PR, "bot", HEAD, json.dumps(facts)):
+                self.fail("wrong diff base was accepted")
+
     def test_wrong_packet_or_checkout_receipt_never_yields_a_repository(self):
         for packet in ("not-json", json.dumps({}), PACKET.replace('"o/r"', '"other/repo"')):
             with self.subTest(packet=packet), patch.object(rr.subprocess, "run") as run, self.assertRaises(atoms.AgentPreflightError):

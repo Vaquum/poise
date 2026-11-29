@@ -419,8 +419,11 @@ with its merge base available. `github-interface --checkout-review` checks the
 live head and base before and after preparation, disables Git hooks and user
 configuration, limits preparation to 180 seconds, and rejects incomplete trees,
 more than 20,000 tree entries, or more than 256 MiB of tracked content. The checkout
-is removed after the provider finishes, fails, or is cancelled. Approvals retain
-their existing packet-only behavior.
+is removed after the provider finishes, fails, or is cancelled. Managed and
+bounded approval reviews use the same checkout preparation.
+For follow-up reviews, the previous reviewed head remains the diff base; checkout
+and repository instructions use the actual PR merge base after verifying that it
+matches the previous review's base.
 Head or base drift at either checkout check returns `outcome: superseded` with
 the validated observed head. Caller records the review as `superseded` without
 invoking a provider, preserves its launch provenance, and lets Poise reconsider
