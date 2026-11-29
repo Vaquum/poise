@@ -1,13 +1,16 @@
 from typing import Any
 
-from github_interface.atoms.issues import issue_comments, linked_issues
+import json
+from pathlib import Path
+
+from github_interface.atoms.issues import issue_comments, linked_issues, provisional_linked_issues, reconcile_linked_issues
 from github_interface.atoms.pulls import (
     get_pull,
     list_inline_comments,
     list_review_threads,
     list_reviews,
 )
-from github_interface.atoms.review_diff import review_diff
+from github_interface.atoms.review_diff import MAX_PACKET_BYTES, review_diff
 from github_interface.client import GitHubClient
 from github_interface.context import expected_head, repository
 from github_interface.context import pull_number as parse_pull_number
@@ -34,7 +37,26 @@ async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
     public_comments = await issue_comments(client, owner, repo, pull_number)
     threads = await list_review_threads(client, owner, repo, pull_number)
     reviews = await list_reviews(client, owner, repo, pull_number)
-    issues = await linked_issues(client, owner, repo, pull_number)
+    prior_file = payload.get("provisional_packet")
+    verified_file = payload.get("verified_issues")
+    if prior_file is not None and verified_file is not None:
+        raise ValueError("cannot combine provisional and verified issue reads")
+    if prior_file is None:
+        issues = await linked_issues(client, owner, repo, pull_number)
+        if verified_file is not None:
+            previous = json.loads(Path(verified_file).read_text())
+            issues = await reconcile_linked_issues(client, owner, repo, pull_number, previous, issues)
+    else:
+        # This packet is a monitoring hint only. Publication requires a new
+        # packet without this option, even when this read succeeds.
+        provisional = json.loads(Path(prior_file).read_text())
+        if not isinstance(provisional, dict):
+            raise ValueError("invalid provisional input")
+        previous, force = provisional.get("packet"), provisional.get("force_issues")
+        if (not isinstance(previous, dict) or previous.get("repository") != f"{owner}/{repo}"
+                or previous.get("pull_number") != pull_number or previous.get("head_sha") != required_head):
+            raise ValueError("provisional packet differs from the review target")
+        issues = await provisional_linked_issues(client, owner, repo, pull_number, previous.get("linked_issues"), force=force)
 
     author = str((pull.get("user") or {}).get("login") or "").lower()
     reviewer = str(payload.get("token_user") or "").lower()
@@ -56,13 +78,36 @@ async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
         "linked_issues": issues,
     }
     options = {"manifest_only": True} if payload.get("manifest_only") else {}
-    packet_diff = await review_diff(client, owner, repo, pull, context, since=since, **options)
+    packet_diff = _retained_diff(previous, context, base, since, bool(options)) if prior_file is not None else None
+    if packet_diff is None:
+        packet_diff = await review_diff(client, owner, repo, pull, context, since=since, **options)
     latest = await get_pull(client, owner, repo, pull_number)
     latest_head = expected_head({"expected_head": (latest.get("head") or {}).get("sha")})
     latest_base = expected_head({"expected_head": (latest.get("base") or {}).get("sha")})
     if latest_head != required_head or latest_base != base:
         return {**target, "outcome": "superseded", "head_sha": latest_head}
     return {**context, **packet_diff}
+
+
+def _retained_diff(previous: dict, context: dict, base: str, since: str | None, manifest: bool) -> dict | None:
+    """Reuse a pinned, complete source snapshot for a provisional check."""
+    try:
+        if (previous["pull"]["base"]["sha"] != base or previous.get("since_head_sha") != since
+                or bool(previous.get("diff_deferred")) != manifest
+                or (previous.get("coverage") != "complete" and not manifest)):
+            return None
+        fields = ("diff", "files", "excluded_files", "coverage", "merge_base_sha", "since_head_sha", "review_scope")
+        retained = {key: previous[key] for key in fields}
+        for key in ("diff_deferred", "omitted_files"):
+            if key in previous:
+                retained[key] = previous[key]
+        if not isinstance(retained["diff"], str) or not isinstance(retained["files"], list):
+            return None
+        if len(json.dumps({**context, **retained}, indent=2).encode("utf-8")) > MAX_PACKET_BYTES:
+            return None
+        return retained
+    except (KeyError, TypeError):
+        return None
 
 
 def _p(value: Any) -> int:

@@ -7,6 +7,8 @@ import os
 import shlex
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 
 if __package__:
@@ -41,6 +43,35 @@ def user_command(raw: str) -> str:
     return raw
 
 
+def guard_submission_inputs(gate, path: str | None) -> bool:
+    """Return false only after fencing a proven obsolete review basis."""
+    if os.environ.get("AGENT_INTERFACE_REVIEW_INPUT_GUARD") != "1":
+        return True
+    if not path:
+        raise RuntimeError("review input guard lacks its original gate")
+    from agent_interface import atoms, review_continuation
+    basis = json.loads(Path(path + ".basis").read_text())
+    packet = basis["packet"]
+    original = json.dumps(packet, ensure_ascii=False, separators=(",", ":"))
+    # The owning review supervisor already enforces the real remaining
+    # deadline. Do not impose a second short checkout/packet deadline here.
+    fresh = atoms.fresh_review_packet(basis["pwd"], basis["pr"], basis["actor"], basis["head"], original)
+    if review_continuation.analysis_basis(json.loads(fresh), "") == review_continuation.analysis_basis(packet, ""):
+        return True
+    # The lock stays held throughout the check, marker and cancellation, so
+    # an obsolete model cannot race another command into a GitHub write.
+    gate.cancel()
+    fd, temporary = tempfile.mkstemp(prefix="changed-", dir=str(Path(path).parent))
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(fresh)
+        os.replace(temporary, path + ".changed")
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    return False
+
+
 def main():
     command = user_command(" ".join(sys.argv[1:]).strip())
     try:
@@ -55,6 +86,9 @@ def main():
         raise SystemExit(subprocess.run(argv, text=True).returncode)
     receipt = os.environ.get("AGENT_INTERFACE_REVIEW_RECEIPT")
     with submission_gate(os.environ.get("AGENT_INTERFACE_REVIEW_GATE")) as gate:
+        if argv[1] in {"--approve-pr", "--reviewed-clean", "--request-changes"} \
+                and not guard_submission_inputs(gate, os.environ.get("AGENT_INTERFACE_REVIEW_GATE")):
+            raise SystemExit("review inputs changed before publication; restarting")
         if argv[1] in {"--approve-pr", "--reviewed-clean", "--request-changes"} and "--assessment-json" in argv:
             if __package__:
                 from .review_receipt import complete_response

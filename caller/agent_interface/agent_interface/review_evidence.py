@@ -201,6 +201,28 @@ def pending_gap(conn) -> dict | None:
         status = coverage(conn, root, epoch)
         if status != "native_stream_recorded":
             return {"root": root, "epoch": epoch, "coverage": status}
+    ordinary = conn.execute("select 1 from sqlite_master where type='table' and name='ordinary_review_links'").fetchone()
+    if ordinary:
+        rows = conn.execute("select e.root,e.epoch from review_evidence_epochs e "
+                            "join ordinary_review_links l on l.root=e.root join calls c on c.id=l.call_id "
+                            "where e.superseded_at is null and (e.retired_at is null or e.retirement_kind='ordinary_failed') "
+                            "and l.state='active' "
+                            "and c.status in ('failed','completed','stopped','interrupted','superseded') "
+                            "and exists(select 1 from review_evidence_inputs i where i.root=e.root and i.epoch=e.epoch "
+                            "and i.kind!='basis' and i.payload is not null) "
+                            "and ((select kind from review_evidence_inputs i where i.root=e.root and i.epoch=e.epoch "
+                            "order by sequence desc limit 1) != 'response' "
+                            "or exists(select 1 from review_evidence_inputs i where i.root=e.root and i.epoch=e.epoch "
+                            "and (i.kind='native_incomplete' or i.kind='native_request' and i.provider is not 'codex')) "
+                            "or (select count(*) from review_evidence_inputs i where i.root=e.root and i.epoch=e.epoch and i.kind='request') "
+                            "!= (select count(*) from review_evidence_inputs i where i.root=e.root and i.epoch=e.epoch and i.kind='response') "
+                            "or (select count(*) from review_evidence_inputs i where i.root=e.root and i.epoch=e.epoch and i.kind='native_request') "
+                            "!= (select count(*) from review_evidence_inputs i where i.root=e.root and i.epoch=e.epoch and i.kind='native_result')) "
+                            "order by e.rowid desc limit 64").fetchall()
+        for root, epoch in rows:
+            status = coverage(conn, root, epoch)
+            if status != "native_stream_recorded":
+                return {"root": root, "epoch": epoch, "coverage": status}
     return None
 
 
@@ -265,6 +287,26 @@ def inventory(conn, root: str, epoch: int) -> dict | None:
             "superseded_at": superseded, "retired_at": retired, "coverage": status if status is not None else coverage(conn, root, epoch),
             "baseline_missing": bool(baseline_missing),
             "inputs": inputs, "artifacts": artifacts}
+
+
+def list_ordinary(conn, call_id: str, *, after: int = 0, limit: int = 64) -> dict:
+    """Find ordinary review evidence by its original native Call."""
+    if not re.fullmatch(r"[0-9a-f]{32}", call_id) or type(after) is not int or after < 0 \
+            or type(limit) is not int or not 1 <= limit <= 64:
+        raise ValueError("invalid ordinary review evidence selection")
+    if not conn.execute("select 1 from calls where id=?", (call_id,)).fetchone():
+        raise ValueError("native Call not found")
+    if not conn.execute("select 1 from sqlite_master where type='table' and name='ordinary_review_links'").fetchone():
+        return {"items": [], "next": None}
+    rows = conn.execute("select rowid,root,state from ordinary_review_links where call_id=? and rowid>? "
+                        "order by rowid limit ?", (call_id, after, limit + 1)).fetchall()
+    items = []
+    for _, root, state in rows[:limit]:
+        found = inventory(conn, root, 0)
+        if found is None:
+            raise RuntimeError("ordinary review evidence index lacks its original epoch")
+        items.append({"state": state, **found})
+    return {"items": items, "next": rows[limit - 1][0] if len(rows) > limit else None}
 
 
 def read_item(conn, root: str, epoch: int, *, sequence: int | None = None, artifact: str | None = None):
@@ -466,6 +508,65 @@ def retire_completed(conn, *, now: float, clock: tuple[str | None, float | None]
             conn.execute("update review_evidence_epochs set retired_at=?,coverage=?,boot=?,monotonic_at=?,logical_at=? "
                          "where root=? and epoch=? and superseded_at is null and retired_at is null",
                          (now, coverage(conn, root, epoch), boot, elapsed, logical, root, epoch))
+        retired += 1
+    return retired
+
+
+def retire_ordinary(conn, *, now: float, clock: tuple[str | None, float | None] | None = None,
+                    dry_run: bool = False, unproven: list | None = None, limit: int = 16) -> int:
+    """Retire ordinary evidence only after its original Call is settled."""
+    from . import resource_ownership
+    if type(limit) is not int or not 1 <= limit <= 64:
+        raise ValueError("invalid ordinary evidence retirement bound")
+    if not conn.execute("select 1 from sqlite_master where type='table' and name='ordinary_review_links'").fetchone():
+        return 0
+    boot, elapsed = read_clock() if clock is None else clock
+    if not isinstance(boot, str) or not boot or type(elapsed) not in (float, int) or not math.isfinite(elapsed) or elapsed < 0:
+        boot, elapsed = None, None
+    logical = advance_clock(conn, (boot, elapsed), dry_run=dry_run)
+    rows = conn.execute("select e.root,e.epoch,e.basis,c.id,c.status,c.actor,c.behavior,c.repo,c.pr_id,c.expected_head,"
+                        "c.head_sha,c.review_id,c.receipts,c.review_comments,c.action,c.artifact,c.resource_ownership,c.resources_settled_at "
+                        "from review_evidence_epochs e join ordinary_review_links l on l.root=e.root "
+                        "join calls c on c.id=l.call_id where e.superseded_at is null and e.retired_at is null "
+                        "and l.state='active' and c.status in ('failed','completed','stopped','interrupted','superseded') "
+                        "and c.resources_settled_at is not null order by coalesce(e.retirement_checked,0),e.rowid limit ?", (limit,)).fetchall()
+    retired = 0
+    for row in rows:
+        (root, epoch, basis, call, status, actor, behavior, repo, number, expected, observed, review_id,
+         receipts, comments, action, raw, ownership, settled) = row
+        if not dry_run:
+            conn.execute("update review_evidence_epochs set retirement_checked=? where root=? and epoch=?", (now, root, epoch))
+        try:
+            artifact = json.loads(raw or "{}")
+            link, context = artifact.get("ordinary_evidence") or {}, artifact.get("review_context") or {}
+            response, failure = artifact.get("review_response") or {}, artifact.get("github_failure") or {}
+            matching = (behavior in {"pr_review", "pr_approve"} and link.get("root") == root
+                        and link.get("basis") == basis and link.get("state") == "active" and epoch == 0
+                        and isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{40}", expected)
+                        and context.get("head_sha") == expected and context.get("repository") == repo
+                        and str(context.get("pull_number")) == str(number)
+                        and resource_ownership.publication_released(settled, ownership, artifact))
+            no_write = (status in {"failed", "stopped", "interrupted"} and artifact.get("phase") == "reviewing"
+                        and action in (None, "not_started")
+                        and failure.get("submission") in (None, "none")
+                        and all(value is None for value in (observed, review_id, receipts, comments)))
+            completed = (status == "completed" and artifact.get("phase") == "review_submitted"
+                         and action in {"reviewed_clean", "requested_changes", "approved"}
+                         and isinstance(review_id, str) and review_id.isdigit() and int(review_id) > 0
+                         and expected == observed and response.get("invocation_id") == call
+                         and response.get("reviewer") == actor and response.get("head_sha") == expected
+                         and response.get("repository") == repo and str(response.get("pull_number")) == str(number))
+            proven = matching and (no_write or completed)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            proven = False
+        if not proven:
+            if unproven is not None: unproven.append({"root": root, "epoch": epoch})
+            continue
+        if not dry_run:
+            conn.execute("update review_evidence_epochs set retired_at=?,retirement_kind=?,coverage=?,boot=?,"
+                         "monotonic_at=?,logical_at=? where root=? and epoch=? and superseded_at is null and retired_at is null",
+                         (now, "ordinary_failed" if no_write else "ordinary_completed", coverage(conn, root, epoch),
+                          boot, elapsed, logical, root, epoch))
         retired += 1
     return retired
 

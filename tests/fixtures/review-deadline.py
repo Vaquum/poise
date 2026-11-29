@@ -45,7 +45,7 @@ def command(args, **kwargs):
                       "state": "COMMENTED" if behavior == "pr_review" else "APPROVED",
                       "response": response, "submittedAt": data["now"] + 1000, "body": body})
         raise api.subprocess.TimeoutExpired(args, kwargs["timeout"])
-    if "--manifest-only" in args:
+    if args[1] == "--pr-review":
         return SimpleNamespace(returncode=0, stderr="", stdout=packet)
     assert args[1] == "--review-activity-since", args
     reads += 1
@@ -124,13 +124,15 @@ with tempfile.TemporaryDirectory() as root:
         shutil.rmtree(stash, ignore_errors=True)
     api.DB, api.RESPONSES = Path(root) / "calls.sqlite3", Path(root) / "responses"
     api.init_db()
+    gate = Path(root) / "submission.lock"
+    gate.touch(mode=0o600)
     with patch.object(api, "time", return_value=clock), patch.object(review_receipt.time, "time", return_value=clock), \
             patch.object(api.subprocess, "run", side_effect=command), patch.object(pr_review, "run", side_effect=review), \
             patch.object(pr_approve, "run", side_effect=review), patch.object(api, "sleep"), \
             patch.dict(structured_review.ASK, {"codex": ask}), \
             patch.object(structured_review.progress, "stage", side_effect=stage), \
             patch.object(structured_review, "ReviewWatch",
-                       return_value=nullcontext(SimpleNamespace(check_closed=lambda: None))), \
+                       return_value=nullcontext(SimpleNamespace(check_closed=lambda: None, gate_path=str(gate)))), \
             patch.object(structured_review.resource_ownership, "temporary_directory", side_effect=tempfile.TemporaryDirectory), \
             patch.object(sys, "argv", ["agent-interface", *argv]), redirect_stdout(io.StringIO()):
         try:

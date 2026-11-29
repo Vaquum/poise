@@ -213,6 +213,8 @@ describe('shared check slots for behavior launches', () => {
     await launchedAfterRetry(() => runtime.withBehaviorOrganization('Vaquum', () => {
       for (const release of held) release!()
     }))
+    expect(mocks.spawnDetached.mock.calls[0][2].env.AGENT_INTERFACE_REVIEW_HINT_DB)
+      .toBe(join(fixture.tempRoot, 'beta.sqlite'))
     expect(runtime.getBehaviorsRuntimeHealth().failures).toEqual([])
   }, 30_000)
 

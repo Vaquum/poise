@@ -13,7 +13,7 @@ from uuid import uuid4
 import pytest
 
 import agent_interface as api
-from agent_interface import review_evidence
+from agent_interface import ordinary_review_evidence, review_evidence
 
 ROOT, BASIS, NEXT = "a" * 32, "b" * 64, "c" * 64
 
@@ -668,3 +668,164 @@ def test_unproven_completion_keeps_active_evidence(database, failure):
         review_evidence.expire(conn, now=200 + 2 * review_evidence.RETENTION_SECONDS,
                                clock=("test-boot", 20 + 2 * review_evidence.RETENTION_SECONDS))
         assert review_evidence.read(conn, ROOT, 0)["inputs"][0]["input"] == snapshot()
+
+
+@pytest.mark.parametrize("failure", ["running", "missing_receipt", "wrong_head", "missing_response",
+                                      "unsettled", "bad_ownership", "wrong_link", "uncertain_phase", "wrong_reviewer"])
+def test_unproven_ordinary_completion_keeps_active_evidence(database, failure):
+    call = "d" * 32
+    response = {"head_sha": "f" * 40, "repository": "o/r", "pull_number": 12,
+                "reviewer": "reviewer", "invocation_id": call}
+    artifact = {"phase": "review_submitted", "review_response": response,
+                "review_context": {"head_sha": "f" * 40, "repository": "o/r", "pull_number": 12},
+                "ordinary_evidence": {"root": ROOT, "basis": BASIS, "state": "active"}}
+    status, review_id, head, settled = "completed", "91", "f" * 40, 1
+    ownership = json.dumps({"version": 1, "roots": [], "errors": []})
+    if failure == "running": status = "running"
+    elif failure == "missing_receipt": review_id = None
+    elif failure == "wrong_head": head = "e" * 40
+    elif failure == "missing_response": artifact.pop("review_response")
+    elif failure == "unsettled": settled = None
+    elif failure == "bad_ownership": ownership = "{}"
+    elif failure == "wrong_link": artifact["ordinary_evidence"]["root"] = "b" * 32
+    elif failure == "uncertain_phase": artifact["phase"] = "submitting_review"
+    elif failure == "wrong_reviewer": response["reviewer"] = "other"
+    with sqlite3.connect(database) as conn:
+        record(conn)
+        conn.execute("create table ordinary_review_links(root text primary key,call_id text not null,state text not null)")
+        conn.execute("insert into ordinary_review_links values (?,?,?)", (ROOT, call, "active"))
+        conn.execute("insert into calls(id,status,actor,behavior,repo,pr_id,expected_head,head_sha,review_id,action,"
+                     "artifact,resource_ownership,resources_settled_at) values (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                     (call, status, "reviewer", "pr_review", "o/r", "12", "f" * 40, head,
+                      review_id, "reviewed_clean", json.dumps(artifact), ownership, settled))
+        assert review_evidence.retire_ordinary(conn, now=200, clock=("test-boot", 20)) == 0
+        review_evidence.expire(conn, now=200 + 2 * review_evidence.RETENTION_SECONDS,
+                               clock=("test-boot", 20 + 2 * review_evidence.RETENTION_SECONDS))
+        assert review_evidence.read(conn, ROOT, 0)["inputs"][0]["input"] == snapshot()
+
+
+@pytest.mark.parametrize("case", ["proven", "action", "uncertain", "wrong_head", "unsettled",
+                                  "resource_pending", "receipt", "running", "invalid_expected"])
+def test_ordinary_no_write_retirement_requires_settled_proof(database, case):
+    call = "d" * 32
+    context = {"head_sha": "f" * 40, "repository": "o/r", "pull_number": 12}
+    artifact = {"phase": "reviewing", "review_context": context,
+                "ordinary_evidence": {"root": ROOT, "basis": BASIS, "state": "active"}}
+    status, expected, observed, review_id, action, settled = "failed", "f" * 40, None, None, "not_started", 1
+    ownership = {"version": 1, "roots": [], "errors": []}
+    if case == "action": action = "approved"
+    elif case == "uncertain": artifact["github_failure"] = {"submission": "uncertain"}
+    elif case == "wrong_head": context["head_sha"] = "e" * 40
+    elif case == "unsettled": settled = None
+    elif case == "resource_pending": ownership["errors"] = [{"reason": "still running"}]
+    elif case == "receipt": review_id = "91"
+    elif case == "running": status = "running"
+    elif case == "invalid_expected": expected = context["head_sha"] = None
+    with sqlite3.connect(database) as conn:
+        record(conn)
+        conn.execute("create table ordinary_review_links(root text primary key,call_id text not null,state text not null)")
+        conn.execute("insert into ordinary_review_links values (?,?,?)", (ROOT, call, "active"))
+        conn.execute("insert into calls(id,status,actor,behavior,repo,pr_id,expected_head,head_sha,review_id,action,"
+                     "artifact,resource_ownership,resources_settled_at) values (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                     (call, status, "reviewer", "pr_review", "o/r", "12", expected, observed,
+                      review_id, action, json.dumps(artifact), json.dumps(ownership), settled))
+        assert review_evidence.retire_ordinary(conn, now=100, clock=("test-boot", 10)) == (1 if case == "proven" else 0)
+        review_evidence.expire(conn, now=100 + 2 * review_evidence.RETENTION_SECONDS,
+                               clock=("test-boot", 10 + 2 * review_evidence.RETENTION_SECONDS))
+        assert review_evidence.read(conn, ROOT, 0)["inputs"][0]["input"] == (None if case == "proven" else snapshot())
+
+
+def test_ordinary_interrupted_stream_is_not_hidden_by_newer_complete_reviews(database):
+    call = "d" * 32
+    with sqlite3.connect(database) as conn:
+        conn.execute("create table ordinary_review_links(root text primary key,call_id text not null,state text not null)")
+        review_evidence.record(conn, ROOT, 0, 0, basis=BASIS, value={"type": "request"})
+        conn.execute("insert into calls(id,status,artifact) values (?,?,?)", (call, "failed", "{}"))
+        conn.execute("insert into ordinary_review_links values (?,?,?)", (ROOT, call, "active"))
+        for index in range(70):
+            root, other = f"{index:032x}", f"{index + 1000:032x}"
+            conn.execute("insert into calls(id,status,artifact) values (?,?,?)", (other, "completed", "{}"))
+            conn.execute("insert into ordinary_review_links values (?,?,?)", (root, other, "active"))
+            for sequence, value in enumerate(({"type": "request"}, {"type": "native_request", "provider": "codex"},
+                                              {"type": "native_result"}, {"type": "response"})):
+                review_evidence.record(conn, root, 0, sequence, basis=BASIS, value=value)
+        assert review_evidence.pending_gap(conn) == {"root": ROOT, "epoch": 0, "coverage": "incomplete"}
+
+
+@pytest.mark.parametrize("case", ["valid", "stopped", "wrong_call", "wrong_from", "wrong_to", "wrong_link_state",
+                                  "not_superseded", "wrong_head", "wrong_behavior", "zero_generation", "same_basis", "wrong_phase"])
+def test_deadline_renews_only_once_for_a_committed_ordinary_basis_change(database, case):
+    call = "d" * 32
+    budget = {"generation": 1, "root": ROOT, "from": BASIS, "to": NEXT}
+    context = {"head_sha": "f" * 40}
+    artifact = {"phase": "reviewing", "review_context": context, "ordinary_budget": budget}
+    code, behavior, link_call, link_state = None, "pr_review", call, "superseded"
+    if case == "stopped": code = "stopping"
+    elif case == "wrong_call": link_call = "e" * 32
+    elif case == "wrong_from": budget["from"] = "e" * 64
+    elif case == "wrong_to": budget["to"] = "e" * 64
+    elif case == "wrong_link_state": link_state = "active"
+    elif case == "wrong_head": context["head_sha"] = "e" * 40
+    elif case == "wrong_behavior": behavior = "issue_review"
+    elif case == "zero_generation": budget["generation"] = 0
+    elif case == "same_basis": budget["to"] = BASIS
+    elif case == "wrong_phase": artifact["phase"] = "resources_unknown"
+    with sqlite3.connect(database) as conn:
+        record(conn)
+        if case != "not_superseded":
+            review_evidence.supersede(conn, ROOT, 0, basis=BASIS, next_basis=NEXT,
+                                      changed_fields=["pull.body"], now=100)
+        conn.execute("create table ordinary_review_links(root text primary key,call_id text not null,state text not null,generation integer)")
+        conn.execute("insert into ordinary_review_links values (?,?,?,?)", (ROOT, link_call, link_state, 1))
+        conn.execute("insert into calls(id,status,error_code,behavior,source,expected_head,artifact) values (?,?,?,?,?,?,?)",
+                     (call, "running", code, behavior, "poise:behavior-chain", "f" * 40, json.dumps(artifact)))
+    renewal = ordinary_review_evidence.DeadlineRenewal(database, call)
+    assert renewal.consume() is (case == "valid")
+    assert renewal.consume() is False
+    if case == "valid":
+        budget["generation"] = 2
+        with sqlite3.connect(database) as conn:
+            conn.execute("update calls set artifact=? where id=?", (json.dumps(artifact), call))
+        assert renewal.consume() is False
+        other, later = "e" * 32, "f" * 64
+        with sqlite3.connect(database) as conn:
+            review_evidence.record(conn, other, 0, 0, basis=NEXT, value=snapshot("next"))
+            review_evidence.supersede(conn, other, 0, basis=NEXT, next_basis=later,
+                                      changed_fields=["pull.body"], now=200)
+            conn.execute("insert into ordinary_review_links values (?,?,?,?)", (other, call, "superseded", 2))
+            budget.update(root=other, **{"from": NEXT, "to": later})
+            conn.execute("update calls set artifact=? where id=?", (json.dumps(artifact), call))
+        assert renewal.consume() is True
+        assert renewal.consume() is False
+
+
+@pytest.mark.parametrize("case", ["valid", "stopped", "wrong_owner", "wrong_last_call", "wrong_root",
+                                  "wrong_epoch", "wrong_basis", "wrong_generation", "unchanged", "wrong_phase"])
+def test_ordinary_deadline_does_not_consume_continuation_changes(database, case):
+    call = "d" * 32
+    budget = {"kind": "continuation", "generation": 1, "root": ROOT, "epoch": 0, "from": BASIS, "to": NEXT}
+    link = {"root_call": ROOT, "basis": NEXT, "generation": 4}
+    saved = {"owner": call, "last_call": call, "basis": NEXT, "generation": 4, "supersessions": 1}
+    artifact = {"phase": "reviewing", "review_context": {"head_sha": "f" * 40},
+                "ordinary_budget": budget, "review_resume": link}
+    code = None
+    if case == "stopped": code = "stopping"
+    elif case == "wrong_owner": saved["owner"] = "e" * 32
+    elif case == "wrong_last_call": saved["last_call"] = "e" * 32
+    elif case == "wrong_root": link["root_call"] = "e" * 32
+    elif case == "wrong_epoch": budget["epoch"] = 1
+    elif case == "wrong_basis": saved["basis"] = "e" * 64
+    elif case == "wrong_generation": link["generation"] = 3
+    elif case == "unchanged": budget["to"] = BASIS
+    elif case == "wrong_phase": artifact["phase"] = "resources_unknown"
+    with sqlite3.connect(database) as conn:
+        record(conn)
+        review_evidence.supersede(conn, ROOT, 0, basis=BASIS, next_basis=NEXT,
+                                  changed_fields=["pull.body"], now=100)
+        conn.execute("insert into calls(id,status,artifact) values (?,?,?)",
+                     (ROOT, "failed", json.dumps({"review_progress": saved})))
+        conn.execute("insert into calls(id,status,error_code,behavior,source,expected_head,artifact) values (?,?,?,?,?,?,?)",
+                     (call, "running", code, "pr_review", "poise:behavior-chain", "f" * 40, json.dumps(artifact)))
+    renewal = ordinary_review_evidence.DeadlineRenewal(database, call)
+    assert renewal.consume() is False
+    assert renewal.consume() is False

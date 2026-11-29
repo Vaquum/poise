@@ -746,7 +746,9 @@ export function nativeChainOperations(org: Organization, hooks: NativeChainHooks
       if (!release) return false
       try {
         const identities = ['--model', '--recovery-model'].flatMap((flag) => { const index = invocation.request.argv.indexOf(flag); return index >= 0 ? [invocation.request.argv[index + 1]] : [] })
-        const env = await hooks.prepare(identities)
+        const env = { ...await hooks.prepare(identities),
+          ...(['review-pr', 'approve-pr'].includes(invocation.behavior)
+            ? { AGENT_INTERFACE_REVIEW_HINT_DB: organizationDatastorePath(org) } : {}) }
         if (!allowed()) { release(); return false }
         requireCallerReceipts()
         await spawnDetached('agent-interface', invocation.request.argv, { cwd: invocation.request.cwd, env,

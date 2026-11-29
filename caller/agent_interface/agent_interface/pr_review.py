@@ -78,7 +78,35 @@ def run(
     review_round: int | None = None,
     review_cap: int | None = None,
 ) -> str:
+    while True:
+        try:
+            return _run_once(pwd, pr, actor, expected_head, note, timeout_s, p, model, review_scope,
+                             capped, review_round, review_cap)
+        except review_continuation.InputsChanged as changed:
+            if not changed.gate_revoked or not review_continuation.reselect_ordinary():
+                raise
+            atoms.review_budget.renew_material_basis()
+            cache = atoms.review_budget.packet_cache()
+            if cache is not None:
+                cache.clear()
+
+
+def _run_once(
+    pwd: str,
+    pr: str,
+    actor: str,
+    expected_head: str,
+    note: str = "",
+    timeout_s: int = 3600,
+    p: str | None = None,
+    model: str | None = None,
+    review_scope: str = "",
+    capped: bool = False,
+    review_round: int | None = None,
+    review_cap: int | None = None,
+) -> str:
     spec = atoms.CATALOG.review_model("pr_review", model)
+    review_continuation.prime_input_hint(pwd, pr)
     packet = atoms.packet(pwd, pr, actor, expected_head, p)
     governed = spec.provider == "claude" and review_round is None and not review_continuation.enabled()
     tools = allowed(pr, actor, expected_head) if governed else []

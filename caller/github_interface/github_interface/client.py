@@ -138,6 +138,29 @@ class GitHubClient:
     async def get(self, path: str, **kwargs: Any) -> Any:
         return await self.request("GET", path, retry_transient=True, **kwargs)
 
+    async def get_versioned(self, path: str, etag: str | None = None) -> tuple[dict[str, object] | None, str | None]:
+        """Read one resource conditionally; a 304 preserves the prior value."""
+        if etag is not None and (not isinstance(etag, str) or not etag or len(etag) > 512
+                                 or "\r" in etag or "\n" in etag):
+            raise ValueError("invalid GitHub ETag")
+        headers = {"Authorization": f"Bearer {self.token}", "Accept": "application/vnd.github+json",
+                   "X-GitHub-Api-Version": "2022-11-28"}
+        if etag:
+            headers["If-None-Match"] = etag
+        response = await self._request("GET", path, headers, True, True)
+        if response.status_code == 304:
+            if etag is None:
+                raise RuntimeError("GitHub returned an unrequested 304")
+            return None, etag
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as error:
+            _raise_for_response(response, error, "GET", path, True)
+        value = response.json()
+        if not isinstance(value, dict):
+            raise ValueError("GitHub conditional read returned a non-object")
+        return value, response.headers.get("ETag")
+
     async def get_text(self, path: str, accept: str, **kwargs: Any) -> str:
         return await self.request_text("GET", path, accept, **kwargs)
 

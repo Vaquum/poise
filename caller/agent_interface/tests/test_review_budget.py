@@ -688,7 +688,11 @@ class TestRecovery(TestCase):
                     raise subprocess.TimeoutExpired(argv, timeout)
                 if followup == 'rejected':
                     return SimpleNamespace(returncode=1, stdout='', stderr='error: GitHub 422: Issues are disabled')
-                value = {'action': 'created_pr_linked_issue', 'issue': {'number': 8, 'html_url': 'https://github.com/o/r/issues/8'}}
+                value = {'action': 'created_pr_linked_issue', 'issue': {
+                    'number': 8, 'html_url': 'https://github.com/o/r/issues/8',
+                    'title': argv[argv.index('--title') + 1],
+                    'body': argv[argv.index('--body') + 1].strip() + '\n\nRelated PR: https://github.com/o/r/pull/1',
+                    'user': {'login': 'bit-mis'}}}
             else:
                 observed.submissions.append(submission_args(argv))
                 self.assertEqual(argv[argv.index('--expected-head') + 1], HEAD)
@@ -788,7 +792,7 @@ class TestRecovery(TestCase):
             boundary = group == total and not requests and 'boundary' in (remapping, followup)
             spend('provider', float('inf') if stalled else timeout if boundary else seconds, timeout)
             finding = {'path': stage['files'][0]['filename'], 'line': 1, 'side': 'RIGHT',
-                       'body': f'[p1] Blocking defect in file group {group}.'}
+                       'body': f'[p1] Blocking defect in file group {group}.' + (f' Case {followup}.' if followup else '')}
             findings = [] if clean else ([finding] if finding_counts is None else [
                 {**finding, 'line': line, 'body': finding['body'] + f' Finding {line}: ' + 'retained evidence ' * 90}
                 for line in range(1, finding_counts[group - 1] + 1)])

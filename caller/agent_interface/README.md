@@ -843,6 +843,9 @@ Workspace operators can run `agent-interface --read-review-evidence --root
 ROOT_CALL_ID --epoch N` to list a basis and its hashes; add `--sequence N` or
 `--artifact ID` to retrieve one retained item. These local commands expose review
 content and require the same access as Caller's database.
+For an ordinary managed review, `agent-interface --list-ordinary-review-evidence
+--call-id CALL_ID` lists the recorded roots and hashes. Use `--limit` and `--after`
+with the returned cursor to page through a long review.
 
 # Issue review
 

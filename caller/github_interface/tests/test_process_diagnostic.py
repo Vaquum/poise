@@ -131,6 +131,19 @@ class TestProcessDiagnostic(TestCase):
         self.assertEqual(error.diagnostic['stderr'], '')
         self.assertIn('no stderr was provided; cause unknown', str(error))
 
+    def test_probe_group_timeout_emits_redacted_diagnostic_before_group_kill(self):
+        self.fake('import sys, time\nsys.stderr.write("fatal: test-private-token waiting\\n"); sys.stderr.flush()\ntime.sleep(10)\n')
+        code = ('import os; from github_interface.atoms.review_diff import _git; '
+                '_git(os.getcwd(), os.environ.copy(), "fetch", timeout=.3)')
+        done = subprocess.run([sys.executable, '-c', code], cwd=self.root,
+                              env={**self.env, 'POISE_REVIEW_PROBE_GROUP': '1'},
+                              capture_output=True, text=True, start_new_session=True, timeout=5)
+        self.assertEqual(done.returncode, -signal.SIGKILL)
+        record = json.loads(done.stderr.split('caller_diagnostic: ', 1)[1].splitlines()[0])
+        self.assertEqual((record['operation'], record['outcome']), ('fetch', 'timed_out'))
+        self.assertEqual(record['timeout_seconds'], .3)
+        self.assertNotIn('test-private-token', done.stderr)
+
     def test_malformed_optional_basic_credential_never_masks_the_git_cause(self):
         self.env['EXTRA_AUTHORIZATION'] = 'authorization: basic abc'
         self.fake('import sys\nsys.stderr.write("fatal: permission denied\\n")\nsys.exit(128)\n')

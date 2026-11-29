@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from functools import partial
 from hashlib import sha256
 import os
@@ -206,7 +206,7 @@ def events(stdout: str) -> list[dict]:
 
 def _file_capped_followup(packet: str, pr: str, actor_name: str, head: str,
                           review_round: int | None, review_cap: int | None,
-                          comments: list, pwd: str, *, checkpoint=None) -> str:
+                          comments: list, pwd: str, *, checkpoint=None) -> tuple[str, dict | None]:
     try:
         node = json.loads(packet)
     except ValueError:
@@ -226,22 +226,72 @@ def _file_capped_followup(packet: str, pr: str, actor_name: str, head: str,
     target = explicit_repository(pr)
     if target and target[1].lower() != repo.lower():
         raise review_budget.ReviewLimitError("capped approval packet differs from its repository", "review_contract_violation")
+    title = followup.render_title(repo, str(number), review_round)
+    body = followup.render_body(repo, str(number), head, base_sha, review_round, review_cap, comments)
+    invocation = checkpoint.finalization["call"] if checkpoint is not None else None
+    known_issue = (((checkpoint.finalization.get("followup") or {}).get("issue") or {}).get("number")
+                   if checkpoint is not None else None)
+    reconciliation_packet = checkpoint.live_packet if checkpoint is not None else packet
+    current_issue = followup.find_capped_issue(reconciliation_packet, str(number), head, comments)
+    try:
+        state, remembered = followup.ordinary_followup(pwd, repo, number, actor_name, title, body, reconciliation_packet,
+                                                       claim=False, invocation=invocation, known_issue=known_issue,
+                                                       current_issue=current_issue)
+    except review_receipt.SubmissionError as error:
+        if checkpoint is not None:
+            checkpoint.stop(str(error))
+        raise
+    if state not in {"unseen", "unmanaged"}:
+        if checkpoint is not None:
+            if not checkpoint.finalization.get("followup"):
+                checkpoint.adopt_followup(remembered, actor_name)
+            elif not checkpoint.finalization["followup"].get("issue"):
+                checkpoint.confirm_followup(remembered)
+        return followup.issue_reference(remembered), remembered
     existing = checkpoint.followup_issue() if checkpoint is not None else None
     if existing is None:
         existing = followup.find_capped_issue(packet, str(number), head, comments)
     if existing is not None:
-        return followup.issue_reference(existing)
+        return followup.issue_reference(existing), None
+    review_budget.timeout(600, reserve=SUBMISSION_RESERVE_SECONDS + VERIFICATION_RESERVE_SECONDS)
+    _key, existing = followup.ordinary_followup(pwd, repo, number, actor_name, title, body, packet, invocation=invocation)
+    if existing is not None:
+        if checkpoint is not None:
+            if not checkpoint.finalization.get("followup"):
+                checkpoint.adopt_followup(existing, actor_name)
+            elif not checkpoint.finalization["followup"].get("issue"):
+                checkpoint.confirm_followup(existing)
+        return followup.issue_reference(existing), existing
     issue = followup.file_followup_issue(
         pwd,
         pr_ref(pr),
         actor(actor_name),
-        followup.render_title(repo, str(number), review_round),
-        followup.render_body(repo, str(number), head, base_sha, review_round, review_cap, comments),
+        title,
+        body,
         reserve=SUBMISSION_RESERVE_SECONDS + VERIFICATION_RESERVE_SECONDS,
         **({"repository": target[1]} if target else {}),
         **({"checkpoint": checkpoint} if checkpoint is not None else {}),
     )
-    return followup.issue_reference(issue)
+    followup.confirm_ordinary_followup(repo, number, actor_name, title, body, issue, invocation=invocation)
+    return followup.issue_reference(issue), issue
+
+
+def _without_own_followup(fresh: str, previous: str, own_followup: dict | None) -> dict:
+    checked = json.loads(fresh)
+    original = json.loads(previous)
+    if (checked.get("repository"), checked.get("pull_number"), checked.get("head_sha")) != \
+            (original.get("repository"), original.get("pull_number"), original.get("head_sha")):
+        raise AgentPreflightError("refreshed review packet differs from the pinned target")
+    if own_followup is None:
+        return checked
+    previous_numbers = {issue.get("number") for issue in original.get("linked_issues", [])}
+    issues = checked.get("linked_issues", [])
+    same = [issue for issue in issues if issue.get("number") == own_followup.get("number")
+            and all(issue.get(key) == value for key, value in own_followup.items()
+                    if key not in {"score", "closed_by"})]
+    if own_followup.get("number") not in previous_numbers and len(same) == 1:
+        return {**checked, "linked_issues": [issue for issue in issues if issue is not same[0]]}
+    return checked
 
 
 def _admit(text: str) -> None:
@@ -664,8 +714,8 @@ def _refused_head(output: str) -> str | None:
 
 
 class PostGuardMoved(Exception):
-    def __init__(self, checkpoint, error):
-        self.checkpoint, self.error = checkpoint, error
+    def __init__(self, checkpoint, error, fresh=None, *, force_checkout=True):
+        self.checkpoint, self.error, self.fresh, self.force_checkout = checkpoint, error, fresh, force_checkout
 
 
 def run(pwd: str, system: str, text: str, model: Model, behavior: str,
@@ -675,32 +725,45 @@ def run(pwd: str, system: str, text: str, model: Model, behavior: str,
         continuation_policy: str = "", review_scope: str = "") -> str:
     from . import atoms, review_continuation
     checkpoint = None
+    evidence = None
+    if packet and review_continuation._ordinary.get() and not review_continuation.enabled() and review_receipt._call.get():
+        from .ordinary_review_evidence import OrdinaryEvidence
+        evidence = OrdinaryEvidence.active(packet) or OrdinaryEvidence(packet, system, text, model.identity, None)
     with ExitStack() as checkouts:
         while True:
             try:
                 return _run_once(pwd, system, text, model, behavior, pr, actor_name, head, timeout_s,
                     repository=repository, packet=packet, capped=capped, review_round=review_round,
                     review_cap=review_cap, continuation_policy=continuation_policy,
-                    review_scope=review_scope, continuation_session=checkpoint)
+                    review_scope=review_scope, continuation_session=checkpoint, ordinary_evidence=evidence,
+                    watch_lifetime=checkouts if evidence is not None or review_continuation.enabled() else None)
+            except review_continuation.InputsChanged as changed:
+                if evidence is None or not changed.gate_revoked:
+                    raise
+                evidence.supersede(changed.packet, repository=atoms.repo_name(pr, pwd), number=atoms.pr_number(pr),
+                                   actor=actor_name, head=head, behavior=behavior)
+                raise
             except PostGuardMoved as moved:
                 checkpoint = moved.checkpoint
                 current = checkpoint.live_packet
-                fresh = atoms.packet(pwd, pr, actor_name, head, json.loads(current).get("p"),
-                                     reserve=VERIFICATION_RESERVE_SECONDS, manifest=True, fresh=True)
+                fresh = moved.fresh or atoms.packet(pwd, pr, actor_name, head, json.loads(current).get("p"),
+                                                     reserve=VERIFICATION_RESERVE_SECONDS, manifest=True, fresh=True,
+                                                     verified_issues=json.loads(current).get("linked_issues"))
                 if review_continuation.analysis_basis(json.loads(fresh), "") == review_continuation.analysis_basis(json.loads(current), ""):
                     raise moved.error
                 text = text.replace(packet, current, 1)
                 warnings = getattr(repository, "warnings", [])
                 text, repository, packet = review_continuation.refresh(pwd, pr, actor_name, head, text, repository,
                     current, fresh, checkouts, warnings, checkpoint, model.identity, continuation_policy,
-                    review_scope, reserved=True, force_checkout=True)
+                    review_scope, reserved=True, force_checkout=moved.force_checkout)
 
 
 def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
         pr: str, actor_name: str, head: str, timeout_s: int, *, repository=None,
         packet: str = "", capped: bool = False,
         review_round: int | None = None, review_cap: int | None = None,
-        continuation_policy: str = "", review_scope: str = "", continuation_session=None) -> str:
+        continuation_policy: str = "", review_scope: str = "", continuation_session=None, ordinary_evidence=None,
+        watch_lifetime=None) -> str:
     # Target and credentials are controller-owned, never model output.
     fixed = [*explicit_repository(pr), "--expected-head", expected_head(head), "--token-user", actor(actor_name)]
     ref = pr_ref(pr)
@@ -709,10 +772,14 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
         raise AgentPreflightError(f"{model.provider} cannot return a structured review verdict")
     if model.provider == "claude":
         ask = partial(ask, repository=repository)
+    if ordinary_evidence is not None:
+        from .ordinary_review_evidence import capture_ask
+        ask = capture_ask(ask, ordinary_evidence)
     capped_note = ""
+    own_followup = None
     checkpoint = None
     warnings = getattr(repository, "warnings", [])
-    from . import review_continuation
+    from . import atoms, review_continuation
     try:
         if packet and not review_continuation.enabled():
             review_repository.require_source(json.loads(packet), warnings)
@@ -721,8 +788,34 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
         candidates = set(json.loads(packet).get("verification_candidates", [])) if packet else set()
         verified: set[int] = set()
         with resource_ownership.temporary_directory(prefix="agent-interface-review-") as work, \
-                ReviewWatch(pwd, pr, actor_name, head) as watch:
+                (ExitStack() if watch_lifetime is None else nullcontext(watch_lifetime)) as watches:
+            watch = watches.enter_context(ReviewWatch(pwd, pr, actor_name, head))
             root = Path(work)
+            if ordinary_evidence is not None and hasattr(watch, "set_input_probe"):
+                def probe(timeout, command_runner):
+                    try:
+                        hint = review_continuation._input_hint.get()
+                        fresh = atoms.fresh_review_packet(pwd, pr, actor_name, head, packet, timeout, command_runner,
+                                                          provisional=True,
+                                                          force_issues=hint.changed_issue_numbers() if hint else [])
+                        moved = review_continuation.analysis_basis(json.loads(fresh), "") != \
+                                review_continuation.analysis_basis(json.loads(packet), "")
+                        progress.review_input_monitor_recovered("GitHub input check unavailable")
+                        if moved:
+                            return fresh
+                    except (AgentPreflightError, review_budget.ReviewLimitError) as error:
+                        progress.review_input_monitor_failure("GitHub input check unavailable", error.diagnostic)
+                    except (OSError, ValueError, KeyError, TypeError):
+                        progress.review_input_monitor_warning("GitHub input check unavailable")
+                    return None
+                context, _ = review_receipt.response_context(packet, model.identity, review_scope, policy=continuation_policy)
+                def acknowledge(fresh):
+                    hint = review_continuation._input_hint.get()
+                    if hint is not None:
+                        hint.acknowledge_reflected(json.loads(packet), json.loads(fresh))
+                watch.set_input_probe(probe, context_sha=context["context_sha"], on_change=acknowledge)
+                if hasattr(watch, "set_input_hint"):
+                    watch.set_input_hint(review_continuation._input_hint.get())
             deadline = monotonic() + min(timeout_s, PROVIDER_ANALYSIS_SECONDS.get(model.provider, timeout_s))
             prior: list[dict] = []
             inspection_state: dict[str, int] = {}
@@ -800,19 +893,79 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                     diagnostic_envelope(operation="provider.review", phase="finalizing", outcome="resource_failure",
                                         stderr=cause, provider=model.provider, submission="none")) from error
             try:
+                def validate_positions():
+                    try:
+                        _validate_since_positions(pwd, pr, actor_name, head, packet, verdict)
+                    except (review_budget.ReviewLimitError, AgentPreflightError, OSError, ValueError) as error:
+                        if checkpoint is not None:
+                            previous = checkpoint.live_packet
+                            current = json.loads(previous)
+                            try:
+                                fresh = atoms.packet(pwd, pr, actor_name, head, current.get("p"), current.get("since_head_sha"),
+                                                     reserve=VERIFICATION_RESERVE_SECONDS,
+                                                     manifest=current.get("diff_deferred") is True, fresh=True,
+                                                     verified_issues=current.get("linked_issues"))
+                            except (review_budget.ReviewLimitError, AgentPreflightError, OSError, ValueError):
+                                raise error
+                            if review_continuation.analysis_basis(_without_own_followup(fresh, previous, None), "") != \
+                                    review_continuation.analysis_basis(current, ""):
+                                from .review_gate import submission_gate
+                                with submission_gate(watch.gate_path) as gate:
+                                    gate.cancel()
+                                raise PostGuardMoved(checkpoint, error, fresh, force_checkout=False) from error
+                        elif ordinary_evidence is not None:
+                            try:
+                                fresh = atoms.fresh_review_packet(pwd, pr, actor_name, head, packet)
+                            except (review_budget.ReviewLimitError, AgentPreflightError, OSError, ValueError):
+                                raise error
+                            if review_continuation.analysis_basis(json.loads(fresh), "") != \
+                                    review_continuation.analysis_basis(json.loads(packet), "") \
+                                    and review_continuation.ordinary_restart_allowed(atoms.repo_name(pr, pwd),
+                                        atoms.pr_number(pr), actor_name, head, behavior):
+                                from .review_gate import cancel_for_restart
+                                if cancel_for_restart(watch.gate_path):
+                                    raise review_continuation.InputsChanged(fresh, gate_revoked=True) from error
+                        raise
+
                 if checkpoint is None:
-                    _validate_since_positions(pwd, pr, actor_name, head, packet, verdict)
+                    validate_positions()
                     review_receipt.retain_verdict(verdict, head)
                 elif checkpoint.finalization["step"] == "remap":
-                    checkpoint.remap(lambda: _validate_since_positions(pwd, pr, actor_name, head, packet, verdict))
+                    checkpoint.remap(validate_positions)
                     checkpoint.retain_finalization(verdict, head, "ready")
+                if ordinary_evidence is not None and (capped or inspection_finished):
+                    from .review_gate import cancel_for_restart
+                    fresh = atoms.fresh_review_packet(pwd, pr, actor_name, head, packet)
+                    if review_continuation.analysis_basis(json.loads(fresh), "") != \
+                            review_continuation.analysis_basis(json.loads(packet), ""):
+                        if review_continuation.ordinary_restart_allowed(atoms.repo_name(pr, pwd), atoms.pr_number(pr),
+                                                                         actor_name, head, behavior) \
+                                and cancel_for_restart(watch.gate_path):
+                            raise review_continuation.InputsChanged(fresh, gate_revoked=True)
+                        raise review_budget.ReviewLimitError("changed review inputs require publication reconciliation",
+                                                             "review_recovery_failed")
                 raw = json.dumps(verdict, ensure_ascii=False)
                 final_round = capped or inspection_finished
                 if final_round and verdict["action"] == "request_changes":
                     breaking, deferred = _final_findings(packet, verdict["comments"])
                     if deferred:
-                        reference = _file_capped_followup(packet, pr, actor_name, head, review_round, review_cap,
-                                                          deferred, pwd, checkpoint=checkpoint)
+                        if checkpoint is not None:
+                            from .review_gate import submission_gate
+                            with submission_gate(watch.gate_path) as gate:
+                                previous = checkpoint.live_packet
+                                current = json.loads(previous)
+                                fresh = atoms.packet(pwd, pr, actor_name, head, current.get("p"), current.get("since_head_sha"),
+                                                     reserve=VERIFICATION_RESERVE_SECONDS,
+                                                     manifest=current.get("diff_deferred") is True, fresh=True,
+                                                     verified_issues=current.get("linked_issues"))
+                                if review_continuation.analysis_basis(_without_own_followup(fresh, previous, None), "") != \
+                                        review_continuation.analysis_basis(current, ""):
+                                    gate.cancel()
+                                    raise PostGuardMoved(checkpoint, review_budget.ReviewLimitError(
+                                        "review inputs changed before follow-up", "review_contract_violation"), fresh,
+                                        force_checkout=False)
+                        reference, own_followup = _file_capped_followup(packet, pr, actor_name, head, review_round, review_cap,
+                                                                        deferred, pwd, checkpoint=checkpoint)
                         capped_note = f"\nNonbreaking findings filed as {reference}."
                     action = ("request_changes" if breaking else "approve" if behavior == "pr_approve" and coverage == "complete"
                               else "reviewed_clean")
@@ -881,10 +1034,102 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                 args.extend(["--comments", str(comments)])
             args.extend(["--assessment-json", json.dumps(verdict["assessment"], ensure_ascii=False)])
             limit = review_budget.timeout(600, reserve=VERIFICATION_RESERVE_SECONDS)
-            progress.stage("submitting", "Submitting GitHub review", timeout=limit)
+            progress.stage("preparing_packet", "Checking latest review inputs", timeout=limit)
             def execute(grant):
                 if checkpoint is not None:
-                    checkpoint.begin_review(verdict["action"])
+                    from .review_gate import submission_gate
+                    with submission_gate(watch.gate_path) as gate:
+                        previous = checkpoint.live_packet
+                        current = json.loads(previous)
+                        fresh = atoms.packet(pwd, pr, actor_name, head, current.get("p"), current.get("since_head_sha"),
+                                             reserve=VERIFICATION_RESERVE_SECONDS,
+                                             manifest=current.get("diff_deferred") is True, fresh=True,
+                                             verified_issues=current.get("linked_issues"))
+                        if review_continuation.analysis_basis(_without_own_followup(fresh, previous, own_followup), "") != \
+                                review_continuation.analysis_basis(current, ""):
+                            gate.cancel()
+                            raise PostGuardMoved(checkpoint, review_budget.ReviewLimitError(
+                                "review inputs changed before publication", "review_contract_violation"), fresh,
+                                force_checkout=False)
+                        remaining = review_budget.timeout(grant, reserve=VERIFICATION_RESERVE_SECONDS)
+                        progress.stage("submitting", "Submitting GitHub review", timeout=remaining)
+                        checkpoint.begin_review(verdict["action"])
+                        try:
+                            done = subprocess.run([*args, *fixed], cwd=pwd, text=True, capture_output=True, timeout=remaining)
+                        except subprocess.TimeoutExpired:
+                            gate.mark_uncertain()
+                            raise
+                        if done.returncode == 0:
+                            try:
+                                receipt = json.loads(done.stdout)
+                            except ValueError:
+                                receipt = None
+                            if isinstance(receipt, dict) and type(receipt.get("review_id")) is int:
+                                gate.seal()
+                            elif review_receipt.parse_no_review(done.stdout) is None:
+                                gate.mark_uncertain()
+                        else:
+                            output = (done.stderr or done.stdout).strip()
+                            refusal = output.removeprefix("error: ").strip()
+                            failure = review_receipt.github_failure()
+                            no_write = (refusal in {"pull-request review context changed before approval",
+                                                    "retained review response differs from the current PR context"}
+                                        or _refused_head(output) is not None
+                                        or review_receipt.blocked_refusal(output) is not None
+                                        or failure is not None and failure["submission"] == "none")
+                            if failure is not None and failure["submission"] == "uncertain":
+                                no_write = False
+                            if not no_write:
+                                gate.mark_uncertain()
+                        return done
+                if ordinary_evidence is not None:
+                    from .review_gate import submission_gate
+                    with submission_gate(watch.gate_path) as gate:
+                        fresh = atoms.fresh_review_packet(pwd, pr, actor_name, head, packet)
+                        checked = _without_own_followup(fresh, packet, own_followup)
+                        if review_continuation.analysis_basis(checked, "") != \
+                                review_continuation.analysis_basis(json.loads(packet), ""):
+                            if not review_continuation.ordinary_restart_allowed(atoms.repo_name(pr, pwd),
+                                    atoms.pr_number(pr), actor_name, head, behavior):
+                                raise review_budget.ReviewLimitError("changed review inputs require publication reconciliation",
+                                                                     "review_recovery_failed")
+                            gate.cancel()
+                            raise review_continuation.InputsChanged(fresh, gate_revoked=True)
+                        remaining = review_budget.timeout(grant, reserve=VERIFICATION_RESERVE_SECONDS)
+                        progress.stage("submitting", "Submitting GitHub review", timeout=remaining)
+                        try:
+                            done = subprocess.run([*args, *fixed], cwd=pwd, text=True, capture_output=True,
+                                                  timeout=remaining)
+                        except subprocess.TimeoutExpired:
+                            gate.mark_uncertain()
+                            raise
+                        output = (done.stderr or done.stdout).strip()
+                        if done.returncode == 0:
+                            try:
+                                receipt = json.loads(done.stdout)
+                            except ValueError:
+                                receipt = None
+                            if isinstance(receipt, dict) and type(receipt.get("review_id")) is int:
+                                gate.seal()
+                            elif review_receipt.parse_no_review(done.stdout) is None:
+                                gate.mark_uncertain()
+                        else:
+                            failure = review_receipt.github_failure()
+                            refusal = output.removeprefix("error: ").strip()
+                            no_write = (refusal in {"pull-request review context changed before approval",
+                                                    "retained review response differs from the current PR context"}
+                                        or _refused_head(output) is not None
+                                        or review_receipt.blocked_refusal(output) is not None
+                                        or failure is not None and failure["submission"] == "none")
+                            if failure is not None and failure["submission"] == "uncertain":
+                                no_write = False
+                            if not review_continuation.ordinary_restart_allowed(atoms.repo_name(pr, pwd),
+                                    atoms.pr_number(pr), actor_name, head, behavior):
+                                no_write = False
+                            if not no_write:
+                                gate.mark_uncertain()
+                        return done
+                progress.stage("submitting", "Submitting GitHub review", timeout=grant)
                 return subprocess.run([*args, *fixed], cwd=pwd, text=True, capture_output=True, timeout=grant)
             done = checkpoint.funded(execute, limit, reserve=VERIFICATION_RESERVE_SECONDS) if checkpoint is not None else execute(limit)
         except subprocess.TimeoutExpired as error:
@@ -947,6 +1192,17 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                     "pull-request review context changed before approval",
                     "retained review response differs from the current PR context"}:
                 raise PostGuardMoved(checkpoint, error)
+            if ordinary_evidence is not None and refusal in {
+                    "pull-request review context changed before approval",
+                    "retained review response differs from the current PR context"}:
+                from .review_gate import cancel_for_restart
+                fresh = atoms.fresh_review_packet(pwd, pr, actor_name, head, packet)
+                if review_continuation.analysis_basis(json.loads(fresh), "") != \
+                        review_continuation.analysis_basis(json.loads(packet), "") \
+                        and review_continuation.ordinary_restart_allowed(atoms.repo_name(pr, pwd), atoms.pr_number(pr),
+                                                                          actor_name, head, behavior) \
+                        and cancel_for_restart(watch.gate_path):
+                    raise review_continuation.InputsChanged(fresh, gate_revoked=True)
             raise error
         receipt = review_receipt.record(done.stdout)
         if receipt is None:

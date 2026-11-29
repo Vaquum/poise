@@ -115,7 +115,7 @@ import { agentInterfaceRoot } from '../scripts/caller.mjs'
 import { agentAccount, getSettings, getBehaviorChainSettings, getModelSettings, requireAgentAccount, BEHAVIOR_CHAIN_INTEGRITY_HOLD_KEY } from './settings'
 import { prAccounts, prAccountsMatch, prReviewer } from './pr-accounts'
 import { getOrganizations, organizationAccounts, readyOrganizations, organizationArgs, type Organization } from './organizations'
-import { readDatastoreView } from './datastore-reader'
+import { organizationDatastorePath, readDatastoreView } from './datastore-reader'
 import { behaviorHeld, providerFailure, providerRecovered, providerSignInRejected, providerSignInVerified } from './alerts/producers'
 import { retireClearedBehaviorAlerts } from './alerts/notices'
 import { consumeProviderRecovery, providerRecoveryAvailable, providerSignInFailure, recordCodexReviewSuccess, recordProviderRecovery } from './accounts/logins'
@@ -145,6 +145,11 @@ function currentOrganization(): Organization | null {
   if (scoped !== undefined) return scoped
   const organizations = getOrganizations()
   return organizations.find((org) => !org.managed) ?? organizations[0] ?? null
+}
+
+function reviewInputHintEnvironment(): NodeJS.ProcessEnv {
+  const org = currentOrganization()
+  return org ? { AGENT_INTERFACE_REVIEW_HINT_DB: organizationDatastorePath(org) } : {}
 }
 
 export function withBehaviorOrganization<T>(orgLogin: string | undefined, operation: () => T): T {
@@ -3634,7 +3639,7 @@ async function spawnReviewLaunch(prepared: PreparedReviewTarget, claimId: string
     }
     try { await spawnDetached(AGENT_INTERFACE, args, {
       cwd: agentInterfaceCwd(),
-      env: { ...claudeSubscriptionEnvironment(), ...prepared.modelCliEnv },
+      env: { ...claudeSubscriptionEnvironment(), ...prepared.modelCliEnv, ...reviewInputHintEnvironment() },
       onExit: settleClaimAfterExit('review-new-prs', claimTarget, claimId),
     }) } catch (error) {
       captureBehaviorOutcome({ nativeId: claimId, state: 'failed', activity: 'settled', stateSource: 'native', outcome: 'spawn_failed' })
@@ -5432,7 +5437,8 @@ async function fireApprove(
   }
   try { await spawnDetached(AGENT_INTERFACE, args, {
     cwd: agentInterfaceCwd(),
-    env: { ...claudeSubscriptionEnvironment(), ...modelCliEnv, ...reviewEnvironment, ...(reviewSlot ? nativeReviewEnvironment() : {}) },
+    env: { ...claudeSubscriptionEnvironment(), ...modelCliEnv, ...reviewEnvironment, ...(reviewSlot ? nativeReviewEnvironment() : {}),
+      ...reviewInputHintEnvironment() },
     onExit: settleClaimAfterExit('approve-prs', claimTarget, claimId),
   }) } catch (error) {
     captureBehaviorOutcome({ nativeId: claimId, state: 'failed', activity: 'settled', stateSource: 'native', outcome: 'spawn_failed' })
