@@ -9,6 +9,8 @@ import os
 import re
 import shlex
 import subprocess
+import tempfile
+from pathlib import Path
 from urllib.parse import urlparse
 
 from .claude_acl import env as claude_env
@@ -208,12 +210,22 @@ def packet(
     reserve: float = 0,
     manifest: bool | None = None,
     fresh: bool = False,
+    timeout_s: float | None = None,
+    report_progress: bool = True,
+    command_runner=None,
+    provisional_packet: dict | None = None,
+    force_issues: list[int] | None = None,
+    verified_issues: list[dict] | None = None,
 ) -> str:
     from . import review_continuation, review_stages
+    if provisional_packet is not None and verified_issues is not None:
+        raise ValueError("cannot combine provisional and verified issue reads")
     if manifest is None and review_continuation.select_automatically():
         complete = None
         try:
-            ordinary = packet(pwd, pr, actor_name, head, p, since_head, reserve=reserve, manifest=False, fresh=fresh)
+            ordinary = packet(pwd, pr, actor_name, head, p, since_head, reserve=reserve, manifest=False, fresh=fresh,
+                              timeout_s=timeout_s, report_progress=report_progress, command_runner=command_runner,
+                              provisional_packet=provisional_packet, force_issues=force_issues, verified_issues=verified_issues)
         except AgentPreflightError as error:
             if error.code != "review_packet_too_large":
                 raise
@@ -225,7 +237,9 @@ def packet(
                     review_continuation.ordinary_review()
                     return ordinary
                 complete = value
-        deferred = packet(pwd, pr, actor_name, head, p, reserve=reserve, manifest=True, fresh=fresh)
+        deferred = packet(pwd, pr, actor_name, head, p, reserve=reserve, manifest=True, fresh=fresh,
+                          timeout_s=timeout_s, report_progress=report_progress, command_runner=command_runner,
+                          provisional_packet=provisional_packet, force_issues=force_issues, verified_issues=verified_issues)
         cache = review_budget.packet_cache()
         if complete is not None and cache is not None:
             key = _staged_source_key(complete)
@@ -233,13 +247,16 @@ def packet(
                 cache[key] = complete["diff"]
         return deferred
     manifest = review_continuation.enabled() if manifest is None else manifest
-    cache = None if fresh else review_budget.packet_cache()
+    cache = None if fresh or provisional_packet is not None or verified_issues is not None else review_budget.packet_cache()
     key = (pwd, pr, actor_name, head, p, since_head, manifest)
     if cache is not None and key in cache:
         return cache[key]
     while True:
         limit = review_budget.timeout(600, reserve=reserve)
-        progress.stage("preparing_packet", "Preparing PR packet", timeout=limit)
+        if timeout_s is not None:
+            limit = min(limit, timeout_s)
+        if report_progress:
+            progress.stage("preparing_packet", "Preparing PR packet", timeout=limit)
         args = [
             os.getenv("GITHUB_INTERFACE_CLI", "github-interface"),
             "--pr-review",
@@ -257,7 +274,20 @@ def packet(
         if manifest:
             args.append("--manifest-only")
         try:
-            done = subprocess.run(args, cwd=pwd, text=True, capture_output=True, timeout=limit)
+            if provisional_packet is None and verified_issues is None:
+                done = (command_runner or subprocess.run)(args, cwd=pwd, text=True, capture_output=True, timeout=limit)
+            else:
+                # Keep the retained inputs out of command arguments and remove
+                # the mode-0600 file as soon as the bounded read settles.
+                with tempfile.TemporaryDirectory(prefix="review-issue-probe-") as directory:
+                    path = Path(directory) / "issues.json"
+                    value = ({"packet": provisional_packet, "force_issues": force_issues or []}
+                             if provisional_packet is not None else verified_issues)
+                    path.write_text(json.dumps(value))
+                    path.chmod(0o600)
+                    flag = "--provisional-packet" if provisional_packet is not None else "--verified-issues"
+                    done = (command_runner or subprocess.run)([*args, flag, str(path)],
+                        cwd=pwd, text=True, capture_output=True, timeout=limit)
         except (OSError, subprocess.TimeoutExpired) as error:
             diagnostic = command_failure(error, "packet_acquisition", pwd, limit)
             try:
@@ -357,6 +387,33 @@ def analysis_policy(system: str, text: str, packet: str) -> str:
     return system + "\n" + (base.replace(packet, "<pinned packet>", 1) if packet else base)
 
 
+def fresh_review_packet(pwd: str, pr: str, actor_name: str, head: str, original: str, timeout=None, command_runner=None,
+                        *, provisional=False, force_issues=None) -> str:
+    previous = json.loads(original)
+    options = dict(fresh=True, timeout_s=timeout, report_progress=False, command_runner=command_runner)
+    if provisional:
+        issues = previous.get("linked_issues")
+        if not isinstance(issues, list):
+            raise AgentPreflightError("review input check lacks linked-issue evidence")
+        options["provisional_packet"] = previous
+        options["force_issues"] = force_issues
+    elif isinstance(previous.get("linked_issues"), list):
+        options["verified_issues"] = previous["linked_issues"]
+    try:
+        fresh = packet(pwd, pr, actor_name, head, previous.get("p"), previous.get("since_head_sha"),
+                       manifest=False, **options)
+    except AgentPreflightError as error:
+        if error.code != "review_packet_too_large":
+            raise
+        fresh = packet(pwd, pr, actor_name, head, previous.get("p"), previous.get("since_head_sha"),
+                       manifest=True, **options)
+    value = json.loads(fresh)
+    if (value.get("repository"), value.get("pull_number"), value.get("head_sha")) != \
+            (repo_name(pr, pwd), int(pr_number(pr)), head):
+        raise AgentPreflightError("review input check returned a different target")
+    return fresh
+
+
 def run_agent(
     pwd: str,
     system: str,
@@ -410,8 +467,8 @@ def run_agent(
                    continuation_policy=policy, review_scope=review_scope)
     from .review_watch import ReviewWatch
     with ReviewWatch(pwd, pr, actor_name, head) as watch:
-        done = watch.run(
-            [
+        input_guard = bool(packet and review_continuation._ordinary.get() and review_receipt._call.get())
+        command = [
                 os.getenv("CLAUDE_CLI", "claude"),
                 "--print",
                 "--output-format", "stream-json", "--verbose", "--include-partial-messages",
@@ -431,16 +488,90 @@ def run_agent(
                 *tools,
                 "--settings",
                 settings(tools, review_gate=watch.gate_path, output_tokens=review_budget.OUTPUT_TOKENS,
-                         review_receipt=watch.receipt_path, review_root=str(repository.root) if repository else None),
+                         review_receipt=watch.receipt_path, review_root=str(repository.root) if repository else None,
+                         review_input_guard=input_guard),
                 "--system-prompt",
                 system,
-            ],
-            input=text,
-            cwd=str(repository.root) if repository else pwd,
-            timeout=review_budget.timeout(timeout_s, reserve=review_budget.FINAL_CHECK_SECONDS),
-            env={**claude_env(tools), **({"GITHUB_INTERFACE_REVIEW_ROOT": str(repository.root)} if repository else {})},
-            provider="claude",
-        )
+            ]
+        evidence = None
+        if packet and review_continuation._ordinary.get() and review_receipt._call.get():
+            from .ordinary_review_evidence import OrdinaryEvidence
+            evidence = OrdinaryEvidence(packet, system, text, spec.identity, command)
+            watch.prepare_submission_input(packet, pwd=pwd, pr=pr, actor=actor_name, head=head)
+        identity = (repo_name(pr, pwd), pr_number(pr), actor_name, head, behavior)
+        if evidence is not None and hasattr(watch, "set_input_probe"):
+            def probe(timeout, command_runner):
+                try:
+                    previous = json.loads(packet)
+                    fresh = fresh_review_packet(pwd, pr, actor_name, head, packet, timeout, command_runner)
+                    moved = review_continuation.analysis_basis(json.loads(fresh), "") != review_continuation.analysis_basis(previous, "")
+                    progress.review_input_monitor_recovered("GitHub input check unavailable")
+                    if moved:
+                        return fresh
+                except (AgentPreflightError, review_budget.ReviewLimitError, OSError, ValueError, KeyError, TypeError):
+                    progress.review_input_monitor_warning("GitHub input check unavailable")
+                return None
+            context, _ = review_receipt.response_context(packet, spec.identity, review_scope, policy=policy)
+            def acknowledge(fresh):
+                hint = review_continuation._input_hint.get()
+                if hint is not None:
+                    hint.acknowledge_reflected(json.loads(packet), json.loads(fresh))
+            watch.set_input_probe(probe, context_sha=context["context_sha"], on_change=acknowledge)
+            if hasattr(watch, "set_input_hint"):
+                watch.set_input_hint(review_continuation._input_hint.get())
+        try:
+            done = watch.run(
+                command,
+                input=text,
+                cwd=str(repository.root) if repository else pwd,
+                timeout=review_budget.timeout(timeout_s, reserve=review_budget.FINAL_CHECK_SECONDS),
+                env={**claude_env(tools), **({"GITHUB_INTERFACE_REVIEW_ROOT": str(repository.root)} if repository else {})},
+                provider="claude",
+            )
+        except review_continuation.InputsChanged as changed:
+            if evidence is None or not changed.gate_revoked:
+                raise
+            evidence.finish(output=changed.stdout, stderr=changed.stderr, cause=type(changed).__name__)
+            evidence.supersede(changed.packet, repository=identity[0], number=identity[1], actor=identity[2],
+                               head=identity[3], behavior=identity[4])
+            raise
+        except BaseException as error:
+            if evidence is not None:
+                try:
+                    evidence.finish(cause=type(error).__name__)
+                except Exception:
+                    if review_receipt.get() is None:
+                        raise
+                    evidence.flag_incomplete()
+            raise
+        if evidence is not None:
+            try:
+                evidence.finish(output=done.stdout, returncode=done.returncode)
+            except Exception:
+                if review_receipt.get() is None:
+                    raise
+                evidence.flag_incomplete()
+        # EXPERIMENTAL: the ordinary managed path needs the same in-run
+        # restart as continuation. Evidence retention and funding are still
+        # required before this can ship.
+        if done.returncode == 0 and packet and review_receipt.get() is None and review_continuation._ordinary.get():
+            from .review_gate import cancel_for_restart, restart_may_be_safe
+            try:
+                if review_continuation.ordinary_restart_allowed(*identity) and restart_may_be_safe(watch.gate_path):
+                    previous = json.loads(packet)
+                    fresh = fresh_review_packet(pwd, pr, actor_name, head, packet)
+                    moved = review_continuation.analysis_basis(json.loads(fresh), "") != \
+                            review_continuation.analysis_basis(previous, "")
+                    progress.review_input_monitor_recovered("ordinary review input check unavailable")
+                    if moved and cancel_for_restart(watch.gate_path) \
+                            and review_continuation.ordinary_restart_allowed(*identity):
+                        if evidence is None:
+                            raise RuntimeError("ordinary restart lacks its original evidence")
+                        evidence.supersede(fresh, repository=identity[0], number=identity[1], actor=identity[2],
+                                           head=identity[3], behavior=identity[4])
+                        raise review_continuation.InputsChanged(fresh, gate_revoked=True)
+            except (AgentPreflightError, OSError, ValueError, KeyError, TypeError):
+                progress.review_input_monitor_warning("ordinary review input check unavailable")
     result = claude_result(done.stdout)
     if done.returncode:
         error = (result or done.stderr or claude_error(done.stdout)).strip() or f"agent exited {done.returncode}"

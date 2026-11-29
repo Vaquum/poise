@@ -41,17 +41,24 @@ class ReviewPacketTooLarge(RuntimeError):
 def _git(cwd: str, env: dict[str, str], *args: str, limit: int = MAX_DIFF_BYTES, timeout: float = 120) -> bytes:
     started = monotonic()
     capture = StderrCapture()
+    # The asynchronous review probe already owns an isolated process group.
+    # Keep Git and its helpers inside that group so cancelling the probe also
+    # stops a slow fetch; ordinary callers retain their existing isolation.
+    probe_group = env.get("POISE_REVIEW_PROBE_GROUP") == "1" and os.getpgrp() == os.getpid()
     try:
         process = subprocess.Popen(
             ["git", *args], cwd=cwd, env=env, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, start_new_session=True,
+            stderr=subprocess.PIPE, start_new_session=not probe_group,
         )
     except OSError as error:
         raise failure(cwd, env, args, started, capture, error=error, timeout=timeout) from error
     with process:
-        def stop() -> None:
+        def stop(*, overflow: bool = False) -> None:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
+                if probe_group and overflow:
+                    process.kill()
+                else:
+                    os.killpg(os.getpgrp() if probe_group else process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             except PermissionError:
@@ -61,7 +68,7 @@ def _git(cwd: str, env: dict[str, str], *args: str, limit: int = MAX_DIFF_BYTES,
         def expire() -> None:
             if process.poll() is None:
                 timed_out.set()
-            stop()
+                stop()
 
         reader = threading.Thread(target=capture.drain, args=(process.stderr,), daemon=True)
         reader.start()
@@ -70,7 +77,9 @@ def _git(cwd: str, env: dict[str, str], *args: str, limit: int = MAX_DIFF_BYTES,
         try:
             stdout = process.stdout.read(limit + 1)
             if len(stdout) > limit:
-                stop()
+                stop(overflow=True)
+                process.wait()
+                reader.join(timeout=1)
                 raise ReviewPacketTooLarge(f"{PACKET_LIMIT_CODE}: retained review diff exceeds {limit} bytes")
             process.wait()
             timer.cancel()

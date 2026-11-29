@@ -6,6 +6,7 @@ import tempfile
 from time import monotonic, sleep
 import subprocess
 import sys
+import pytest
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,6 +38,54 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "r
 """
 
 
+@pytest.mark.parametrize("provider_exits", [False, True])
+@pytest.mark.parametrize("terminal", ["--reviewed-clean", "--request-changes", "--approve-pr"])
+@pytest.mark.parametrize("changed_field", ["author_pr_comments", "linked_issues"])
+def test_governed_submission_fences_delayed_inputs_before_write(tmp_path, provider_exits, terminal, changed_field):
+    from agent_interface.review_continuation import InputsChanged
+
+    original = {"repository": "o/r", "pull_number": 12, "head_sha": HEAD,
+                "pull": {"title": "title", "body": "body", "base": {"sha": "c" * 40}},
+                "author_pr_comments": [], "linked_issues": []}
+    fresh = {**original, changed_field: [{"id": 3, "body": "new evidence"}]}
+    posted = tmp_path / "posted"
+    github = tmp_path / "github-interface"
+    github.write_text(f"#!{sys.executable}\nimport json,sys\nfrom pathlib import Path\n"
+                      f"packet={fresh!r}\n"
+                      f"print(json.dumps(packet)) if sys.argv[1] == '--pr-review' else Path({str(posted)!r}).write_text('posted')\n")
+    github.chmod(0o755)
+    command = f"github-interface {terminal} '#12' --expected-head {HEAD} --token-user bit-mis --repository o/r"
+    provider = ("import subprocess,sys,time; "
+                f"subprocess.run([sys.executable, {bash_guard.__file__!r}, {command!r}]); "
+                f"time.sleep({0 if provider_exits else 20})")
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}",
+           "GITHUB_INTERFACE_CLI": str(github), "AGENT_INTERFACE_REVIEW_INPUT_GUARD": "1",
+           "AGENT_INTERFACE_BASH_ALLOW": json.dumps([command])}
+    with ReviewWatch(str(tmp_path), PR, "bit-mis", HEAD) as watch, \
+            patch.object(review_watch, "STOP_GRACE_SECONDS", .01):
+        watch.prepare_submission_input(json.dumps(original), pwd=str(tmp_path), pr=PR, actor="bit-mis", head=HEAD)
+        env["AGENT_INTERFACE_REVIEW_GATE"] = watch.gate_path
+        with pytest.raises(InputsChanged) as error:
+            watch.run([sys.executable, "-c", provider], input="", cwd=str(tmp_path), timeout=10, env=env)
+        assert json.loads(error.value.packet) == fresh
+        assert error.value.gate_revoked
+        assert Path(watch.gate_path).read_text() == "cancelled\n"
+    assert not posted.exists()
+
+
+@pytest.mark.parametrize("probe", [None, PermissionError("cannot inspect")])
+def test_reaped_provider_with_unsettled_group_is_never_signalled_again(tmp_path, probe):
+    process = SimpleNamespace(pid=123456, returncode=0)
+    with ReviewWatch(str(tmp_path), PR, "bit-mis", HEAD) as watch, \
+            patch.object(watch, "submission_inputs_changed", return_value='{"changed":true}'), \
+            patch.object(review_watch.subprocess, "Popen", return_value=process), \
+            patch.object(review_watch.os, "killpg", side_effect=probe), \
+            patch.object(review_watch, "_stop_process_group") as stop:
+        with pytest.raises(ReviewLimitError, match="needs reconciliation"):
+            watch.run(["provider"], input="", cwd=str(tmp_path), timeout=2, env={})
+        stop.assert_not_called()
+
+
 class TestOutputLimit(TestCase):
     def test_approval_that_outgrows_a_64000_token_response_returns_inside_the_budget(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -49,6 +98,27 @@ class TestOutputLimit(TestCase):
 
 
 class TestHeadObservation(TestCase):
+    def test_unchanged_signal_neither_rescans_mirror_nor_calls_github(self):
+        from agent_interface import review_input_hint
+        from test_review_input_hint import mirror
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "mirror.sqlite"
+            mirror(path)
+            hint = review_input_hint.MirrorHint(path, "o/r", 12)
+            try:
+                with ReviewWatch(folder, PR, "reviewer", HEAD) as watch, \
+                        patch.object(review_input_hint, "snapshot", wraps=review_input_hint.snapshot) as snapshot, \
+                        patch.object(review_watch.ReviewWatch, "changed_head") as head:
+                    watch.set_input_probe(lambda _timeout, _runner: self.fail("unnecessary GitHub input check"), context_sha="c" * 64)
+                    watch.set_input_hint(hint)
+                    result = watch.run([sys.executable, "-c", "import time;time.sleep(1.2);print('done')"],
+                                       input="", cwd=folder, timeout=5, env=os.environ.copy())
+                self.assertEqual(result.stdout.strip(), "done")
+                snapshot.assert_not_called()
+                head.assert_not_called()
+            finally:
+                hint.close()
+
     def test_only_an_authoritative_change_for_the_exact_target_cancels(self):
         valid = {"action": "head_sha", "repository": "o/r", "pull_number": 12, "head_sha": NEW_HEAD, "state": "OPEN"}
         cases = [
@@ -89,6 +159,51 @@ class TestHeadObservation(TestCase):
         for error in (OSError("unavailable"), subprocess.TimeoutExpired("github-interface", 10)):
             with patch.object(review_watch.subprocess, "run", side_effect=error):
                 self.assertIsNone(watch.changed_head(10))
+
+    def test_existing_head_check_reports_same_head_context_changes(self):
+        watch = ReviewWatch("/tmp", PR, "bit-mis", HEAD)
+        watch.set_input_probe(lambda _timeout, _runner: None, context_sha="a" * 64)
+        fact = {"action": "head_sha", "repository": "o/r", "pull_number": 12, "head_sha": HEAD, "state": "OPEN"}
+        for context, changed in (("a" * 64, False), ("b" * 64, True), (None, False)):
+            with self.subTest(context=context), patch.object(review_watch.subprocess, "run", return_value=SimpleNamespace(
+                    returncode=0, stdout=json.dumps({**fact, "review_context_sha": context}))) as run:
+                self.assertIsNone(watch.changed_head(10))
+                self.assertEqual(watch.context_moved, changed)
+                self.assertIn("--review-context-hint", run.call_args.args[0])
+
+    def test_review_head_poll_uses_etag_and_preserves_changed_context(self):
+        watch = ReviewWatch("/tmp", PR, "bit-mis", HEAD)
+        watch.set_input_probe(lambda _timeout, _runner: None, context_sha="a" * 64)
+        fact = {"action": "head_sha", "repository": "o/r", "pull_number": 12, "head_sha": HEAD, "state": "OPEN"}
+        results = [
+            {**fact, "etag": '"one"', "review_context_sha": "a" * 64},
+            {"action": "head_sha", "repository": "o/r", "pull_number": 12, "outcome": "unchanged", "etag": '"one"'},
+            {**fact, "etag": '"two"', "review_context_sha": "b" * 64},
+        ]
+        with patch.object(review_watch.subprocess, "run", side_effect=[SimpleNamespace(returncode=0, stdout=json.dumps(x))
+                                                                         for x in results]) as run:
+            self.assertIsNone(watch.changed_head(10))
+            self.assertFalse(watch.context_moved)
+            self.assertIsNone(watch.changed_head(10))
+            self.assertFalse(watch.context_moved)
+            self.assertIsNone(watch.changed_head(10))
+            self.assertTrue(watch.context_moved)
+        self.assertIn("--review-watch", run.call_args_list[0].args[0])
+        self.assertNotIn("--etag", run.call_args_list[0].args[0])
+        self.assertEqual(run.call_args_list[1].args[0][-2:], ["--etag", '"one"'])
+        self.assertEqual(watch.head_etag, '"two"')
+
+    def test_invalid_or_unavailable_conditional_poll_does_not_cancel(self):
+        watch = ReviewWatch("/tmp", PR, "bit-mis", HEAD)
+        watch.set_input_probe(lambda _timeout, _runner: None, context_sha="a" * 64)
+        with patch.object(review_watch.subprocess, "run", return_value=SimpleNamespace(returncode=1, stdout="failure")):
+            self.assertIsNone(watch.changed_head(10))
+        self.assertFalse(watch.head_conditional_supported)
+        invalid = {"action": "head_sha", "repository": "o/r", "pull_number": 12,
+                   "outcome": "unchanged", "etag": '"unseen"'}
+        with patch.object(review_watch.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(invalid))):
+            self.assertIsNone(watch.changed_head(10))
+        self.assertFalse(watch.head_conditional_supported)
 
 
 class TestSubmissionGate(TestCase):
@@ -271,6 +386,118 @@ class TestSupervisedProcess(TestCase):
                 self.run_worker(watch, "import time; time.sleep(10)")
             self.assertEqual(checks, 2)
             self.assertEqual(Path(watch.gate_path).read_text(), "cancelled\n")
+
+    def test_changed_inputs_stop_provider_and_keep_old_gate_revoked(self):
+        from agent_interface.review_continuation import InputsChanged
+        with ReviewWatch("/tmp", PR, "bit-mis", HEAD) as watch:
+            old_gate = watch.gate_path
+            ready = Path(watch.gate_path).parent / "provider-ready"
+            watch.set_input_probe(lambda _timeout, _runner: '{"new":"packet"}' if ready.exists() else None)
+            worker = ("import signal,sys,time\n"
+                      "def stop(*_):\n print('last diagnostic',file=sys.stderr,flush=True);sys.exit(0)\n"
+                      "signal.signal(signal.SIGTERM,stop)\n"
+                      "print('provider input observed',flush=True)\n"
+                      f"open({str(ready)!r},'w').close()\n"
+                      "time.sleep(30)\n")
+            with patch.object(watch, "changed_head", return_value=None), self.assertRaises(InputsChanged) as changed:
+                self.run_worker(watch, worker)
+            self.assertEqual(changed.exception.packet, '{"new":"packet"}')
+            self.assertIn("provider input observed", changed.exception.stdout)
+            self.assertIn("last diagnostic", changed.exception.stderr)
+            watch.rotate_gate()
+            self.assertNotEqual(old_gate, watch.gate_path)
+            with self.assertRaises(RuntimeError), submission_gate(old_gate):
+                self.fail("old provider can still submit")
+            with submission_gate(watch.gate_path):
+                pass
+
+    def test_new_input_signal_is_probed_without_waiting_for_previous_probe_cooldown(self):
+        from agent_interface.review_continuation import InputsChanged
+
+        class Hint:
+            unavailable = stale = False
+            observed = None
+            polls = 0
+
+            def changed(self):
+                self.polls += 1
+                self.observed = {"version": 1 if self.polls < 4 else 2}
+                return True
+
+        probes = []
+
+        def probe(_timeout, _runner):
+            probes.append(hint.observed["version"])
+            return '{"new":"packet"}' if hint.observed["version"] == 2 else None
+
+        hint = Hint()
+        with patch.multiple(review_watch, POLL_SECONDS=10, SIGNAL_POLL_SECONDS=.03, STOP_GRACE_SECONDS=.01), \
+                ReviewWatch("/tmp", PR, "bit-mis", HEAD) as watch, \
+                patch.object(watch, "changed_head", return_value=None):
+            watch.set_input_probe(probe, context_sha="a" * 64)
+            watch.set_input_hint(hint)
+            with self.assertRaises(InputsChanged):
+                self.run_worker(watch, "import time; time.sleep(3)", timeout=2)
+        self.assertEqual(probes, [1, 2])
+
+    def test_changed_pr_context_triggers_a_probe_at_the_shorter_poll_interval(self):
+        from agent_interface.review_continuation import InputsChanged
+        with patch.multiple(review_watch, POLL_SECONDS=10, REVIEW_CONTEXT_POLL_SECONDS=.03,
+                            SIGNAL_POLL_SECONDS=.01, STOP_GRACE_SECONDS=.01), \
+                ReviewWatch("/tmp", PR, "bit-mis", HEAD) as watch:
+            def changed(_timeout):
+                watch.context_moved = True
+                return None
+            watch.set_input_probe(lambda _timeout, _runner: '{"new":"packet"}' if watch.context_moved else None,
+                                  context_sha="a" * 64)
+            with patch.object(watch, "changed_head", side_effect=changed), self.assertRaises(InputsChanged):
+                self.run_worker(watch, "import time; time.sleep(3)", timeout=2)
+
+    def test_missing_etag_returns_to_the_existing_poll_interval(self):
+        fact = {"action": "head_sha", "repository": "o/r", "pull_number": 12, "head_sha": HEAD,
+                "state": "OPEN", "review_context_sha": "a" * 64}
+        with patch.multiple(review_watch, POLL_SECONDS=.3, REVIEW_CONTEXT_POLL_SECONDS=.02,
+                            SIGNAL_POLL_SECONDS=.01, PROGRESS_SECONDS=.01), \
+                ReviewWatch("/tmp", PR, "bit-mis", HEAD) as watch, \
+                patch.object(review_watch.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(fact))) as read:
+            watch.set_input_probe(lambda _timeout, _runner: None, context_sha="a" * 64)
+            self.run_worker(watch, "import time; time.sleep(.16)", timeout=2)
+            self.assertEqual(read.call_count, 1)
+            self.assertFalse(watch.head_conditional_supported)
+
+    def test_slow_input_check_does_not_block_a_finished_provider(self):
+        with ReviewWatch("/tmp", PR, "bit-mis", HEAD) as watch:
+            marker = Path(watch.gate_path).parent / "input-check-pid"
+
+            def probe(timeout, runner):
+                command = [sys.executable, "-c", f"import os,time;open({str(marker)!r},'w').write(str(os.getpid()));time.sleep(30)"]
+                runner(command, cwd="/tmp", text=True, capture_output=True, timeout=timeout)
+
+            watch.set_input_probe(probe)
+            worker = f"import time;from pathlib import Path\np=Path({str(marker)!r})\nwhile not p.exists(): time.sleep(.01)\nprint('done')"
+            with patch.object(watch, "changed_head", return_value=None):
+                done = self.run_worker(watch, worker, timeout=3)
+            self.assertEqual(done.stdout.strip(), "done")
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(marker.read_text()), 0)
+
+    def test_changed_inputs_do_not_cancel_or_reopen_an_active_submission(self):
+        with ReviewWatch("/tmp", PR, "bit-mis", HEAD) as watch, submission_gate(watch.gate_path) as seal:
+            watch.set_input_probe(lambda _timeout, _runner: '{"new":"packet"}')
+            with patch.object(watch, "changed_head", return_value=None):
+                done = self.run_worker(watch, "import time; time.sleep(.15); print('done')")
+            self.assertEqual(done.stdout, "done\n")
+            seal.seal()
+            with self.assertRaises(RuntimeError):
+                watch.rotate_gate()
+
+    def test_missing_change_proof_does_not_interrupt_the_provider(self):
+        with ReviewWatch("/tmp", PR, "bit-mis", HEAD) as watch:
+            watch.set_input_probe(lambda _timeout, _runner: None)
+            with patch.object(watch, "changed_head", return_value=None):
+                done = self.run_worker(watch, "import time; time.sleep(.15); print('done')")
+            self.assertEqual(done.stdout, "done\n")
+            self.assertEqual(Path(watch.gate_path).read_text(), "")
 
     def test_cancel_stops_the_provider_and_signal_resistant_descendant(self):
         with ReviewWatch("/tmp", PR, "bit-mis", HEAD) as watch:

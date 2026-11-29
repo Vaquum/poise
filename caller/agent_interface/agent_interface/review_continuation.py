@@ -28,6 +28,8 @@ OBLIGATION_TIME_MS = 2 * review_budget.REVIEW_TIMEOUT_SECONDS * 1000
 OBLIGATION_ATTEMPTS = 2 * (MAX_UNITS + 1) * 13
 CHANGED_BEFORE_SUBMISSION = "material review basis changed before submission; inspect the current review inputs"
 _request: ContextVar[tuple[str, str | None, int | None] | None] = ContextVar("review_continuation_request", default=None)
+_input_hint: ContextVar[object | None] = ContextVar("review_input_hint", default=None)
+_ordinary: ContextVar[tuple[str, str | None, int | None] | None] = ContextVar("ordinary_review_request", default=None)
 
 
 class Continuation(review_budget.ReviewLimitError):
@@ -41,8 +43,11 @@ class Continuation(review_budget.ReviewLimitError):
 
 
 class InputsChanged(Exception):
-    def __init__(self, packet: str):
+    def __init__(self, packet: str, *, gate_revoked: bool = False, stdout: str = "", stderr: str = ""):
         self.packet = packet
+        self.gate_revoked = gate_revoked
+        self.stdout = stdout
+        self.stderr = stderr
 
 
 @contextmanager
@@ -56,9 +61,16 @@ def request(slot: str | None, resume: str | None, units_per_call: int | None = N
     if units_per_call is not None and not 1 <= units_per_call <= 32:
         raise ValueError("review unit limit must be between 1 and 32")
     token = _request.set((slot, resume, units_per_call) if slot is not None else None)
+    hint_token = _input_hint.set(None)
+    ordinary_token = _ordinary.set(None)
     try:
         yield
     finally:
+        hint = _input_hint.get()
+        if hint is not None and hasattr(hint, "close"):
+            hint.close()
+        _ordinary.reset(ordinary_token)
+        _input_hint.reset(hint_token)
         _request.reset(token)
 
 
@@ -72,7 +84,47 @@ def select_automatically() -> bool:
 
 
 def ordinary_review() -> None:
+    _ordinary.set(_request.get())
     _request.set(None)
+
+
+def reselect_ordinary() -> bool:
+    request = _ordinary.get()
+    if request is None:
+        return False
+    _request.set(request)
+    return True
+
+
+def ordinary_restart_allowed(repository: str, number: str, actor: str, head: str, behavior: str) -> bool:
+    """Require the original running, unsubmitted Call before ordinary replay."""
+    bound = review_receipt._call.get()
+    if bound is None or _ordinary.get() is None:
+        return False
+    database, call_id = bound
+    with caller_store.connect(database) as conn:
+        row = conn.execute("select status,error_code,actor,repo,pr_id,expected_head,behavior,"
+                           "review_id,receipts,review_comments,head_sha,artifact from calls where id=?", (call_id,)).fetchone()
+    if not row:
+        return False
+    status, code, owner, repo, pull, expected, kind, review_id, receipts, comments, observed, raw = row
+    artifact = json.loads(raw or "{}")
+    context = artifact.get("review_context") or {}
+    failure = artifact.get("github_failure") or {}
+    return (status == "running" and code is None and str(owner).lower() == actor.lower()
+            and str(repo).lower() == repository.lower() and str(pull) == str(number) and expected == head
+            and kind == behavior and all(value is None for value in (review_id, receipts, comments, observed))
+            and artifact.get("phase") == "reviewing" and context.get("head_sha") == head
+            and str(context.get("repository", "")).lower() == repository.lower()
+            and str(context.get("pull_number")) == str(number) and failure.get("submission") in (None, "none"))
+
+
+def prime_input_hint(pwd: str, pr: str) -> None:
+    path = os.environ.get("AGENT_INTERFACE_REVIEW_HINT_DB")
+    if not path or _input_hint.get() is not None:
+        return
+    from . import atoms, review_input_hint
+    _input_hint.set(review_input_hint.MirrorHint(Path(path), atoms.repo_name(pr, pwd), int(atoms.pr_number(pr))))
 
 
 def digest(value) -> str:
@@ -309,11 +361,11 @@ def probe_held(database, root: str, generation: int, fetch, *, note_sha: str | N
         "basis_available": before["basis_available"]}
 
 
-def record_evidence_gap(conn, call_id: str, current: dict, root: str, epoch: int, coverage: str) -> None:
+def record_evidence_gap(conn, call_id: str, current: dict, root: str, epoch: int, coverage: str, *,
+                        message: str = "Superseded review replay evidence is incomplete or unverified.") -> None:
     if coverage == "native_stream_recorded":
         return
     current["review_evidence_gap"] = {"root_call": root, "epoch": epoch, "coverage": coverage}
-    message = "Superseded review replay evidence is incomplete or unverified."
     diagnostic = diagnostic_envelope(operation="caller.review-evidence", phase="analysis", outcome="incomplete_evidence",
                                      severity="warning", message=message, call_id=call_id)
     conn.execute("update calls set diagnostic=case when diagnostic is null then ? else diagnostic end where id=?",
@@ -772,9 +824,27 @@ class Session:
             original, saved = self.owned(conn)
             saved["finalization"]["followup"]["issue"] = {
                 "number": issue["number"], "html_url": issue.get("html_url") or issue.get("url")}
+            if isinstance(issue.get("body"), str):
+                saved["finalization"]["followup"]["receipt_sha"] = sha256(issue["body"].encode()).hexdigest()
             self.finalization = saved["finalization"]
             _write(conn, self.root, original)
         return issue
+
+    def adopt_followup(self, issue: dict, actor: str) -> None:
+        """Bind a previously confirmed issue to this finalization without another write."""
+        with caller_store.connect(self.database) as conn:
+            conn.execute("begin immediate")
+            original, saved = self.owned(conn)
+            finalization = saved["finalization"]
+            finalization["followup"] = {"title": issue["title"], "body_sha": digest(issue["body"]), "actor": actor,
+                                        "receipt_sha": sha256(issue["body"].encode()).hexdigest(),
+                                        "issue": {"number": issue["number"],
+                                                  "html_url": issue.get("html_url") or issue.get("url")}}
+            self.finalization = finalization
+            _write(conn, self.root, original)
+            current = _artifact(conn, self.call)
+            current["phase"] = "filing_followup"
+            _write(conn, self.call, current)
 
     def reconcile_review(self, pwd: str, pr: str, actor: str) -> str:
         from .atoms import explicit_repository, pr_ref
@@ -1011,12 +1081,23 @@ class Session:
             row = conn.execute("select actor,behavior,review_id,receipts,head_sha from calls where id=?", (self.call,)).fetchone()
             finalization = saved.get("finalization")
             response = current.get("review_response")
-            unsubmitted = (reserved and finalization and finalization.get("step") == "submitting"
+            effect = (finalization or {}).get("followup") or {}
+            issue = effect.get("issue") or {}
+            table = conn.execute("select 1 from sqlite_master where type='table' and name='ordinary_review_followups'").fetchone()
+            confirmed_followup = (reserved and finalization and finalization.get("step") == "ready"
+                and current.get("phase") == "filing_followup" and response is not None
+                and finalization.get("response_sha") == digest(response)
+                and isinstance(row[0], str) and str(effect.get("actor", "")).lower() == row[0].lower()
+                and type(issue.get("number")) is int and isinstance(effect.get("receipt_sha"), str) and table
+                and conn.execute("select 1 from ordinary_review_followups where issue_number=? "
+                                 "and (body_sha=? or verified_body_sha=?)",
+                                 (issue["number"], effect["receipt_sha"], effect["receipt_sha"])).fetchone() is not None)
+            unsubmitted = (reserved and finalization and finalization.get("step") in {"remap", "ready", "submitting"}
                 and not finalization.get("followup") and response is not None
                 and finalization.get("response_sha") == digest(response))
-            if current.get("phase") != "reviewing" or saved.get("publisher") \
+            if (current.get("phase") != "reviewing" and not confirmed_followup) or saved.get("publisher") \
                     or any(value is not None for value in row[2:]) \
-                    or not (finalization is None and response is None or unsubmitted):
+                    or not (finalization is None and response is None or unsubmitted or confirmed_followup):
                 self.stop("review publication must be reconciled before restarting")
             slot = _request.get()[0]
             basis = digest({"analysis": context["analysis_sha"], "actor": row[0],
@@ -1066,6 +1147,8 @@ class Session:
                 current["review_deadline"] = {**previous, "through": old_epoch, "current_basis": basis}
             current.pop("review_checkpoint", None)
             current.pop("review_response", None)
+            if confirmed_followup:
+                current["phase"] = "reviewing"
             current["review_context"] = context
             current["verification_candidates"] = fixes
             current["review_scope"] = review_scope or None
@@ -1225,15 +1308,50 @@ class Unit:
 
 def analyze(pwd, system, text, model, behavior, pr, actor, head, seconds, repository, packet, root, watch, ask, warnings,
             *, policy="", review_scope="", session=None):
+    from . import atoms, structured_review
+    from .atoms import AgentPreflightError
     session = session or Session(packet, model.identity)
+    def probe(timeout, command_runner):
+        from .review_watch import ReviewSuperseded
+        try:
+            current = json.loads(session.live_packet)
+            if not isinstance(current.get("linked_issues"), list):
+                raise ValueError("review input check lacks linked-issue evidence")
+            hint = _input_hint.get()
+            fresh = atoms.packet(pwd, pr, actor, head, current.get("p"), current.get("since_head_sha"),
+                                 manifest=current.get("diff_deferred") is True, fresh=True,
+                                 reserve=structured_review.VERIFICATION_RESERVE_SECONDS, timeout_s=timeout,
+                                 report_progress=False, command_runner=command_runner,
+                                 provisional_packet=current, force_issues=hint.changed_issue_numbers() if hint else [])
+            value = json.loads(fresh)
+            if (value.get("repository"), value.get("pull_number"), value.get("head_sha")) != \
+                    (current.get("repository"), current.get("pull_number"), head):
+                raise ValueError("review input check returned a different target")
+            moved = analysis_basis(value, "") != analysis_basis(current, "")
+            progress.review_input_monitor_recovered("GitHub input check unavailable")
+            return fresh if moved else None
+        except (AgentPreflightError, ReviewSuperseded, review_budget.ReviewLimitError, ValueError, OSError, KeyError, TypeError, AttributeError):
+            progress.review_input_monitor_warning("GitHub input check unavailable")
+            return None
     with ExitStack() as checkouts:
         while True:
             try:
+                if hasattr(watch, "set_input_probe"):
+                    current, _ = review_receipt.response_context(session.live_packet, model.identity, review_scope, policy=policy)
+                    def acknowledge(fresh):
+                        hint = _input_hint.get()
+                        if hint is not None:
+                            hint.acknowledge_reflected(json.loads(session.live_packet), json.loads(fresh))
+                    watch.set_input_probe(probe, context_sha=current["context_sha"], on_change=acknowledge)
+                    if hasattr(watch, "set_input_hint"):
+                        watch.set_input_hint(_input_hint.get())
                 active_ask = partial(ask.func, repository=repository) if model.provider == "claude" else ask
                 return _analyze_once(pwd, system, text, model, behavior, pr, actor, head, seconds,
                                      repository, packet, root, watch, active_ask, warnings, session)
             except InputsChanged as changed:
                 watch.check_closed()
+                if changed.gate_revoked:
+                    watch.rotate_gate()
                 text, repository, packet = refresh(pwd, pr, actor, head, text, repository, packet, changed.packet,
                                                    checkouts, warnings, session, model.identity, policy, review_scope)
                 # A new basis must not resume analysis of the superseded one.
@@ -1335,6 +1453,11 @@ def _analyze_once(pwd, system, text, model, behavior, pr, actor, head, seconds, 
                             try:
                                 done = observer.run(command, input=input, cwd=cwd, timeout=timeout, env=env, provider=provider)
                             except BaseException as error:
+                                if isinstance(error, InputsChanged):
+                                    for stream, content in (("stdout", error.stdout), ("stderr", error.stderr)):
+                                        for index in range(0, len(content), 4_000_000):
+                                            session.record_provider_event({"type": "native_chunk", "stream": stream,
+                                                "index": index // 4_000_000, "text": content[index:index + 4_000_000]})
                                 session.record_provider_event({"type": "native_incomplete", "cause": type(error).__name__})
                                 raise
                             if len(done.stdout) <= 4_000_000:
@@ -1385,12 +1508,6 @@ def _analyze_once(pwd, system, text, model, behavior, pr, actor, head, seconds, 
         verdict["action"] = "request_changes" if findings else "reviewed_clean" if behavior == "pr_review" else "approve"
         if fixes:
             verdict["assessment"]["verified_fixes"] = sorted(fixes)
-        if session.units_per_call is not None:
-            original_packet = json.loads(packet)
-            fresh_packet = json.loads(atoms.packet(pwd, pr, actor, head, original_packet.get("p"),
-                reserve=structured_review.VERIFICATION_RESERVE_SECONDS, manifest=True, fresh=True))
-            if analysis_basis(fresh_packet, "") != analysis_basis(original_packet, ""):
-                raise InputsChanged(json.dumps(fresh_packet))
         with caller_store.connect(session.database) as conn:
             conn.execute("begin immediate")
             original, saved = session.owned(conn)

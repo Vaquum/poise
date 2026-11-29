@@ -1,5 +1,8 @@
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
+import json
+import tempfile
+from pathlib import Path
 
 from github_interface.atoms import review_diff as rd
 from github_interface.atoms.pulls import _thread_summary
@@ -28,6 +31,66 @@ class TestReviewSummaries(IsolatedAsyncioTestCase):
 
     async def packet(self):
         return await pr_review.run(self.client, {"repository": "o/r", "pr": 1, "expected_head": HEAD})
+
+    async def test_provisional_packet_is_only_used_when_explicitly_requested(self):
+        original = [{"number": 3, "updated_at": "before"}]
+        provisional = [{"number": 3, "updated_at": "after"}]
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(pr_review, "provisional_linked_issues", AsyncMock(return_value=provisional)) as probe:
+            path = Path(directory) / "prior.json"
+            path.write_text(json.dumps({"packet": {"repository": "o/r", "pull_number": 1, "head_sha": HEAD,
+                                                   "linked_issues": original}, "force_issues": [3]}))
+            packet = await pr_review.run(self.client, {"repository": "o/r", "pr": 1, "expected_head": HEAD,
+                                                        "provisional_packet": str(path)})
+            self.assertEqual(packet["linked_issues"], provisional)
+            probe.assert_awaited_once_with(self.client, "o", "r", 1, original, force=[3])
+            pr_review.linked_issues.assert_not_awaited()
+            await self.packet()
+            pr_review.linked_issues.assert_awaited_once()
+
+    async def test_54_provisional_checks_reuse_pinned_diff_and_final_rebuilds(self):
+        original = await self.packet()
+        fields = ("diff", "files", "excluded_files", "coverage", "merge_base_sha", "since_head_sha", "review_scope")
+        diff = {key: original[key] for key in fields}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(pr_review, "provisional_linked_issues", AsyncMock(return_value=[])), \
+                patch.object(pr_review, "review_diff", AsyncMock(return_value=diff)) as build:
+            path = Path(directory) / "prior.json"
+            path.write_text(json.dumps({"packet": original, "force_issues": []}))
+            for _ in range(54):
+                current = await pr_review.run(self.client, {"repository": "o/r", "pr": 1, "expected_head": HEAD,
+                                                             "provisional_packet": str(path)})
+                self.assertEqual({key: current[key] for key in fields}, diff)
+            build.assert_not_awaited()
+            await self.packet()
+            build.assert_awaited_once()
+
+    async def test_changed_base_rebuilds_provisional_diff(self):
+        original = await self.packet()
+        original["pull"] = {**original["pull"], "base": {"sha": "c" * 40}}
+        fields = ("diff", "files", "excluded_files", "coverage", "merge_base_sha", "since_head_sha", "review_scope")
+        diff = {key: original[key] for key in fields}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(pr_review, "provisional_linked_issues", AsyncMock(return_value=[])), \
+                patch.object(pr_review, "review_diff", AsyncMock(return_value=diff)) as build:
+            path = Path(directory) / "prior.json"
+            path.write_text(json.dumps({"packet": original, "force_issues": []}))
+            await pr_review.run(self.client, {"repository": "o/r", "pr": 1, "expected_head": HEAD,
+                                              "provisional_packet": str(path)})
+            build.assert_awaited_once()
+
+    async def test_verified_packet_combines_search_and_direct_issue_evidence(self):
+        prior = [{"number": 3, "updated_at": "new"}]
+        verified = [{"number": 3, "updated_at": "new", "body": "verified"}]
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(pr_review, "reconcile_linked_issues", AsyncMock(return_value=verified)) as reconcile:
+            path = Path(directory) / "prior.json"
+            path.write_text(json.dumps(prior))
+            packet = await pr_review.run(self.client, {"repository": "o/r", "pr": 1, "expected_head": HEAD,
+                                                        "verified_issues": str(path)})
+            self.assertEqual(packet["linked_issues"], verified)
+            pr_review.linked_issues.assert_awaited_once()
+            reconcile.assert_awaited_once_with(self.client, "o", "r", 1, prior, [])
 
     async def test_only_latest_effective_current_head_substantive_requests_are_retained(self):
         current = review()

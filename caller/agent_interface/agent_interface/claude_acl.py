@@ -9,7 +9,7 @@ def tools_arg(rules: list[str]) -> str:
     return ",".join(sorted({rule.split("(", 1)[0] for rule in rules}))
 
 
-def settings(rules: list[str], review_gate: str | None = None, output_tokens: int | None = None, review_receipt: str | None = None, review_root: str | None = None) -> str:
+def settings(rules: list[str], review_gate: str | None = None, output_tokens: int | None = None, review_receipt: str | None = None, review_root: str | None = None, review_input_guard: bool = False) -> str:
     config = {"permissions": {"allow": rules}, "defaultMode": "dontAsk"}
     if review_gate:
         config["env"] = {"AGENT_INTERFACE_REVIEW_GATE": review_gate}
@@ -20,6 +20,8 @@ def settings(rules: list[str], review_gate: str | None = None, output_tokens: in
                 config["env"][key] = os.environ[key]
     if review_root:
         config.setdefault("env", {})["GITHUB_INTERFACE_REVIEW_ROOT"] = review_root
+    if review_input_guard:
+        config.setdefault("env", {})["AGENT_INTERFACE_REVIEW_INPUT_GUARD"] = "1"
     if output_tokens is not None:
         config.setdefault("env", {})["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(output_tokens)
     return json.dumps(config)

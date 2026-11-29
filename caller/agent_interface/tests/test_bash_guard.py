@@ -1,11 +1,36 @@
 import json
 import os
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from agent_interface import bash_guard, claude_acl
+from agent_interface import atoms, bash_guard, claude_acl
+from agent_interface.review_gate import submission_gate
+
+
+def test_input_guard_keeps_unchanged_review_and_fails_closed_when_check_fails(tmp_path):
+    head = "a" * 40
+    packet = {"repository": "o/r", "pull_number": 12, "head_sha": head,
+              "pull": {"title": "title", "body": "body", "base": {"sha": "b" * 40}}}
+    gate_path = tmp_path / "gate"
+    gate_path.touch()
+    Path(str(gate_path) + ".basis").write_text(json.dumps({"packet": packet, "pwd": str(tmp_path),
+        "pr": "https://github.com/o/r/pull/12", "actor": "bit-mis", "head": head}))
+    with patch.dict(os.environ, {"AGENT_INTERFACE_REVIEW_INPUT_GUARD": "1"}), \
+            submission_gate(str(gate_path)) as gate:
+        with patch.object(atoms, "fresh_review_packet", return_value=json.dumps(packet)):
+            assert bash_guard.guard_submission_inputs(gate, str(gate_path))
+        with patch.object(atoms, "fresh_review_packet", side_effect=RuntimeError("unavailable")):
+            try:
+                bash_guard.guard_submission_inputs(gate, str(gate_path))
+            except RuntimeError as error:
+                assert str(error) == "unavailable"
+            else:
+                raise AssertionError("an unavailable input check allowed submission")
+    assert gate_path.read_text() == ""
+    assert not Path(str(gate_path) + ".changed").exists()
 
 
 class TestBashGuard(TestCase):
@@ -39,6 +64,12 @@ class TestBashGuard(TestCase):
 
 class TestClaudeShellPrefix(TestCase):
     RULES = ["Bash(github-interface --review-context --requests-json *)"]
+
+    def test_input_guard_is_forwarded_only_when_requested(self):
+        active = json.loads(claude_acl.settings(self.RULES, review_input_guard=True))
+        ordinary = json.loads(claude_acl.settings(self.RULES))
+        self.assertEqual(active["env"]["AGENT_INTERFACE_REVIEW_INPUT_GUARD"], "1")
+        self.assertNotIn("AGENT_INTERFACE_REVIEW_INPUT_GUARD", ordinary.get("env", {}))
 
     def test_uses_an_executable_guard_without_changing_it(self) -> None:
         # A read-only install: chmod by anyone but the owner fails.

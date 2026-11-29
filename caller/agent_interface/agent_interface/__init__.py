@@ -380,8 +380,16 @@ def _enter_native_call(call_id: str, correlation: str) -> None:
         ceilings = json.loads(raw_guard)["limits"] if raw_guard else None
         renewal = None
         if sys.argv[1] in {"--pr-review", "--pr-approve"}:
-            from .review_deadline import DeadlineRenewal
-            renewal = DeadlineRenewal(DB, call_id).consume
+            from .review_deadline import DeadlineRenewal as ContinuationRenewal
+            from .ordinary_review_evidence import DeadlineRenewal as OrdinaryRenewal
+            continuation_renewal, ordinary_renewal = ContinuationRenewal(DB, call_id), OrdinaryRenewal(DB, call_id)
+
+            def renewal():
+                # Consume both proofs in the same pass, including when a
+                # review changed from an ordinary run to a continuation.
+                continuation_changed = continuation_renewal.consume()
+                ordinary_changed = ordinary_renewal.consume()
+                return continuation_changed or ordinary_changed
         if scope.start(lambda receipt: resource_ownership.register_namespace(DB, call_id, receipt),
                        timeout_seconds=seconds + (0 if direct else 180),
                        **({"renew_deadline": renewal} if renewal else {}),
@@ -3426,6 +3434,20 @@ def _main():
                 if args.review_round is not None else None)
         print(json.dumps(result))
         return
+    if sys.argv[1] == "--list-ordinary-review-evidence":
+        import argparse
+        from . import review_evidence
+        parser = argparse.ArgumentParser(prog="agent-interface --list-ordinary-review-evidence")
+        parser.add_argument("--call-id", required=True)
+        parser.add_argument("--after", type=int, default=0)
+        parser.add_argument("--limit", type=int, default=64)
+        args = parser.parse_args(sys.argv[2:])
+        if not (caller_store.directory(DB.parent) / DB.name).is_file():
+            raise RuntimeError("Caller database is unavailable for review evidence")
+        with caller_store.connect(DB, timeout=2) as conn:
+            result = review_evidence.list_ordinary(conn, args.call_id, after=args.after, limit=args.limit)
+        print(json.dumps(result, ensure_ascii=False))
+        return
     if sys.argv[1] == "--read-review-evidence":
         import argparse
         from . import review_evidence
@@ -3473,6 +3495,8 @@ def _main():
                 unproven = []
                 retired = review_evidence.retire_completed(conn, now=now, dry_run=args.dry_run, unproven=unproven, limit=32) if exists else 0
                 if exists:
+                    retired += review_evidence.retire_ordinary(conn, now=now, dry_run=args.dry_run, unproven=unproven,
+                                                               limit=min(16, 64 - retired))
                     retired += review_evidence.retire_idle(conn, now=now, dry_run=args.dry_run, unproven=unproven, limit=64 - retired)
                 result = review_evidence.expire(conn, now=now, dry_run=args.dry_run) if exists else {
                     "records": 0, "bytes": 0, "more": False, "clock_unavailable": False, "clock_waiting": False}

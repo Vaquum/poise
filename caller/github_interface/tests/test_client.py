@@ -1,6 +1,6 @@
 from typing import Any, Self
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from github_interface.client import GitHubClient
@@ -49,6 +49,49 @@ class TestClientRetrySemantics(IsolatedAsyncioTestCase):
             )
         )
         self.client = GitHubClient("test-account")
+
+    async def test_conditional_read_reuses_etag_and_handles_not_modified(self):
+        first = _response(200, {"value": 1})
+        first.headers["ETag"] = '"version"'
+        with patch.object(self.client, "_request", AsyncMock(side_effect=[first, _response(304)])) as request:
+            value, etag = await self.client.get_versioned("/repos/o/r/pulls/1")
+            self.assertEqual((value, etag), ({"value": 1}, '"version"'))
+            self.assertEqual(await self.client.get_versioned("/repos/o/r/pulls/1", etag), (None, etag))
+            self.assertNotIn("If-None-Match", request.await_args_list[0].args[2])
+            self.assertEqual(request.await_args_list[1].args[2]["If-None-Match"], etag)
+
+    async def test_conditional_read_rejects_unrequested_304_and_invalid_etag(self):
+        with patch.object(self.client, "_request", AsyncMock(return_value=_response(304))):
+            with self.assertRaisesRegex(RuntimeError, "unrequested 304"):
+                await self.client.get_versioned("/repos/o/r/pulls/1")
+        for value in ("", "a\nb", "a\rb", "x" * 513):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                await self.client.get_versioned("/repos/o/r/pulls/1", value)
+
+    async def test_conditional_polling_leaves_modeled_quota_for_unrelated_traffic(self):
+        # Twenty active reviews, a one-minute window, 54 changes and 300
+        # unrelated REST calls. The 304 control consumes secondary points but
+        # not the modeled authenticated primary quota.
+        tags = [None] * 20
+        changes = initial = unchanged = 0
+        for tick in range(12):
+            for index in range(20):
+                changed = tick > 0 and changes < 54
+                if tags[index] is None or changed:
+                    if changed:
+                        changes += 1
+                    else:
+                        initial += 1
+                    response = _response(200, {"version": tick})
+                    response.headers["ETag"] = f'"{index}-{tick}"'
+                else:
+                    response = _response(304)
+                    unchanged += 1
+                self.script.append(response)
+                _, tags[index] = await self.client.get_versioned(f"/repos/o/r/pulls/{index + 1}", tags[index])
+        self.assertEqual((initial, changes, unchanged), (20, 54, 166))
+        self.assertLess(initial + changes + 300, 5000)
+        self.assertLess(initial + changes + unchanged + 300, 900)
 
     async def test_get_retries_once_after_transport_error(self) -> None:
         self.script.extend([httpx.ConnectError("boom"), _response(200, {"ok": True})])

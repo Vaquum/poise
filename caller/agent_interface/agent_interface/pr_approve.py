@@ -71,9 +71,37 @@ def run(
     review_cap: int | None = None,
     review_scope: str = "",
 ) -> str:
+    while True:
+        try:
+            return _run_once(pwd, pr, actor, expected_head, note, timeout_s, p, model, capped,
+                             review_round, review_cap, review_scope)
+        except review_continuation.InputsChanged as changed:
+            if not changed.gate_revoked or not review_continuation.reselect_ordinary():
+                raise
+            atoms.review_budget.renew_material_basis()
+            cache = atoms.review_budget.packet_cache()
+            if cache is not None:
+                cache.clear()
+
+
+def _run_once(
+    pwd: str,
+    pr: str,
+    actor: str,
+    expected_head: str,
+    note: str = "",
+    timeout_s: int = 3600,
+    p: str | None = None,
+    model: str | None = None,
+    capped: bool = False,
+    review_round: int | None = None,
+    review_cap: int | None = None,
+    review_scope: str = "",
+) -> str:
     if capped and (review_round is None or review_cap is None):
         raise ValueError("a capped approval round needs its round and cap numbers")
     spec = atoms.CATALOG.review_model("pr_approve", model)
+    review_continuation.prime_input_hint(pwd, pr)
     bounded = review_continuation.enabled() or (review_round is not None and spec.provider == "claude")
     # A follow-up round reviews the diff since the last reviewed head, not
     # the whole PR again. The same head (or no prior review) reviews everything.

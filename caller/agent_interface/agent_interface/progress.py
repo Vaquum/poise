@@ -64,6 +64,62 @@ def review_evidence_warning() -> None:
             current._event(message)
 
 
+def review_input_monitor_warning(reason: str) -> None:
+    _review_input_monitor_change(reason, True)
+
+
+def review_input_monitor_recovered(reason: str) -> None:
+    _review_input_monitor_change(reason, False)
+
+
+def _review_input_monitor_change(reason: str, active: bool) -> None:
+    current = _current.get()
+    if not current:
+        return
+    from . import caller_store
+    from .process_diagnostic import diagnostic_envelope
+
+    with current.lock:
+        faults = getattr(current, "_input_monitor_faults", set())
+        if (reason in faults) == active:
+            return
+        previous = getattr(current, "_input_monitor_warning", None)
+        if active:
+            faults.add(reason)
+        else:
+            faults.remove(reason)
+        current._input_monitor_faults = faults
+        message = f"Review input monitoring is degraded: {'; '.join(sorted(faults))}." if faults else None
+        current._input_monitor_warning = message
+        if not current.state.get("warning") or current.state["warning"] == previous:
+            current.state["warning"] = message
+        event = {"at": stamp(), "reason": reason, "state": "degraded" if active else "recovered"}
+        history = getattr(current, "_input_monitor_history", [])
+        history.append(event)
+        del history[:-HISTORY_LIMIT]
+        current._input_monitor_history = history
+        current._event(f"Review input monitoring {'degraded' if active else 'recovered'}: {reason}.")
+        state = {"active_reasons": sorted(faults), "history": list(history)}
+    evidence = (diagnostic_envelope(operation="caller.review-input-monitor", phase="reviewing", outcome="degraded",
+                                    severity="warning", message=message, event_time=stamp(), call_id=current.call_id)
+                if message else None)
+    try:
+        connection = caller_store.connect(current.database, timeout=0.1)
+        try:
+            with connection:
+                connection.execute("update calls set artifact=json_set(coalesce(artifact,'{}'),"
+                                   "'$.review_input_monitor_warning',?,'$.review_input_monitor',json(?)), "
+                                   "diagnostic=case when diagnostic is null or "
+                                   "(json_extract(diagnostic,'$.operation')='caller.review-input-monitor' "
+                                   "and coalesce(json_extract(diagnostic,'$.severity'),'')<>'error') then ? else diagnostic end "
+                                   "where id=? and status='running'", (message, json.dumps(state),
+                                                                        json.dumps(evidence) if evidence else None, current.call_id))
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error) as error:
+        print(f"[agent-interface] Review input monitor warning could not be recorded ({type(error).__name__}).", file=sys.stderr)
+
+
 def review_context_warning(warnings: list[str]) -> None:
     current = _current.get()
     if not current:

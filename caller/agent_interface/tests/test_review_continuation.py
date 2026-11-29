@@ -1,6 +1,7 @@
 """Caller protocol proof; providers and GitHub writes are isolated stand-ins."""
 import json
 import io
+import os
 import sqlite3
 import subprocess
 import sys
@@ -70,8 +71,11 @@ class TestReviewContinuation(TestCase):
         for module in (review_budget, structured_review, continuation):
             self.stack.enter_context(patch.object(module, "monotonic", lambda: self.clock.now))
         self.stack.enter_context(patch.object(review_evidence, "read_clock", return_value=("test-boot", 0)))
-        self.stack.enter_context(patch.object(structured_review, "ReviewWatch", return_value=nullcontext(
-            SimpleNamespace(check_closed=lambda: None))))
+        def fake_watch(*_args):
+            gate = Path(self.directory.name) / f"gate-{uuid4().hex}"
+            gate.touch()
+            return nullcontext(SimpleNamespace(check_closed=lambda: None, gate_path=str(gate)))
+        self.stack.enter_context(patch.object(structured_review, "ReviewWatch", side_effect=fake_watch))
         # The fixture binds a native-source Call in this process, so cleanup
         # takes the legacy host-wide process scan; an unreadable runner-owned
         # /proc entry must not fail settlement. Production keeps its
@@ -89,6 +93,11 @@ class TestReviewContinuation(TestCase):
              "truncated": False, "next_line": None} for request in requests]}
 
     def submit(self, command, **_kwargs):
+        if "--pr-review" in command:
+            node = self.review_packet
+            if "--manifest-only" in command and not node.get("diff_deferred"):
+                node = {**node, "diff": "", "diff_deferred": True, "coverage": "incomplete"}
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(node))
         database, call_id = review_receipt._call.get()
         with review_receipt.invocation_environment(database, call_id, True, initialize=False):
             body = review_receipt.begin_submission("Verified final verdict", HEAD)
@@ -100,6 +109,7 @@ class TestReviewContinuation(TestCase):
     @contextmanager
     def call(self, node, resume=None, slot="sol", policy="policy", behavior="pr_review", *,
                source="poise:behavior-chain", units_per_call=None):
+        self.review_packet = node
         call_id = api.track(MODEL.identity, "", "12", "o/r", "reviewer", behavior,
                             expected_head=HEAD, source=source, managed_review=units_per_call is not None)
         review_receipt.bind(api.DB, call_id)
@@ -570,7 +580,7 @@ class TestReviewContinuation(TestCase):
             return verdict(prompt)
 
         with self.call(node) as root, \
-                patch.object(structured_review, "_file_capped_followup", return_value="issue #18") as ticket:
+                patch.object(structured_review, "_file_capped_followup", return_value=("issue #18", None)) as ticket:
             self.run_review(node, ask)
         self.assertEqual(calls, [1, 2, 3, 4])
         self.assertEqual([request["start_line"] for request in self.inspections], [1, 2, 3])
@@ -627,9 +637,12 @@ class TestReviewContinuation(TestCase):
             events = [{"type": "thread.started", "thread_id": thread}, {"type": "turn.completed"}]
             return SimpleNamespace(returncode=0, stdout="\n".join(map(json.dumps, events)), stderr="")
 
-        watch = SimpleNamespace(check_closed=lambda: None, run=run_codex)
+        def watch(*_args):
+            gate = Path(self.directory.name) / f"gate-{uuid4().hex}"
+            gate.touch()
+            return nullcontext(SimpleNamespace(check_closed=lambda: None, run=run_codex, gate_path=str(gate)))
         with self.call(original, units_per_call=6) as root, \
-                patch.object(structured_review, "ReviewWatch", return_value=nullcontext(watch)), \
+                patch.object(structured_review, "ReviewWatch", side_effect=watch), \
                 patch.object(structured_review, "codex_environment", return_value={}), \
                 patch.object(atoms, "packet", side_effect=[json.dumps(value) for value in [*bases[1:], bases[-1]]]):
             self.run_review(original, structured_review.ask_codex)
@@ -938,6 +951,220 @@ class TestReviewContinuation(TestCase):
             self.assertEqual(first["basis"], second["next_basis"])
             self.assertEqual([item["input"]["prompt"] for item in first["inputs"] if item["input"]["type"] == "request"], ["original"])
             self.assertEqual([item["input"]["prompt"] for item in second["inputs"] if item["input"]["type"] == "request"], ["temporary"])
+
+    def test_changes_during_a_provider_step_restart_before_it_finishes(self):
+        from agent_interface import review_watch
+        original = packet()
+        live = json.loads(json.dumps(original))
+        remaining = ["first", "second", "third"]
+        launches = []
+        def fetch(*_args, **_kwargs):
+            if remaining:
+                live["pull"]["body"] = remaining.pop(0)
+            return json.dumps(live)
+        def ask(root, _model, _system, prompt, _schema, watch, timeout):
+            launches.append(supplied(prompt)["pull"].get("body"))
+            output = verdict(prompt)
+            script = f"import time; time.sleep(.2); print({output!r})"
+            return watch.run([sys.executable, "-c", script], input="", cwd=str(root), timeout=timeout,
+                             env=os.environ.copy(), provider="codex").stdout
+        def head(watch, _timeout):
+            watch.context_moved = bool(remaining)
+            return None
+        with self.call(original, units_per_call=6) as root, \
+                patch.object(structured_review, "ReviewWatch", review_watch.ReviewWatch), \
+                patch.object(review_watch.ReviewWatch, "changed_head", autospec=True, side_effect=head), \
+                patch.multiple(review_watch, POLL_SECONDS=.03, PROGRESS_SECONDS=.01, STOP_GRACE_SECONDS=.01), \
+                patch.object(atoms, "packet", side_effect=fetch):
+            self.run_review(original, ask)
+        self.assertEqual(launches, [original["pull"].get("body"), "first", "second", "third", "third"])
+        self.assertEqual(self.saved(root)["supersessions"], 3)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_fifty_four_signaled_mixed_changes_interrupt_live_provider_steps(self):
+        from agent_interface import review_watch
+        original = packet()
+        live = json.loads(json.dumps(original))
+        remaining = list(range(54))
+        launches = []
+        def fetch(*_args, **_kwargs):
+            if remaining:
+                value = remaining.pop(0)
+                if value % 4 == 0:
+                    live["pull"]["body"] = f"body {value}"
+                elif value % 4 == 1:
+                    live["pull"]["title"] = f"title {value}"
+                elif value % 4 == 2:
+                    live["linked_issues"] = [{"number": value + 1, "title": f"issue {value}", "body": f"context {value}"}]
+                else:
+                    live["author_pr_comments"] = [{"id": value + 1, "body": f"comment {value}"}]
+            return json.dumps(live)
+        def ask(root, _model, _system, prompt, _schema, watch, timeout):
+            launches.append(True)
+            output = verdict(prompt)
+            script = f"import time; time.sleep(.06); print({output!r})"
+            return watch.run([sys.executable, "-c", script], input="", cwd=str(root), timeout=timeout,
+                             env=os.environ.copy(), provider="codex").stdout
+        def head(watch, _timeout):
+            watch.context_moved = bool(remaining)
+            return None
+        with self.call(original, units_per_call=6) as root, \
+                patch.object(structured_review, "ReviewWatch", review_watch.ReviewWatch), \
+                patch.object(review_watch.ReviewWatch, "changed_head", autospec=True, side_effect=head), \
+                patch.multiple(review_watch, POLL_SECONDS=.01, PROGRESS_SECONDS=.005, STOP_GRACE_SECONDS=.002), \
+                patch.object(atoms, "packet", side_effect=fetch):
+            self.run_review(original, ask)
+        self.assertEqual(self.saved(root)["supersessions"], 54)
+        self.assertEqual(len(launches), 56)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_mirror_signal_confirms_a_comment_change_without_polling_github_when_unchanged(self):
+        from agent_interface import review_watch
+        from test_review_input_hint import mirror
+        path = Path(self.directory.name) / "mirror.sqlite"
+        mirror(path)
+        original = packet()
+        original["pull"].update(title="title", body="body", user={"login": "author"}, state="open")
+        original["author_pr_comments"] = [{"id": 1, "user": "author", "body": "comment", "created_at": "t1"}]
+        live = json.loads(json.dumps(original))
+        launches, lookups = [], []
+        def fetch(*_args, **_kwargs):
+            lookups.append(True)
+            return json.dumps(live)
+        def ask(root, _model, _system, prompt, _schema, watch, timeout):
+            launches.append(True)
+            if len(launches) == 1:
+                live["author_pr_comments"] = [{"id": 1, "user": "author", "body": "new evidence", "created_at": "t1"}]
+                with sqlite3.connect(path) as conn:
+                    conn.execute("update comments set body='new evidence' where comment_id=1")
+            output = verdict(prompt)
+            script = f"import time; time.sleep(.2); print({output!r})"
+            return watch.run([sys.executable, "-c", script], input="", cwd=str(root), timeout=timeout,
+                             env=os.environ.copy(), provider="codex").stdout
+        with patch.dict(os.environ, {"AGENT_INTERFACE_REVIEW_HINT_DB": str(path)}), \
+                self.call(original, units_per_call=6) as root, \
+                patch.object(structured_review, "ReviewWatch", review_watch.ReviewWatch), \
+                patch.object(review_watch.ReviewWatch, "changed_head", return_value=None), \
+                patch.multiple(review_watch, POLL_SECONDS=.03, PROGRESS_SECONDS=.01, STOP_GRACE_SECONDS=.01), \
+                patch.object(atoms, "packet", side_effect=fetch):
+            continuation.prime_input_hint(self.directory.name, "https://github.com/o/r/pull/12")
+            self.run_review(original, ask)
+        self.assertEqual(self.saved(root)["supersessions"], 1)
+        self.assertEqual(len(launches), 3)
+        self.assertEqual(len(lookups), 2)  # One signal confirmation and the existing final guard.
+        self.assertEqual(len(self.posts), 1)
+
+    def test_mirror_hint_survives_a_temporarily_stale_github_search(self):
+        from agent_interface import review_watch
+        from test_review_input_hint import mirror
+        path = Path(self.directory.name) / "mirror.sqlite"
+        mirror(path)
+        original = packet()
+        live = json.loads(json.dumps(original))
+        launches, lookups = [], []
+        def fetch(*_args, **_kwargs):
+            lookups.append(True)
+            # The first authoritative packet still has the old search result.
+            return json.dumps(original if len(lookups) == 1 else live)
+        def ask(root, _model, _system, prompt, _schema, watch, timeout):
+            launches.append(True)
+            if len(launches) == 1:
+                live["linked_issues"] = [{"number": 20, "title": "updated", "body": "new context"}]
+                with sqlite3.connect(path) as conn:
+                    conn.execute("update items set raw_json=? where item_id=2", (json.dumps({"body": "new context"}),))
+            output = verdict(prompt)
+            script = f"import time; time.sleep(.3); print({output!r})"
+            return watch.run([sys.executable, "-c", script], input="", cwd=str(root), timeout=timeout,
+                             env=os.environ.copy(), provider="codex").stdout
+        with patch.dict(os.environ, {"AGENT_INTERFACE_REVIEW_HINT_DB": str(path)}), \
+                self.call(original, units_per_call=6) as root, \
+                patch.object(structured_review, "ReviewWatch", review_watch.ReviewWatch), \
+                patch.object(review_watch.ReviewWatch, "changed_head", return_value=None), \
+                patch.multiple(review_watch, POLL_SECONDS=.03, PROGRESS_SECONDS=.01, STOP_GRACE_SECONDS=.01), \
+                patch.object(atoms, "packet", side_effect=fetch):
+            continuation.prime_input_hint(self.directory.name, "https://github.com/o/r/pull/12")
+            self.run_review(original, ask)
+        self.assertEqual(self.saved(root)["supersessions"], 1)
+        self.assertGreaterEqual(len(lookups), 3)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_mirror_signal_interrupts_without_waiting_for_head_poll(self):
+        from agent_interface import review_watch
+        from test_review_input_hint import mirror
+        from time import monotonic as clock
+        path = Path(self.directory.name) / "mirror.sqlite"
+        mirror(path)
+        original = packet()
+        live = json.loads(json.dumps(original))
+        launches = []
+        def ask(root, _model, _system, prompt, _schema, watch, timeout):
+            launches.append(True)
+            if len(launches) == 1:
+                live["author_pr_comments"] = [{"id": 1, "body": "new evidence"}]
+                with sqlite3.connect(path) as conn:
+                    conn.execute("update comments set body='new evidence' where comment_id=1")
+            output = verdict(prompt)
+            script = f"import time; time.sleep({3 if len(launches) == 1 else .05}); print({output!r})"
+            return watch.run([sys.executable, "-c", script], input="", cwd=str(root), timeout=timeout,
+                             env=os.environ.copy(), provider="codex").stdout
+        started = clock()
+        with patch.dict(os.environ, {"AGENT_INTERFACE_REVIEW_HINT_DB": str(path)}), \
+                self.call(original, units_per_call=6) as root, \
+                patch.object(structured_review, "ReviewWatch", review_watch.ReviewWatch), \
+                patch.object(review_watch.ReviewWatch, "changed_head", side_effect=AssertionError("head poll ran too early")), \
+                patch.multiple(review_watch, POLL_SECONDS=30, SIGNAL_POLL_SECONDS=1, PROGRESS_SECONDS=.02, STOP_GRACE_SECONDS=.01), \
+                patch.object(atoms, "packet", side_effect=lambda *_args, **_kwargs: json.dumps(live)):
+            continuation.prime_input_hint(self.directory.name, "https://github.com/o/r/pull/12")
+            self.run_review(original, ask)
+        self.assertLess(clock() - started, 2.5)
+        self.assertEqual(self.saved(root)["supersessions"], 1)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_mirror_signals_fifty_four_changes_but_requires_a_quota_budget(self):
+        from agent_interface import review_watch
+        from test_review_input_hint import mirror
+        path = Path(self.directory.name) / "mirror.sqlite"
+        mirror(path)
+        original = packet()
+        original["pull"].update(title="title", body="body", user={"login": "author"}, state="open")
+        original["author_pr_comments"] = [{"id": 1, "user": "author", "body": "comment", "created_at": "t1"}]
+        live = json.loads(json.dumps(original))
+        launches, lookups = [], []
+        def fetch(*_args, **_kwargs):
+            lookups.append(True)
+            return json.dumps(live)
+        def ask(root, _model, _system, prompt, _schema, watch, timeout):
+            value = len(launches)
+            launches.append(True)
+            if value < 54:
+                with sqlite3.connect(path) as conn:
+                    if value % 4 == 0:
+                        live["pull"]["title"] = f"title {value}"
+                        conn.execute("update items set title=? where item_id=1", (f"title {value}",))
+                    elif value % 4 == 1:
+                        live["pull"]["body"] = f"body {value}"
+                        conn.execute("update items set body=? where item_id=1", (f"body {value}",))
+                    elif value % 4 == 2:
+                        live["linked_issues"] = [{"number": 20, "title": f"issue {value}", "body": f"context {value}"}]
+                        conn.execute("update items set raw_json=? where item_id=2", (json.dumps({"body": f"context {value}"}),))
+                    else:
+                        live["author_pr_comments"] = [{"id": 1, "user": "author", "body": f"comment {value}", "created_at": "t1"}]
+                        conn.execute("update comments set body=? where comment_id=1", (f"comment {value}",))
+            output = verdict(prompt)
+            script = f"import time; time.sleep(.06); print({output!r})"
+            return watch.run([sys.executable, "-c", script], input="", cwd=str(root), timeout=timeout,
+                             env=os.environ.copy(), provider="codex").stdout
+        with patch.dict(os.environ, {"AGENT_INTERFACE_REVIEW_HINT_DB": str(path)}), \
+                self.call(original, units_per_call=6) as root, \
+                patch.object(structured_review, "ReviewWatch", review_watch.ReviewWatch), \
+                patch.object(review_watch.ReviewWatch, "changed_head", return_value=None), \
+                patch.multiple(review_watch, POLL_SECONDS=.01, PROGRESS_SECONDS=.005, STOP_GRACE_SECONDS=.002), \
+                patch.object(atoms, "packet", side_effect=fetch):
+            continuation.prime_input_hint(self.directory.name, "https://github.com/o/r/pull/12")
+            self.run_review(original, ask)
+        self.assertEqual(self.saved(root)["supersessions"], 54)
+        self.assertEqual(len(lookups), 55)
+        self.assertEqual(len(self.posts), 1)
 
     def test_changed_linked_issue_inputs_receive_a_fresh_basis_allowance(self):
         original = packet()
@@ -1536,7 +1763,9 @@ class TestReviewContinuation(TestCase):
     def test_large_native_stream_is_retained_in_exact_bounded_chunks(self):
         node = packet()
         stream = "x" * 4_100_000
-        watch = SimpleNamespace(check_closed=lambda: None, run=lambda *_args, **_kwargs:
+        gate = Path(self.directory.name) / "large-stream-gate"
+        gate.touch()
+        watch = SimpleNamespace(check_closed=lambda: None, gate_path=str(gate), run=lambda *_args, **_kwargs:
                                 SimpleNamespace(returncode=0, stdout=stream, stderr=""))
 
         def ask(root, _model, _system, prompt, _schema, observer, timeout):
@@ -1711,7 +1940,7 @@ class TestReviewContinuation(TestCase):
             return original_submit(command, **kwargs)
 
         with self.call(original, units_per_call=6), \
-                patch.object(atoms, "packet", side_effect=[json.dumps(changed), json.dumps(changed)]), \
+                patch.object(atoms, "packet", side_effect=[json.dumps(changed), json.dumps(changed), json.dumps(changed)]), \
                 patch.object(structured_review.subprocess, "run", side_effect=submit):
             self.run_review(original, lambda *args: verdict(args[3]))
         self.assertIn("Pinned source inspection was unavailable.", assessments[0]["limitations"])
@@ -2167,6 +2396,8 @@ class TestReviewContinuation(TestCase):
         attempts = []
 
         def lost_ack(command, **_kwargs):
+            if "--pr-review" in command:
+                return self.submit(command, **_kwargs)
             body = review_receipt.begin_submission("Original verdict", HEAD)
             attempts.append(body)
             raise subprocess.TimeoutExpired(command, 10)
@@ -2267,12 +2498,18 @@ class TestReviewContinuation(TestCase):
                 self.assertEqual(link["publisher_started_at"], api.utc_stamp(publisher_started))
 
     def test_capped_followup_receipt_or_lost_ack_survives_a_deadline_before_approval(self):
-        finding = {"path": "src/f000.py", "line": 2, "side": "RIGHT", "body": "[p1] Optional caller uses the wrong contract."}
+        base_finding = {"path": "src/f000.py", "line": 2, "side": "RIGHT", "body": "[p1] Optional caller uses the wrong contract."}
         for lost_ack in (False, True):
+            finding = {**base_finding, "body": base_finding["body"] + (" Lost acknowledgement." if lost_ack else "")}
             node = packet()
             created, approvals = [], []
 
             def post(command, **kwargs):
+                if "--pr-review" in command:
+                    return self.submit(command, **kwargs)
+                if "--read-issue" in command:
+                    return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(
+                        {"action": "read_issue", "repository": "o/r", "issue_number": 18, "issue": created[-1]}))
                 if "--create-pr-linked-issue" in command:
                     issue = {"number": 18, "html_url": "https://github.com/o/r/issues/18", "user": {"login": "reviewer"},
                              "title": command[command.index("--title") + 1],
@@ -2324,7 +2561,7 @@ class TestReviewContinuation(TestCase):
         blocking = {"path": "src/f000.py", "line": 2, "side": "RIGHT", "body": "[p0] Existing callers now crash."}
         for index, findings in enumerate(([next_step], [next_step, blocking])):
             with self.subTest(findings=findings), self.call(node, slot=f"review-{index}") as original, \
-                    patch.object(structured_review, "_file_capped_followup", return_value="issue #18") as file_ticket:
+                    patch.object(structured_review, "_file_capped_followup", return_value=("issue #18", None)) as file_ticket:
                 self.run_review(node, lambda *args: verdict(args[3], findings),
                                 capped=True, review_round=3, review_cap=3)
             self.assertEqual(file_ticket.call_args.args[6], [next_step])
@@ -2347,8 +2584,12 @@ class TestReviewContinuation(TestCase):
         def post(command, **kwargs):
             if "--create-pr-linked-issue" in command:
                 creations.append(command)
+                issue = {"number": 18, "html_url": "https://github.com/o/r/issues/18",
+                         "title": command[command.index("--title") + 1],
+                         "body": command[command.index("--body") + 1].strip() + "\n\nRelated PR: https://github.com/o/r/pull/12",
+                         "user": {"login": "reviewer"}}
                 return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({"action": "created_pr_linked_issue",
-                    "issue": {"number": 18, "html_url": "https://github.com/o/r/issues/18"}}))
+                    "issue": issue}))
             return self.submit(command, **kwargs)
 
         with self.call(node, behavior="pr_approve"), patch.object(atoms, "last_reviewed_head", return_value=None), \
@@ -2512,6 +2753,8 @@ class TestReviewContinuation(TestCase):
             policy = f"entry-{native}"
 
             def lost_ack(command, **kwargs):
+                if "--pr-review" in command:
+                    return self.submit(command, **kwargs)
                 review_receipt.begin_submission("Original verdict", HEAD)
                 raise subprocess.TimeoutExpired(command, kwargs["timeout"])
 
@@ -2725,7 +2968,9 @@ class TestReviewContinuation(TestCase):
     def test_reconciling_resume_after_packet_drift_keeps_link_and_checkpoint_on_the_original_basis(self):
         node = packet()
 
-        def post_deadline(*_args, **_kwargs):
+        def post_deadline(command, **kwargs):
+            if "--pr-review" in command:
+                return self.submit(command, **kwargs)
             raise review_budget.ReviewLimitError("post-reservation deadline", "review_budget_exhausted")
 
         with self.call(node) as root, patch.object(structured_review.subprocess, "run", side_effect=post_deadline):

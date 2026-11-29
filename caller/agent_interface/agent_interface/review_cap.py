@@ -4,11 +4,121 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from hashlib import sha256
 from urllib.parse import quote
 
 from . import progress, review_budget, review_receipt
 from .atoms import bounded_cause
 from .process_diagnostic import diagnostic_envelope
+
+
+def _ordinary_followup_key(repository: str, number: int, actor: str, title: str, body: str,
+                           invocation: str | None = None) -> tuple[str, str]:
+    clean = body.strip()
+    content = clean + (f"\n\n<!-- poise-invocation {invocation} -->" if invocation else "")
+    expected = content + f"\n\nRelated PR: https://github.com/{repository}/pull/{number}"
+    identity = json.dumps([repository.lower(), number, actor.lower(), title, clean], ensure_ascii=False, separators=(",", ":"))
+    return sha256(identity.encode()).hexdigest(), sha256(expected.encode()).hexdigest()
+
+
+def _ordinary_followup_matches(issue: dict, *, actor: str, title: str, body_sha: str, number: int | None = None) -> bool:
+    return (isinstance(issue, dict) and type(issue.get("number")) is int and issue["number"] > 0
+            and (number is None or issue["number"] == number) and issue.get("title") == title
+            and isinstance(issue.get("body"), str) and sha256(issue["body"].encode()).hexdigest() == body_sha
+            and isinstance(issue.get("user"), dict) and str(issue["user"].get("login", "")).lower() == actor.lower())
+
+
+def ordinary_followup(pwd: str, repository: str, number: int, actor: str, title: str, body: str,
+                      packet: str, *, claim: bool = True, invocation: str | None = None,
+                      known_issue: int | None = None, current_issue: dict | None = None) -> tuple[str, dict | None]:
+    """Claim or reconcile one exact follow-up without relying on Search indexing."""
+    from . import caller_store
+    bound = review_receipt._call.get()
+    if bound is None:
+        return "unmanaged", None
+    database, call = bound
+    key, body_sha = _ordinary_followup_key(repository, number, actor, title, body, invocation)
+    source = json.loads(packet)
+    with caller_store.connect(database) as conn:
+        conn.execute("begin immediate")
+        row = conn.execute("select status,actor,repo,pr_id,artifact,behavior,expected_head,error_code from calls where id=?", (call,)).fetchone()
+        artifact = json.loads(row[4] or "{}") if row else {}
+        context = artifact.get("review_context") or {}
+        if (not row or row[0] != "running" or str(row[1]).lower() != actor.lower()
+                or str(row[2]).lower() != repository.lower() or str(row[3]) != str(number)
+                or row[5] not in {"pr_review", "pr_approve"} or row[7] is not None
+                or source.get("head_sha") != row[6] or context.get("head_sha") != row[6]
+                or str(context.get("repository", "")).lower() != repository.lower()
+                or str(context.get("pull_number")) != str(number)
+                or artifact.get("phase") not in {"reviewing", "filing_followup"}):
+            raise RuntimeError("follow-up receipt lacks its original running review")
+        conn.execute("create table if not exists ordinary_review_followups "
+                     "(effect text primary key, call_id text not null, body_sha text not null, "
+                     "issue_number integer, verified_body_sha text)")
+        prior = conn.execute("select issue_number,body_sha from ordinary_review_followups where effect=?", (key,)).fetchone()
+        if prior is None:
+            if not claim:
+                return "unseen", None
+            if artifact.get("phase") != "reviewing":
+                raise RuntimeError("follow-up claim cannot start after a write")
+            conn.execute("insert into ordinary_review_followups values (?,?,?,null,null)", (key, call, body_sha))
+            return key, None
+        body_sha = prior[1]
+    if prior[0] is None and (type(known_issue) is not int or known_issue < 1):
+        issues = json.loads(packet).get("linked_issues", [])
+        matches = [issue for issue in issues if _ordinary_followup_matches(issue, actor=actor, title=title, body_sha=body_sha)]
+        if len(matches) != 1:
+            raise review_receipt.SubmissionError("original follow-up creation is uncertain; reconcile its receipt before another write")
+        confirm_ordinary_followup(repository, number, actor, title, body, matches[0], invocation=invocation)
+        return key, matches[0]
+    issue_number = prior[0] if prior[0] is not None else known_issue
+    args = [os.getenv("GITHUB_INTERFACE_CLI", "github-interface"), "--read-issue", f"#{issue_number}",
+            "--repository", repository, "--token-user", actor]
+    try:
+        done = subprocess.run(args, cwd=pwd, text=True, capture_output=True, timeout=review_budget.timeout(60))
+        reply = json.loads(done.stdout) if done.returncode == 0 else None
+        issue = reply.get("issue") if (isinstance(reply, dict) and reply.get("action") == "read_issue"
+                                      and str(reply.get("repository", "")).lower() == repository.lower()
+                                      and reply.get("issue_number") == issue_number) else None
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        raise review_receipt.SubmissionError("cannot reconcile the original follow-up issue") from error
+    if not _ordinary_followup_matches(issue, actor=actor, title=title, body_sha=body_sha, number=issue_number):
+        reviewed = (isinstance(issue, dict) and isinstance(current_issue, dict)
+                    and issue.get("number") == current_issue.get("number") == issue_number
+                    and isinstance(issue.get("user"), dict)
+                    and str(issue["user"].get("login", "")).lower() == actor.lower()
+                    and isinstance(issue.get("body"), str)
+                    and all(current_issue.get(field) == value for field, value in issue.items()
+                            if field not in {"score", "closed_by"}))
+        if not reviewed:
+            raise review_receipt.SubmissionError("the original follow-up issue cannot be verified; do not create another")
+        with caller_store.connect(database) as conn:
+            conn.execute("update ordinary_review_followups set verified_body_sha=? where effect=? and issue_number=?",
+                         (sha256(issue["body"].encode()).hexdigest(), key, issue_number))
+    if prior[0] is None:
+        confirm_ordinary_followup(repository, number, actor, title, body, issue, invocation=invocation)
+    return key, issue
+
+
+def confirm_ordinary_followup(repository: str, number: int, actor: str, title: str, body: str, issue: dict,
+                              *, invocation: str | None = None) -> None:
+    from . import caller_store
+    bound = review_receipt._call.get()
+    if bound is None:
+        return
+    database, _call = bound
+    key, _body_sha = _ordinary_followup_key(repository, number, actor, title, body, invocation)
+    with caller_store.connect(database) as conn:
+        conn.execute("begin immediate")
+        original = conn.execute("select body_sha from ordinary_review_followups where effect=?", (key,)).fetchone()
+        if original is None or not _ordinary_followup_matches(issue, actor=actor, title=title, body_sha=original[0]):
+            raise review_receipt.SubmissionError("follow-up issue receipt does not match its original request")
+        changed = conn.execute("update ordinary_review_followups set issue_number=?,verified_body_sha=body_sha "
+                               "where effect=? and issue_number is null", (issue["number"], key)).rowcount
+        if changed != 1:
+            previous = conn.execute("select issue_number from ordinary_review_followups where effect=?", (key,)).fetchone()
+            if previous is None or previous[0] != issue["number"]:
+                raise RuntimeError("follow-up receipt lost its original claim")
 
 
 FINAL_FINDINGS_POLICY = (

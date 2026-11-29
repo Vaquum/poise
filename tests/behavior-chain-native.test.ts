@@ -250,14 +250,29 @@ print(hashlib.sha256(json.dumps(request, ensure_ascii=False, sort_keys=True, sep
   expect(mocks.runFile.mock.lastCall?.[2].expected).toBeUndefined()
 })
 
-function actionOperations(overrides: Partial<NativeChainHooks> = {}) {
-  return nativeChainOperations({ login: 'example' } as Organization, {
+function actionOperations(overrides: Partial<NativeChainHooks> = {}, organization = { login: 'example' } as Organization) {
+  return nativeChainOperations(organization, {
     roster: async () => ({ issueReviewers: [], prReviewers: [], implementer: reviewer, repairer: reviewer, approver: reviewer }),
     resolve: async () => reviewer, prepare: async () => ({}), borrow: () => () => {}, available: () => true,
     capacity: () => 3, permitted: () => true, note: () => '', severity: () => 'p2', received: () => {},
     reviews: async () => 'reviews', existing: async () => new Set(), wake: () => {}, ...overrides,
   })
 }
+
+it.each(['review-pr', 'approve-pr', 'implement-issue'] as const)(
+  'passes only review Calls the organization mirror as a change hint: %s', async behavior => {
+    vi.mocked(spawnDetached).mockClear()
+    const organization = { login: 'example', datastorePath: '/fixture/github.sqlite' } as Organization
+    const operations = actionOperations({ prepare: async () => ({ EXISTING_SETTING: 'kept' }) }, organization)
+    const invocation = { ...mergeInvocation(), behavior,
+      request: { command: 'agent-interface', cwd: '/fixture', argv: [] } } as ChainInvocation
+    expect(await operations.launch(invocation, () => {}, () => true)).toBe(true)
+    const options = vi.mocked(spawnDetached).mock.lastCall?.[2]
+    expect(options?.env?.EXISTING_SETTING).toBe('kept')
+    expect(options?.env?.AGENT_INTERFACE_REVIEW_HINT_DB)
+      .toBe(behavior === 'implement-issue' ? undefined : '/fixture/github.sqlite')
+  },
+)
 
 it.each([false, true])('returns default-database closure hints only with healthy mirror evidence: %s', async healthy => {
   vi.stubEnv('XDG_DATA_HOME', '/fixture/data')

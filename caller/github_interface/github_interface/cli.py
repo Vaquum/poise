@@ -247,6 +247,8 @@ def _arguments(behavior: str) -> argparse.ArgumentParser:
         parser = argparse.ArgumentParser(prog="github-interface --pr-review PR")
         parser.add_argument("--p", default="p2", metavar="p2")
         parser.add_argument("--manifest-only", action="store_true")
+        parser.add_argument("--provisional-packet", default=None, help=argparse.SUPPRESS)
+        parser.add_argument("--verified-issues", default=None, help=argparse.SUPPRESS)
         parser.add_argument("--since-head", default=None, metavar="SHA",
                             help="diff since this previously reviewed head instead of the merge base")
         _add_expected_head(parser)
@@ -371,6 +373,9 @@ def _arguments(behavior: str) -> argparse.ArgumentParser:
 
     if behavior == "--head-sha":
         parser = argparse.ArgumentParser(prog="github-interface --head-sha PR")
+        parser.add_argument("--review-context-hint", action="store_true", default=argparse.SUPPRESS)
+        parser.add_argument("--review-watch", action="store_true", default=argparse.SUPPRESS)
+        parser.add_argument("--etag", default=argparse.SUPPRESS)
         _add_repository(parser)
         return parser
 
