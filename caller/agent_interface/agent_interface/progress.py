@@ -4,7 +4,9 @@ from __future__ import annotations
 from contextvars import ContextVar
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
+import re
 import sqlite3
 import sys
 from threading import Event, Lock, Thread
@@ -86,6 +88,42 @@ def review_input_monitor_failure(reason: str, diagnostic: dict | None) -> None:
                                (json.dumps(parsed), current.call_id))
     except (OSError, sqlite3.Error, TypeError, ValueError) as error:
         print(f"[agent-interface] Review input monitor failure could not be recorded ({type(error).__name__}).", file=sys.stderr)
+
+
+def publication_precheck_failure(reason: str, cause: str | None = None) -> None:
+    """Retain a bounded failure even when the guard runs in a child process."""
+    if reason not in {"provisional_read_failed", "issue_hints_unavailable", "too_many_issue_hints"}:
+        raise ValueError("unknown publication precheck failure")
+    current = _current.get()
+    database = current.database if current else os.environ.get("AGENT_INTERFACE_RECEIPT_DB")
+    call_id = current.call_id if current else os.environ.get("AGENT_INTERFACE_RECEIPT_CALL")
+    if not database or not call_id:
+        print(f"[agent-interface] Publication input precheck degraded: {reason}.", file=sys.stderr)
+        return
+    if not current and not re.fullmatch(r"[a-f0-9]{32}", call_id):
+        print("[agent-interface] Publication input precheck failure has no valid Call binding.", file=sys.stderr)
+        return
+    from . import caller_store
+    from .process_diagnostic import diagnostic_envelope
+    if cause is not None and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,79}", cause):
+        raise ValueError("invalid publication precheck cause")
+    evidence = diagnostic_envelope(operation="caller.review-publication-precheck", phase="submitting",
+                                   outcome="degraded", message=f"{reason}: {cause}" if cause else reason,
+                                   event_time=stamp(), call_id=call_id)
+    try:
+        connection = caller_store.connect(database, timeout=0.1)
+        try:
+            with connection:
+                updated = connection.execute("update calls set artifact=json_set(coalesce(artifact,'{}'),"
+                                             "'$.review_publication_precheck_last_failure',json(?)) "
+                                             "where id=? and status='running' and behavior in ('pr_review','pr_approve')",
+                                             (json.dumps(evidence), call_id)).rowcount
+            if updated != 1:
+                print("[agent-interface] Publication precheck failure has no running review Call.", file=sys.stderr)
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error, TypeError, ValueError, RuntimeError) as error:
+        print(f"[agent-interface] Publication precheck failure could not be recorded ({type(error).__name__}).", file=sys.stderr)
 
 
 def review_input_monitor_recovered(reason: str) -> None:

@@ -216,16 +216,18 @@ def packet(
     provisional_packet: dict | None = None,
     force_issues: list[int] | None = None,
     verified_issues: list[dict] | None = None,
+    publication_basis: dict | None = None,
 ) -> str:
     from . import review_continuation, review_stages
-    if provisional_packet is not None and verified_issues is not None:
-        raise ValueError("cannot combine provisional and verified issue reads")
+    if sum(value is not None for value in (provisional_packet, verified_issues, publication_basis)) > 1:
+        raise ValueError("cannot combine review input modes")
     if manifest is None and review_continuation.select_automatically():
         complete = None
         try:
             ordinary = packet(pwd, pr, actor_name, head, p, since_head, reserve=reserve, manifest=False, fresh=fresh,
                               timeout_s=timeout_s, report_progress=report_progress, command_runner=command_runner,
-                              provisional_packet=provisional_packet, force_issues=force_issues, verified_issues=verified_issues)
+                              provisional_packet=provisional_packet, force_issues=force_issues, verified_issues=verified_issues,
+                              publication_basis=publication_basis)
         except AgentPreflightError as error:
             if error.code != "review_packet_too_large":
                 raise
@@ -239,7 +241,8 @@ def packet(
                 complete = value
         deferred = packet(pwd, pr, actor_name, head, p, reserve=reserve, manifest=True, fresh=fresh,
                           timeout_s=timeout_s, report_progress=report_progress, command_runner=command_runner,
-                          provisional_packet=provisional_packet, force_issues=force_issues, verified_issues=verified_issues)
+                          provisional_packet=provisional_packet, force_issues=force_issues, verified_issues=verified_issues,
+                          publication_basis=publication_basis)
         cache = review_budget.packet_cache()
         if complete is not None and cache is not None:
             key = _staged_source_key(complete)
@@ -247,7 +250,7 @@ def packet(
                 cache[key] = complete["diff"]
         return deferred
     manifest = review_continuation.enabled() if manifest is None else manifest
-    cache = None if fresh or provisional_packet is not None or verified_issues is not None else review_budget.packet_cache()
+    cache = None if fresh or provisional_packet is not None or verified_issues is not None or publication_basis is not None else review_budget.packet_cache()
     key = (pwd, pr, actor_name, head, p, since_head, manifest)
     if cache is not None and key in cache:
         return cache[key]
@@ -274,18 +277,20 @@ def packet(
         if manifest:
             args.append("--manifest-only")
         try:
-            if provisional_packet is None and verified_issues is None:
+            if provisional_packet is None and verified_issues is None and publication_basis is None:
                 done = (command_runner or subprocess.run)(args, cwd=pwd, text=True, capture_output=True, timeout=limit)
             else:
                 # Keep the retained inputs out of command arguments and remove
                 # the mode-0600 file as soon as the bounded read settles.
                 with tempfile.TemporaryDirectory(prefix="review-issue-probe-") as directory:
                     path = Path(directory) / "issues.json"
-                    value = ({"packet": provisional_packet, "force_issues": force_issues or []}
-                             if provisional_packet is not None else verified_issues)
+                    value = ({"packet": provisional_packet if provisional_packet is not None else publication_basis,
+                              "force_issues": force_issues or []}
+                             if provisional_packet is not None or publication_basis is not None else verified_issues)
                     path.write_text(json.dumps(value))
                     path.chmod(0o600)
-                    flag = "--provisional-packet" if provisional_packet is not None else "--verified-issues"
+                    flag = ("--provisional-packet" if provisional_packet is not None else
+                            "--publication-basis" if publication_basis is not None else "--verified-issues")
                     done = (command_runner or subprocess.run)([*args, flag, str(path)],
                         cwd=pwd, text=True, capture_output=True, timeout=limit)
         except (OSError, subprocess.TimeoutExpired) as error:
@@ -296,6 +301,12 @@ def packet(
                 exhausted.diagnostic = diagnostic
                 raise
             raise AgentPreflightError(str(error), diagnostic=diagnostic) from error
+        if publication_basis is not None:
+            for line in (done.stderr or "").splitlines():
+                match = re.fullmatch(r"publication_precheck_degraded: ([A-Za-z][A-Za-z0-9_]{0,79})", line)
+                if match:
+                    progress.publication_precheck_failure("provisional_read_failed", match[1])
+                    break
         if done.returncode:
             error = (done.stderr or done.stdout).strip() or f"github-interface exited {done.returncode}"
             code = ("review_packet_too_large" if error.startswith("error: review_packet_too_large:")
@@ -388,14 +399,16 @@ def analysis_policy(system: str, text: str, packet: str) -> str:
 
 
 def fresh_review_packet(pwd: str, pr: str, actor_name: str, head: str, original: str, timeout=None, command_runner=None,
-                        *, provisional=False, force_issues=None) -> str:
+                        *, provisional=False, force_issues=None, publication_precheck=False) -> str:
     previous = json.loads(original)
+    if provisional and publication_precheck:
+        raise ValueError("cannot combine provisional and publication checks")
     options = dict(fresh=True, timeout_s=timeout, report_progress=False, command_runner=command_runner)
-    if provisional:
+    if provisional or publication_precheck:
         issues = previous.get("linked_issues")
         if not isinstance(issues, list):
             raise AgentPreflightError("review input check lacks linked-issue evidence")
-        options["provisional_packet"] = previous
+        options["provisional_packet" if provisional else "publication_basis"] = previous
         options["force_issues"] = force_issues
     elif isinstance(previous.get("linked_issues"), list):
         options["verified_issues"] = previous["linked_issues"]
@@ -412,6 +425,62 @@ def fresh_review_packet(pwd: str, pr: str, actor_name: str, head: str, original:
             (repo_name(pr, pwd), int(pr_number(pr)), head):
         raise AgentPreflightError("review input check returned a different target")
     return fresh
+
+
+def publication_issue_hints(packet: dict) -> list[int] | None:
+    """Bound direct reads while preserving mirrored issue-change signals."""
+    from . import review_continuation, review_input_hint
+    issues = packet.get("linked_issues")
+    if not isinstance(issues, list):
+        return []
+    prior = {item.get("number"): item for item in issues if isinstance(item, dict) and type(item.get("number")) is int}
+    forced = set(prior) if len(prior) <= 5 else set()
+    hint = review_continuation._input_hint.get()
+    try:
+        if hint is not None:
+            forced.update(hint.changed_issue_numbers())
+        else:
+            path = os.environ.get("AGENT_INTERFACE_REVIEW_HINT_DB")
+            if path:
+                observed = review_input_hint.snapshot(Path(path), packet.get("repository", ""), packet.get("pull_number"), components=True)
+                mirrored = observed.get("issues") if isinstance(observed, dict) else None
+                if not isinstance(mirrored, dict):
+                    progress.publication_precheck_failure("issue_hints_unavailable")
+                    return None
+                for number in set(map(str, prior)) | set(mirrored):
+                    if not isinstance(number, str) or not number.isdigit() or int(number) < 1:
+                        continue
+                    entry, old = mirrored.get(number), prior.get(int(number))
+                    proof = entry.get("proof") if isinstance(entry, dict) else None
+                    if old is None or entry is None or not isinstance(proof, dict) or not proof \
+                            or any(old.get(key) != value for key, value in proof.items()):
+                        forced.add(int(number))
+    except (OSError, ValueError, TypeError, RuntimeError):
+        progress.publication_precheck_failure("issue_hints_unavailable")
+        return None
+    if len(forced) > 100:
+        progress.publication_precheck_failure("too_many_issue_hints")
+        return None
+    return sorted(forced)
+
+
+def publication_review_packet(pwd: str, pr: str, actor_name: str, head: str, original: str,
+                              *, staged: bool = False, own_followup: dict | None = None, reserve: int = 0) -> str:
+    """Use an early change hint only when later comparison cannot remove it."""
+    from . import review_continuation
+    previous = json.loads(original)
+    request = review_continuation._request.get()
+    allow_early = own_followup is None and not (request and request[1])
+    hints = publication_issue_hints(previous) if allow_early else None
+    if not staged:
+        if hints is None:
+            return fresh_review_packet(pwd, pr, actor_name, head, original)
+        return fresh_review_packet(pwd, pr, actor_name, head, original,
+                                   publication_precheck=True, force_issues=hints)
+    options = ({"publication_basis": previous, "force_issues": hints} if hints is not None
+               else {"verified_issues": previous.get("linked_issues")})
+    return packet(pwd, pr, actor_name, head, previous.get("p"), previous.get("since_head_sha"),
+                  reserve=reserve, manifest=previous.get("diff_deferred") is True, fresh=True, **options)
 
 
 def run_agent(

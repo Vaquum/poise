@@ -1,7 +1,10 @@
 from typing import Any
 
 import json
+import sys
 from pathlib import Path
+
+import httpx
 
 from github_interface.atoms.issues import issue_comments, linked_issues, provisional_linked_issues, reconcile_linked_issues
 from github_interface.atoms.pulls import (
@@ -39,24 +42,23 @@ async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
     reviews = await list_reviews(client, owner, repo, pull_number)
     prior_file = payload.get("provisional_packet")
     verified_file = payload.get("verified_issues")
-    if prior_file is not None and verified_file is not None:
-        raise ValueError("cannot combine provisional and verified issue reads")
-    if prior_file is None:
-        issues = await linked_issues(client, owner, repo, pull_number)
-        if verified_file is not None:
-            previous = json.loads(Path(verified_file).read_text())
-            issues = await reconcile_linked_issues(client, owner, repo, pull_number, previous, issues)
-    else:
+    publication_file = payload.get("publication_basis")
+    if sum(value is not None for value in (prior_file, verified_file, publication_file)) > 1:
+        raise ValueError("cannot combine review input modes")
+    previous = force = None
+    if prior_file is not None or publication_file is not None:
         # This packet is a monitoring hint only. Publication requires a new
         # packet without this option, even when this read succeeds.
-        provisional = json.loads(Path(prior_file).read_text())
+        provisional = json.loads(Path(prior_file or publication_file).read_text())
         if not isinstance(provisional, dict):
             raise ValueError("invalid provisional input")
         previous, force = provisional.get("packet"), provisional.get("force_issues")
         if (not isinstance(previous, dict) or previous.get("repository") != f"{owner}/{repo}"
                 or previous.get("pull_number") != pull_number or previous.get("head_sha") != required_head):
             raise ValueError("provisional packet differs from the review target")
-        issues = await provisional_linked_issues(client, owner, repo, pull_number, previous.get("linked_issues"), force=force)
+        if (not isinstance(force, list) or len(force) > 100
+                or any(type(value) is not int or value < 1 for value in force) or len(set(force)) != len(force)):
+            raise ValueError("invalid changed issue identities")
 
     author = str((pull.get("user") or {}).get("login") or "").lower()
     reviewer = str(payload.get("token_user") or "").lower()
@@ -75,18 +77,56 @@ async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
         **({"verification_candidates": candidates} if candidates else {}),
         "resolved_threads": [thread for thread in threads if thread["is_resolved"]],
         "change_request_reviews": _change_request_summary(reviews, required_head),
-        "linked_issues": issues,
     }
     options = {"manifest_only": True} if payload.get("manifest_only") else {}
+    if publication_file is not None:
+        prior_issues = previous.get("linked_issues")
+        if not isinstance(prior_issues, list):
+            raise ValueError("publication basis lacks linked issues")
+        early_context = {**context, "linked_issues": prior_issues}
+        retained = _retained_diff(previous, early_context, base, since, bool(options))
+        if retained is not None:
+            candidate = {**early_context, **retained}
+            if not _same_review_inputs(previous, candidate):
+                return await _finish(client, owner, repo, pull_number, required_head, base, target, candidate)
+            try:
+                issues = await provisional_linked_issues(client, owner, repo, pull_number, prior_issues, force=force)
+            except (RuntimeError, ValueError, OSError, TypeError, httpx.HTTPError) as error:
+                print(f"publication_precheck_degraded: {type(error).__name__}", file=sys.stderr)
+            else:
+                candidate = {**early_context, "linked_issues": issues, **retained}
+                if not _same_review_inputs(previous, candidate):
+                    return await _finish(client, owner, repo, pull_number, required_head, base, target, candidate)
+    if prior_file is not None:
+        issues = await provisional_linked_issues(client, owner, repo, pull_number, previous.get("linked_issues"), force=force)
+    else:
+        issues = await linked_issues(client, owner, repo, pull_number)
+        if verified_file is not None or publication_file is not None:
+            prior_issues = (json.loads(Path(verified_file).read_text()) if verified_file is not None
+                            else previous["linked_issues"])
+            issues = await reconcile_linked_issues(client, owner, repo, pull_number, prior_issues, issues)
+    context["linked_issues"] = issues
     packet_diff = _retained_diff(previous, context, base, since, bool(options)) if prior_file is not None else None
     if packet_diff is None:
         packet_diff = await review_diff(client, owner, repo, pull, context, since=since, **options)
+    return await _finish(client, owner, repo, pull_number, required_head, base, target, {**context, **packet_diff})
+
+
+async def _finish(client, owner, repo, pull_number, required_head, base, target, packet):
     latest = await get_pull(client, owner, repo, pull_number)
     latest_head = expected_head({"expected_head": (latest.get("head") or {}).get("sha")})
     latest_base = expected_head({"expected_head": (latest.get("base") or {}).get("sha")})
     if latest_head != required_head or latest_base != base:
         return {**target, "outcome": "superseded", "head_sha": latest_head}
-    return {**context, **packet_diff}
+    return packet
+
+
+def _same_review_inputs(previous: dict, current: dict) -> bool:
+    old, new = previous["pull"], current["pull"]
+    return ({key: value for key, value in previous.items() if key != "pull"}
+            == {key: value for key, value in current.items() if key != "pull"}
+            and old["base"]["sha"] == new["base"]["sha"]
+            and old.get("title") == new.get("title") and (old.get("body") or "") == (new.get("body") or ""))
 
 
 def _retained_diff(previous: dict, context: dict, base: str, since: str | None, manifest: bool) -> dict | None:
