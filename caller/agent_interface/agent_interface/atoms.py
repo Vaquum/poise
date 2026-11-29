@@ -441,8 +441,8 @@ def publication_issue_hints(packet: dict) -> list[int] | None:
             hint.changed()
             if hint.unavailable:
                 progress.publication_precheck_failure("issue_hints_unavailable")
-                return None
-            forced.update(hint.changed_issue_numbers())
+            else:
+                forced.update(hint.changed_issue_numbers())
         else:
             path = os.environ.get("AGENT_INTERFACE_REVIEW_HINT_DB")
             if path:
@@ -450,7 +450,7 @@ def publication_issue_hints(packet: dict) -> list[int] | None:
                 mirrored = observed.get("issues") if isinstance(observed, dict) else None
                 if not isinstance(mirrored, dict):
                     progress.publication_precheck_failure("issue_hints_unavailable")
-                    return None
+                    return sorted(forced)
                 for number in set(map(str, prior)) | set(mirrored):
                     if not isinstance(number, str) or not number.isdigit() or int(number) < 1:
                         continue
@@ -461,7 +461,7 @@ def publication_issue_hints(packet: dict) -> list[int] | None:
                         forced.add(int(number))
     except (OSError, ValueError, TypeError, RuntimeError):
         progress.publication_precheck_failure("issue_hints_unavailable")
-        return None
+        return sorted(forced)
     if len(forced) > 100:
         progress.publication_precheck_failure("too_many_issue_hints")
         return None
