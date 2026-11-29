@@ -53,7 +53,7 @@ elif action == "bridge-image":
 elif cmd == "inspect":
     print(s["container"], "true true alice", s["base"], "runsc", s["mount"])
 elif action == "health":
-    assert args[1] == s["container"]
+    assert args[1] in (s["container"], s.get("original_container"))
     script = "globalThis.fetch = async () => ({ok:true,json:async () => (" + json.dumps(s["health"]) + ")});\n" + args[5]
     sys.exit(subprocess.run(["node", *args[3:5], script, *args[6:]]).returncode)
 elif cmd == "run":
@@ -65,6 +65,8 @@ elif cmd == "run":
     if s.get("during_install") == "superseded":
         Path(s["pointer"]).write_text("8" * 40 + ".a1B2c3\n")
     elif s.get("during_install") == "container":
+        # The old ID still answers after the workspace name moves.
+        s["original_container"] = s["container"]
         s["container"] = "5" * 64
     elif s.get("during_install") == "hold":
         s["health"]["nativeCleanupHold"]["callId"] = "5" * 32
@@ -74,11 +76,11 @@ elif cmd == "run":
         sys.exit(1)
     file.write_text(json.dumps(s))
 elif action in ("node-deps", "python-deps"):
-    assert args[1] == s["container"]
+    assert args[1] in (s["container"], s.get("original_container"))
     if s.get("incompatible") == action:
         sys.exit(1)
 elif action == "switch":
-    assert args[1] == s["container"]
+    assert args[1] in (s["container"], s.get("original_container"))
     submitted = json.loads(args[args.index("--data-binary") + 1])
     assert submitted == {"release": s["bridge"]}
     if s.get("switch_refused"):
@@ -191,12 +193,18 @@ class BootstrapWorkspaceReleaseTest(unittest.TestCase):
         self.assertNotIn("run", self.state["calls"])
 
     def test_replaced_container_new_hold_and_superseded_rollout_fence_switch(self):
-        for change in ("container", "hold", "transition", "superseded"):
+        for change, reason in (
+                ("container", "workspace alice changed during bridge installation"),
+                ("hold", "workspace alice changed its cleanup or release state during installation"),
+                ("transition", "workspace alice changed its cleanup or release state during installation"),
+                ("superseded", "is no longer current"),
+        ):
             with self.subTest(change=change):
                 previous = self.state
                 self.state = {**previous, "calls": [], "during_install": change}
                 result = self.run_bootstrap()
                 self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
                 self.assertIn("run", self.state["calls"])
                 self.assertNotIn("switch", self.state["calls"])
                 self.state = previous
