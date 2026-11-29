@@ -20,6 +20,44 @@ REASONING_LIMIT = 64 * 1024
 MINUTE_SECONDS = 60
 REASONING_WARNING = "Provider reasoning could not be saved; activity updates continue."
 _current: ContextVar[Progress | None] = ContextVar("review_progress", default=None)
+EVIDENCE_WARNING = "Superseded review replay evidence is incomplete or unverified."
+CONTEXT_WARNING = "Review continuing with limited repository context."
+
+
+def _warning_list(current) -> list[str]:
+    if not hasattr(current, "_warnings"):
+        current._warnings = [current.state["warning"]] if current.state.get("warning") else []
+    return current._warnings
+
+
+def _render_warnings(current) -> None:
+    warnings = _warning_list(current)
+    ordered = [item for item in (EVIDENCE_WARNING, CONTEXT_WARNING) if item in warnings]
+    ordered.extend(item for item in warnings if item not in ordered)
+    selected = []
+    for message in ordered:
+        if len(" | ".join([*selected, message])) <= 160:
+            selected.append(message)
+    if len(selected) < len(ordered):
+        notice = "Additional warnings."
+        while selected and len(" | ".join([*selected, notice])) > 160:
+            selected.pop()
+        selected.append(notice)
+    current.state["warning"] = " | ".join(selected) or None
+
+
+def _add_warning(current, message: str) -> None:
+    warnings = _warning_list(current)
+    if message not in warnings:
+        warnings.append(message)
+    _render_warnings(current)
+
+
+def _remove_warning(current, message: str | None) -> None:
+    warnings = _warning_list(current)
+    if message in warnings:
+        warnings.remove(message)
+    _render_warnings(current)
 
 
 def stamp(value: float | None = None) -> str:
@@ -52,8 +90,8 @@ def warning() -> None:
     if current:
         with current.lock:
             message = "Some provider progress events could not be read."
-            if current.state["warning"] != message:
-                current.state["warning"] = message
+            if message not in _warning_list(current):
+                _add_warning(current, message)
                 current._event(message)
 
 
@@ -61,8 +99,8 @@ def review_evidence_warning() -> None:
     current = _current.get()
     if current:
         with current.lock:
-            message = "Superseded review replay evidence is incomplete or unverified."
-            current.state["warning"] = message
+            message = EVIDENCE_WARNING
+            _add_warning(current, message)
             current._event(message)
 
 
@@ -149,8 +187,9 @@ def _review_input_monitor_change(reason: str, active: bool) -> None:
         current._input_monitor_faults = faults
         message = f"Review input monitoring is degraded: {'; '.join(sorted(faults))}." if faults else None
         current._input_monitor_warning = message
-        if not current.state.get("warning") or current.state["warning"] == previous:
-            current.state["warning"] = message
+        _remove_warning(current, previous)
+        if message:
+            _add_warning(current, message)
         event = {"at": stamp(), "reason": reason, "state": "degraded" if active else "recovered"}
         history = getattr(current, "_input_monitor_history", [])
         history.append(event)
@@ -185,9 +224,9 @@ def review_context_warning(warnings: list[str]) -> None:
     from . import caller_store
     from .process_diagnostic import diagnostic_envelope
 
-    message = "Review continuing with limited repository context."
+    message = CONTEXT_WARNING
     with current.lock:
-        current.state["warning"] = message
+        _add_warning(current, message)
         current._event(warnings[-1])
     evidence = diagnostic_envelope(operation="github-interface.review-context", phase="inspection",
                                    outcome="incomplete_context", severity="warning", message=message,
@@ -198,7 +237,9 @@ def review_context_warning(warnings: list[str]) -> None:
             with connection:
                 connection.execute("""update calls set
                     artifact=json_set(coalesce(artifact, '{}'), '$.review_context_warnings', json(?)),
-                    diagnostic=case when json_extract(diagnostic, '$.severity') = 'error' then diagnostic else ? end
+                    diagnostic=case when json_extract(diagnostic, '$.severity') = 'error'
+                                    or json_extract(diagnostic, '$.operation') = 'caller.review-evidence'
+                                    then diagnostic else ? end
                     where id=? and status='running'""",
                     (json.dumps(warnings), json.dumps(evidence), current.call_id))
         finally:
@@ -321,13 +362,11 @@ class Progress:
                             temporary.write_text(self.reasoning_text, encoding="utf-8")
                             temporary.replace(self.reasoning_path)
                         except (OSError, UnicodeError):
-                            if self.state["warning"] is None:
-                                self.state["warning"] = REASONING_WARNING
+                            _add_warning(self, REASONING_WARNING)
                         else:
                             self.state["reasoning_chars"] = self.observed_reasoning_chars
                             self.state["reasoning_available"] = True
-                            if self.state["warning"] == REASONING_WARNING:
-                                self.state["warning"] = None
+                            _remove_warning(self, REASONING_WARNING)
                     snapshot = {**self.state, "heartbeat_at": stamp()}
                     encoded = json.dumps(snapshot, separators=(",", ":"))
                 from . import caller_store

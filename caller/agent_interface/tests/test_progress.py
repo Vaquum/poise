@@ -79,6 +79,35 @@ class TestProgress(TestCase):
                          ("fetch", "timed_out", 120))
         self.assertIsNone(diagnostic)
 
+    def test_evidence_and_context_warnings_survive_in_either_order(self):
+        for order in ("evidence-first", "context-first"):
+            with self.subTest(order=order):
+                with sqlite3.connect(self.database) as db:
+                    columns = {row[1] for row in db.execute("pragma table_info(calls)")}
+                    for name in ("artifact", "diagnostic", "status"):
+                        if name not in columns:
+                            db.execute(f"alter table calls add column {name} text")
+                    evidence = {"operation": "caller.review-evidence", "severity": "warning"}
+                    db.execute("update calls set status='running',artifact='{}',diagnostic=?", (json.dumps(evidence),))
+                with progress.Progress(self.database, "run") as reporter:
+                    if order == "evidence-first":
+                        progress.review_evidence_warning()
+                        progress.review_context_warning(["limited context"])
+                    else:
+                        progress.review_context_warning(["limited context"])
+                        progress.review_evidence_warning()
+                    progress.review_input_monitor_warning("a long but bounded independent monitor warning")
+                    assert progress.EVIDENCE_WARNING in reporter.state["warning"]
+                    assert progress.CONTEXT_WARNING in reporter.state["warning"]
+                    assert len(reporter.state["warning"]) <= 160
+                    progress.review_input_monitor_recovered("a long but bounded independent monitor warning")
+                    assert progress.EVIDENCE_WARNING in reporter.state["warning"]
+                    assert progress.CONTEXT_WARNING in reporter.state["warning"]
+                with sqlite3.connect(self.database) as db:
+                    artifact, diagnostic = db.execute("select artifact,diagnostic from calls where id='run'").fetchone()
+                assert json.loads(artifact)["review_context_warnings"] == ["limited context"]
+                assert json.loads(diagnostic)["operation"] == "caller.review-evidence"
+
     def test_silent_provider_has_heartbeat_but_no_invented_model_activity(self):
         with patch.object(progress, "HEARTBEAT_SECONDS", .02), progress.Progress(self.database, "run"):
             first = self.saved()["heartbeat_at"]

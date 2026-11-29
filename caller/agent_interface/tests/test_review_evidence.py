@@ -38,6 +38,39 @@ def record(conn, sequence=0, value=None, cap=None):
                                   value=value or snapshot(), capacity_bytes=cap)
 
 
+@pytest.mark.parametrize("cause,baseline_missing,expected", [
+    ("InputsChanged", False, "Review inputs changed and interrupted the provider"),
+    ("InputsChanged", True, "Superseded review replay evidence is incomplete"),
+    ("TimeoutExpired", False, "Superseded review replay evidence is incomplete"),
+])
+def test_gap_diagnostic_preserves_interrupted_stream_and_prior_error(database, cause, baseline_missing, expected):
+    from agent_interface import review_continuation
+    with sqlite3.connect(database) as conn:
+        conn.execute("insert into calls(id,status,artifact,diagnostic) values(?, 'running', '{}', ?)",
+                     (ROOT, json.dumps({"operation": "github-interface.review-context", "severity": "warning"})))
+        record(conn, 0, {"type": "basis", **snapshot()})
+        record(conn, 1, {"type": "request", "prompt": "original"})
+        record(conn, 2, {"type": "native_request", "provider": "claude", "input": "exact"})
+        record(conn, 3, {"type": "native_incomplete", "cause": cause})
+        if baseline_missing:
+            conn.execute("update review_evidence_epochs set baseline_missing=1 where root=? and epoch=0", (ROOT,))
+        review_evidence.supersede(conn, ROOT, 0, basis=BASIS, next_basis=NEXT, changed_fields=["pull.body"], now=100)
+        current = {}
+        review_continuation.record_evidence_gap(conn, ROOT, current, ROOT, 0, "incomplete")
+        diagnostic = json.loads(conn.execute("select diagnostic from calls where id=?", (ROOT,)).fetchone()[0])
+        assert diagnostic["operation"] == "caller.review-evidence" and expected in diagnostic["message"]
+        assert current["review_evidence_gap"]["coverage"] == "incomplete"
+        assert all(item["input"] is not None for item in review_evidence.read(conn, ROOT, 0)["inputs"])
+        error = {"operation": "fatal", "severity": "error"}
+        conn.execute("update calls set diagnostic=? where id=?", (json.dumps(error), ROOT))
+        review_continuation.record_evidence_gap(conn, ROOT, current, ROOT, 0, "incomplete")
+        assert json.loads(conn.execute("select diagnostic from calls where id=?", (ROOT,)).fetchone()[0]) == error
+        error["operation"] = "github-interface.review-context"
+        conn.execute("update calls set diagnostic=? where id=?", (json.dumps(error), ROOT))
+        review_continuation.record_evidence_gap(conn, ROOT, current, ROOT, 0, "incomplete")
+        assert json.loads(conn.execute("select diagnostic from calls where id=?", (ROOT,)).fetchone()[0]) == error
+
+
 @pytest.mark.parametrize("case", ["valid", "stopped", "wrong_owner", "wrong_last_call", "wrong_root",
                                   "wrong_epoch", "wrong_basis", "wrong_generation", "unchanged", "wrong_phase",
                                   "past_epoch", "missing_chain", "wrong_grant_analysis", "wrong_current_basis",
