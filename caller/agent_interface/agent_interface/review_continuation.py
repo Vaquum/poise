@@ -381,7 +381,8 @@ def record_evidence_gap(conn, call_id: str, current: dict, root: str, epoch: int
     diagnostic = diagnostic_envelope(operation="caller.review-evidence", phase="analysis", outcome="incomplete_evidence",
                                      severity="warning", message=message, call_id=call_id)
     conn.execute("update calls set diagnostic=case when diagnostic is null or "
-                 "(json_valid(diagnostic) and json_extract(diagnostic,'$.operation')='github-interface.review-context') "
+                 "(json_valid(diagnostic) and json_extract(diagnostic,'$.operation')='github-interface.review-context' "
+                 "and coalesce(json_extract(diagnostic,'$.severity'),'')<>'error') "
                  "then ? else diagnostic end where id=?",
                  (json.dumps(diagnostic), call_id))
 

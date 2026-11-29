@@ -65,6 +65,10 @@ def test_gap_diagnostic_preserves_interrupted_stream_and_prior_error(database, c
         conn.execute("update calls set diagnostic=? where id=?", (json.dumps(error), ROOT))
         review_continuation.record_evidence_gap(conn, ROOT, current, ROOT, 0, "incomplete")
         assert json.loads(conn.execute("select diagnostic from calls where id=?", (ROOT,)).fetchone()[0]) == error
+        error["operation"] = "github-interface.review-context"
+        conn.execute("update calls set diagnostic=? where id=?", (json.dumps(error), ROOT))
+        review_continuation.record_evidence_gap(conn, ROOT, current, ROOT, 0, "incomplete")
+        assert json.loads(conn.execute("select diagnostic from calls where id=?", (ROOT,)).fetchone()[0]) == error
 
 
 @pytest.mark.parametrize("case", ["valid", "stopped", "wrong_owner", "wrong_last_call", "wrong_root",
