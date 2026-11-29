@@ -1282,6 +1282,18 @@ def _analyze_once(pwd, system, text, model, behavior, pr, actor, head, seconds, 
             unit = Unit(session, identities, session.packet)
             stage_text = text.replace(packet, stage_packet, 1)
             stage_text += "\n\nCompleted unit findings (retain them):\n" + json.dumps([v["comments"] for v in completed])
+            if integration and len((system + stage_text + unit.context()).encode("utf-8")) > structured_review.MAX_GOVERNED_PROMPT_BYTES:
+                # The completed units already cover the full diff. Keep every
+                # verdict and boundary while leaving room for integration and
+                # pinned-source inspection when the full diff will not fit.
+                compact = json.loads(stage_packet)
+                compact["diff"] = ""
+                compact["review_scope"] += (
+                    " The full diff was reviewed in the completed units and is omitted here due to the prompt limit; "
+                    "inspect pinned source when the supplied unit evidence is insufficient."
+                )
+                stage_text = text.replace(packet, json.dumps(compact), 1)
+                stage_text += "\n\nCompleted unit findings (retain them):\n" + json.dumps([v["comments"] for v in completed])
             session.state["stalled"] += 1
             session.checkpoint()
 

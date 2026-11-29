@@ -762,7 +762,10 @@ conversation. If every required diff is missing, Caller records
 A scheduler retry requires the earlier Call's resource release and keeps the
 review's cumulative allowance. A required final integration unit receives every unit's
 assessment, findings and boundary evidence, and can inspect cross-file contracts
-before returning the single verdict.
+before returning the single verdict. If repeating the entire already-reviewed diff
+would exceed the prompt limit, integration omits that repetition while retaining
+the unit evidence and access to pinned-source inspection. If the required evidence
+itself exceeds the limit, the review remains held rather than dropping evidence.
 
 The Call's `artifact.review_checkpoint` retains the original root and generation
 with completed and required units, attempts, cumulative time and the last
