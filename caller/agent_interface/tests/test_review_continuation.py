@@ -2776,6 +2776,7 @@ class TestReviewContinuation(TestCase):
         def ask(*args):
             value = supplied(args[3])
             if "required_cross_unit_evidence" in value:
+                self.assertEqual(value["diff"], node["diff"])
                 cross.extend(value["required_cross_unit_evidence"])
                 boundaries = json.dumps(value["required_cross_unit_evidence"])
                 self.assertIn("def encode(value): return {'value': value}", boundaries)
@@ -2790,3 +2791,35 @@ class TestReviewContinuation(TestCase):
         self.assertGreater(len(cross), 1)
         command = self.posts[0][0]
         self.assertEqual(json.loads(command[command.index("--comments") + 1]), [finding, crossing])
+
+    def test_oversized_integration_retains_unit_evidence_and_inspection(self):
+        node = packet(40)
+        names = [entry["filename"] for entry in node["files"]]
+        node["diff"] = "\n".join(
+            f"diff --git a/{name} b/{name}\n--- /dev/null\n+++ b/{name}\n@@ -0,0 +1,200 @@\n"
+            + "\n".join(f"+line_{index} = '{'x' * 90}'" for index in range(200)) for name in names
+        )
+        seen, integrated, groups = [], [], []
+
+        def ask(*args):
+            value = supplied(args[3])
+            if "required_cross_unit_evidence" not in value:
+                groups.append(value)
+                seen.extend(entry["filename"] for entry in value["files"])
+                return verdict(args[3])
+            integrated.append(value)
+            self.assertEqual(value["diff"], "")
+            self.assertIn("omitted here due to the prompt limit", value["review_scope"])
+            self.assertEqual(len(value["required_cross_unit_evidence"]), len(groups))
+            self.assertTrue(all(item["boundary_diff"] and item["verdict"] for item in value["required_cross_unit_evidence"]))
+            if not self.inspections:
+                return verdict(args[3], requests=[{"operation": "read", "path": names[0], "query": "", "start_line": 1}])
+            self.assertIn("pinned evidence", args[3])
+            return verdict(args[3])
+
+        with patch.object(review_stages, "STAGE_MAX_DIFF_BYTES", 50_000), \
+                patch.object(structured_review, "MAX_GOVERNED_PROMPT_BYTES", 100_000), self.call(node):
+            self.run_review(node, ask)
+        self.assertEqual(set(seen), set(names))
+        self.assertEqual(len(integrated), 2)
+        self.assertEqual(len(self.posts), 1)
