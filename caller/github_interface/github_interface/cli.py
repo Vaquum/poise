@@ -67,7 +67,7 @@ behaviors:
   --comment-issue ISSUE --body BODY [--repository OWNER/REPO]
   --edit-issue-comment ISSUE --body BODY [--comment-id ID]
   --checkout-repo OWNER/REPO --path DIR
-  --checkout-review PR --path DIR --base-sha SHA --merge-base-sha SHA --expected-head SHA --token-user USER [--repository OWNER/REPO] [--diff-files-json JSON]
+  --checkout-review PR --path DIR --base-sha SHA --merge-base-sha SHA --expected-head SHA --token-user USER [--repository OWNER/REPO] [--since-head SHA] [--diff-files-json JSON]
   --review-context --requests-json JSON
 
 accounts:
@@ -474,6 +474,7 @@ def _arguments(behavior: str) -> argparse.ArgumentParser:
     if behavior == "--checkout-review":
         parser = argparse.ArgumentParser(prog="github-interface --checkout-review PR")
         parser.add_argument("--diff-files-json")
+        parser.add_argument("--since-head")
         parser.add_argument("--path", required=True)
         parser.add_argument("--base-sha", required=True)
         parser.add_argument("--merge-base-sha", required=True)

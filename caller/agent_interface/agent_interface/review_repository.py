@@ -304,6 +304,11 @@ def prepare(pwd: str, pr: str, actor: str, head: str, packet: str, *, allow_unav
         repo = atoms.repo_name(pr, pwd)
         base = atoms.expected_head(facts["pull"]["base"]["sha"])
         merge_base = atoms.expected_head(facts["merge_base_sha"])
+        since = facts.get("since_head_sha")
+        if since is not None:
+            since = atoms.expected_head(since)
+            if since != merge_base or facts.get("diff_deferred"):
+                raise ValueError("incremental checkout differs from the pinned review diff")
         if facts["repository"] != repo or facts["head_sha"] != head:
             raise ValueError("PR packet target differs from review target")
     except (ValueError, KeyError, TypeError) as error:
@@ -318,6 +323,8 @@ def prepare(pwd: str, pr: str, actor: str, head: str, packet: str, *, allow_unav
                  "--base-sha", base, "--merge-base-sha", merge_base, "--token-user", actor]
             if facts.get("diff_deferred"):
                 command.extend(["--diff-files-json", json.dumps([entry["filename"] for entry in facts["files"]])])
+            if since is not None:
+                command.extend(["--since-head", since])
             done = subprocess.run(
                 command,
                 cwd=pwd, text=True, capture_output=True, timeout=limit,
@@ -336,8 +343,11 @@ def prepare(pwd: str, pr: str, actor: str, head: str, packet: str, *, allow_unav
                 raise ValueError("checkout receipt differs from the pinned PR packet")
             if info.get("outcome") == "superseded":
                 raise ReviewSuperseded(info.get("head_sha"))
-            if info.get("head_sha") != head or info.get("merge_base_sha") != merge_base:
+            if (info.get("head_sha") != head or
+                    (info.get("diff_base_sha") if since is not None else info.get("merge_base_sha")) != merge_base):
                 raise ValueError("checkout receipt differs from the pinned PR packet")
+            if since is not None:
+                atoms.expected_head(info.get("merge_base_sha"))
         except (atoms.AgentPreflightError, OSError, ValueError, subprocess.TimeoutExpired) as error:
             message = (f"pinned checkout timed out after {limit:g} seconds"
                        if isinstance(error, subprocess.TimeoutExpired) else atoms.bounded_cause(str(error)))
