@@ -1097,6 +1097,41 @@ applying Compose, starting a workspace or requesting a switch. It requires no
 current `deploy/.env`: the original target and inventory come from the record.
 Running workspaces must report that exact active SHA; stopped workspaces must
 use the original image ID, even if another build has retagged `latest`.
+
+### Bootstrap a replacement blocked by an old release
+
+If the gateway reports an unclassified native cleanup hold and the target
+needs a new runtime base, an older workspace may need a compatibility release
+before it can report the evidence for normal replacement. Prepare that release
+from the current base's source with the required workspace fix, build it with
+the normal runtime build and verify its runtime smoke tests. Use a distinct
+commit and image ID. The bridge's `poise.base` label must come from its build.
+For example, in that clean checkout on the deployment host:
+
+```bash
+bash -c '. deploy/lib.sh; build_runtime_image poise-runtime-bridge:local "$(source_sha)"'
+deploy/runtime/test/smoke.sh contract poise-runtime-bridge:local
+deploy/runtime/test/smoke.sh offline poise-runtime-bridge:local
+bridge_image=$(docker image inspect --format '{{.Id}}' poise-runtime-bridge:local)
+```
+
+From the deployment checkout, after the apply or verifier releases its lock:
+
+```bash
+deploy/bootstrap-workspace-release.sh ROLLOUT WORKSPACE "$bridge_image"
+deploy/verify.sh ROLLOUT
+```
+
+The bootstrap checks the applied rollout, original workspace and
+bridge's base, installs without activating, then tests the installed
+dependencies inside the running container before asking for the usual
+in-place switch. The switch preserves the supervisor and its witnesses.
+After the bridge classifies the hold, the gateway still requires a fresh
+cooperative drain and replacement on the target base. The original Call
+records and reservations stay held until positive reclamation proof exists.
+Only verification of the target release completes the rollout. If the bridge
+fails to start, the normal supervisor fallback applies. Fix the bridge and
+build a distinct release before retrying.
 Timeout, missing workspaces and unreadable health remain `pending`, and the
 command exits nonzero. Invoke it again later to observe activation. A different
 `desiredRelease` alone never establishes failure or supersession.
