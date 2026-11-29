@@ -31,6 +31,81 @@ INSPECTION_PACKET = json.dumps({**json.loads(PACKET), "pull_number": 12, "covera
 
 
 class TestRepositoryLifecycle(TestCase):
+    def test_invalid_inspection_requests_do_not_discard_independent_safe_reads(self):
+        from github_interface.atoms import review_checkout
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / ".git").mkdir()
+            (root / "consumer.py").write_text("old_contract()\n")
+            (root / ".git" / "caller-review.json").write_text(json.dumps({"head_sha": HEAD, "files": ["consumer.py"]}))
+            class Repository:
+                def __init__(self): self.calls = []
+                def inspect(self, requests, *, timeout_s):
+                    self.calls.append(requests)
+                    try:
+                        return review_checkout.inspect(root, requests)
+                    except ValueError as error:
+                        raise atoms.AgentPreflightError(f"error: {error}", "review_contract_violation") from error
+            valid = {"operation": "read", "path": "consumer.py", "start_line": 1}
+            empty_search = {"operation": "search", "path": ".", "query": "", "start_line": 1}
+            unsafe = {"operation": "read", "path": "../secret", "query": "", "start_line": 1}
+            search = {"operation": "search", "path": ".", "query": "old_contract", "start_line": 1}
+            repo, warnings = Repository(), []
+            result = rr.inspect_context(repo, [valid, empty_search, unsafe, search], warnings, expected_head=HEAD)
+            self.assertEqual(len(repo.calls), 5)
+            self.assertEqual([item["request"] for item in result["results"]], [valid, empty_search, unsafe, search])
+            self.assertEqual(result["results"][0]["lines"], [{"line": 1, "text": "old_contract()"}])
+            self.assertIn("search requires", result["results"][1]["error"])
+            self.assertIn("inside the repository", result["results"][2]["error"])
+            self.assertEqual(result["results"][3]["matches"][0]["path"], "consumer.py")
+            self.assertEqual(len(warnings), 2)
+            warnings.clear()
+            result = rr.inspect_context(repo, [valid, valid, empty_search], warnings, expected_head=HEAD)
+            self.assertIn("duplicate results", result["results"][0]["error"])
+            self.assertIn("duplicate results", result["results"][1]["error"])
+
+    def test_contract_retry_preserves_head_and_shared_response_limit(self):
+        valid = {"operation": "read", "path": "consumer.py", "query": "", "start_line": 1}
+        other = {**valid, "path": "other.py"}
+        wrong_head = {**valid, "path": "wrong.py"}
+        class Repository:
+            def inspect(self, requests, *, timeout_s):
+                if len(requests) > 1:
+                    raise atoms.AgentPreflightError("invalid batch", "review_contract_violation")
+                request = requests[0]
+                return {"action": "review_context", "head_sha": BASE if request == wrong_head else HEAD,
+                        "results": [{"request": request, "lines": [{"line": 1, "text": "x" * 40000}],
+                                     "truncated": False, "next_line": None}]}
+        warnings = []
+        result = rr.inspect_context(Repository(), [valid, other, wrong_head], warnings, expected_head=HEAD)
+        self.assertEqual(len(result["results"][0]["lines"][0]["text"]), 40000)
+        self.assertIn("64 KiB", result["results"][1]["error"])
+        self.assertIn("did not match", result["results"][2]["error"])
+        self.assertEqual(len(warnings), 2)
+
+    def test_only_contract_errors_trigger_bounded_single_request_retries(self):
+        class Repository:
+            def __init__(self, error): self.error, self.calls = error, 0
+            def inspect(self, requests, *, timeout_s):
+                self.calls += 1
+                raise self.error
+        for error in (atoms.AgentPreflightError("network failure"), subprocess.TimeoutExpired("lookup", 1)):
+            with self.subTest(error=error):
+                repo = Repository(error)
+                result = rr.inspect_context(repo, [REQUEST, {**REQUEST, "path": "other.py"}], [], expected_head=HEAD)
+                self.assertEqual(repo.calls, 1)
+                self.assertTrue(all("error" in item for item in result["results"]))
+        oversized = {**REQUEST, "query": "x" * (61 * 1024)}
+        repo = Repository(atoms.AgentPreflightError("invalid batch", "review_contract_violation"))
+        rr.inspect_context(repo, [REQUEST, oversized], [], expected_head=HEAD)
+        self.assertEqual(repo.calls, 1)
+        repo = Repository(atoms.AgentPreflightError("invalid batch", "review_contract_violation"))
+        with patch.object(rr, "monotonic", side_effect=[0, 2, 2]):
+            result = rr.inspect_context(repo, [REQUEST, {**REQUEST, "path": "other.py"}], [],
+                                        expected_head=HEAD, timeout_s=1)
+        self.assertEqual(repo.calls, 1)
+        self.assertTrue(all("timed out" in item["error"] for item in result["results"]))
+
     def test_packet_drift_crosses_cli_and_settles_without_provider_or_publication(self):
         saved = json.loads((Path(__file__).resolve().parents[3]
                             / "tests/fixtures/review-checkout-superseded.json").read_text())

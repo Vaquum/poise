@@ -28,6 +28,21 @@ def tree(root, sha):
 
 
 class TestPinnedCheckout(TestCase):
+    def test_read_and_list_may_omit_unused_query_without_changing_attribution(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / ".git").mkdir()
+            (root / "file.py").write_text("contract()\n")
+            (root / ".git" / "caller-review.json").write_text(json.dumps({"head_sha": "a" * 40, "files": ["file.py"]}))
+            requests = [{"operation": "read", "path": "file.py", "start_line": 1},
+                        {"operation": "list", "path": ".", "start_line": 1}]
+            response = rc.inspect(root, requests)
+            self.assertEqual([item["request"] for item in response["results"]], requests)
+            self.assertEqual(response["results"][0]["lines"], [{"line": 1, "text": "contract()"}])
+            self.assertEqual(response["results"][1]["paths"], ["file.py"])
+            with self.assertRaisesRegex(ValueError, "invalid repository inspection request"):
+                rc.inspect(root, [{"operation": "search", "path": ".", "start_line": 1}])
+
     def test_deferred_diff_pages_cover_large_source_and_removed_files_within_response_bound(self):
         from agent_interface.review_repository import Repository
 
