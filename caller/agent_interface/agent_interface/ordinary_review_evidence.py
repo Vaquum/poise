@@ -110,10 +110,10 @@ class OrdinaryEvidence:
                     raise RuntimeError("ordinary evidence lost its Call")
                 artifact = json.loads(row[0] or "{}")
                 record_evidence_gap(conn, self.call, artifact, self.root, 0, "incomplete",
-                                    message="Published review replay evidence could not be retained.")
+                                    message="Review replay evidence could not be retained.")
                 conn.execute("update calls set artifact=? where id=?", (json.dumps(artifact), self.call))
         except Exception as error:
-            print(f"[agent-interface] Published review evidence gap could not be recorded ({type(error).__name__}).",
+            print(f"[agent-interface] Review evidence gap could not be recorded ({type(error).__name__}).",
                   file=sys.stderr)
         progress.review_evidence_warning()
 

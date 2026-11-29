@@ -623,6 +623,17 @@ class TestGovernedClaudeContinuation(TestCase):
         self.assertEqual(len(self.launches), 1)
         self.assertEqual(self.posts, [])
 
+    def test_provider_failure_keeps_its_type_when_evidence_storage_fails(self):
+        from agent_interface.ordinary_review_evidence import OrdinaryEvidence
+        self.node = packet(1)
+        self.reply = lambda _prompt: review_budget.ReviewLimitError("original provider failure", "review_recovery_failed")
+        with patch.object(OrdinaryEvidence, "finish", side_effect=review_evidence.CapacityError("storage full")):
+            row, _ = self.execute(units=6)
+        self.assertEqual((row["status"], row["error_code"]), ("failed", "review_recovery_failed"))
+        self.assertIn("original provider failure", row["error"])
+        self.assertEqual(json.loads(row["artifact"])["review_evidence_gap"]["coverage"], "incomplete")
+        self.assertEqual(self.posts, [])
+
     def test_interrupted_small_review_exposes_its_missing_native_stream(self):
         self.node = packet(1)
         def fail(_prompt):

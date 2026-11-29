@@ -2555,6 +2555,65 @@ class TestReviewContinuation(TestCase):
             self.assertIn(f"<!-- poise-invocation {root} -->", created[0]["body"])
             self.assertTrue(self.posts[-1][1].endswith(f"<!-- poise-invocation {root} -->"))
 
+    def test_edited_capped_followup_recovers_checkpoint_receipt_before_claim_confirmation(self):
+        from agent_interface import review_cap
+        node = packet()
+        finding = {"path": "src/f000.py", "line": 2, "side": "RIGHT", "body": "[p1] Optional caller uses the wrong contract."}
+        created, approvals = [], []
+        def post(command, **kwargs):
+            if "--pr-review" in command:
+                return self.submit(command, **kwargs)
+            if "--read-issue" in command:
+                return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(
+                    {"action": "read_issue", "repository": "o/r", "issue_number": 18, "issue": created[0]}))
+            if "--create-pr-linked-issue" in command:
+                issue = {"number": 18, "html_url": "https://github.com/o/r/issues/18", "user": {"login": "reviewer"},
+                         "title": command[command.index("--title") + 1],
+                         "body": command[command.index("--body") + 1].strip() + "\n\nRelated PR: https://github.com/o/r/pull/12"}
+                created.append(issue)
+                return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({"action": "created_pr_linked_issue", "issue": issue}))
+            approvals.append(command)
+            return self.submit(command, **kwargs)
+
+        cap = {"behavior": "pr_approve", "capped": True, "review_round": 5, "review_cap": 5}
+        checked = []
+        def interrupted(repository, number, actor, title, body, original, *, invocation):
+            edited = {**original, "body": original["body"] + "\n\nAdditional reviewed context."}
+            created[0] = edited
+            current = json.dumps({**node, "linked_issues": [edited]})
+            matching = review_cap.find_capped_issue(current, str(number), HEAD, [finding])
+            self.assertEqual(matching, edited)
+            # A direct read that differs from the reviewed packet cannot be adopted.
+            with self.assertRaises(review_receipt.SubmissionError):
+                review_cap.ordinary_followup(self.directory.name, repository, number, actor, title, body, current,
+                    claim=False, invocation=invocation, known_issue=18, current_issue={**edited, "body": "changed again"})
+            # A different issue number cannot be inferred from the checkpoint.
+            with self.assertRaises(review_receipt.SubmissionError):
+                review_cap.ordinary_followup(self.directory.name, repository, number, actor, title, body, current,
+                    claim=False, invocation=invocation, known_issue=19, current_issue=edited)
+            with sqlite3.connect(api.DB) as conn:
+                original_artifact = conn.execute("select artifact from calls where id=?", (invocation,)).fetchone()[0]
+                conn.execute("update calls set artifact=json_set(artifact,'$.review_progress.finalization.followup.receipt_sha','wrong') where id=?", (invocation,))
+            try:
+                with self.assertRaisesRegex(review_receipt.SubmissionError, "original checkpoint receipt"):
+                    review_cap.ordinary_followup(self.directory.name, repository, number, actor, title, body, current,
+                        claim=False, invocation=invocation, known_issue=18, current_issue=matching)
+            finally:
+                with sqlite3.connect(api.DB) as conn:
+                    conn.execute("update calls set artifact=? where id=?", (original_artifact, invocation))
+            _, adopted = review_cap.ordinary_followup(self.directory.name, repository, number, actor, title, body, current,
+                claim=False, invocation=invocation, known_issue=18, current_issue=matching)
+            self.assertEqual(adopted, edited)
+            checked.append(True)
+
+        with self.call(node, policy="edited-receipt", slot="edited-receipt", behavior="pr_approve"), \
+                patch.object(structured_review.subprocess, "run", side_effect=post), \
+                patch.object(review_cap, "confirm_ordinary_followup", side_effect=interrupted):
+            self.run_review(node, lambda *args: verdict(args[3], [finding]), **cap)
+        self.assertEqual(checked, [True])
+        self.assertEqual(len(created), 1)
+        self.assertEqual(len(approvals), 1)
+
     def test_final_pr_round_files_nonbreaking_findings_even_when_a_break_remains(self):
         node = packet()
         next_step = {"path": "src/f000.py", "line": 2, "side": "RIGHT", "body": "[p1] Optional consumer ignores a status."}

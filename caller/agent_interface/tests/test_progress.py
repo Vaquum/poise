@@ -62,6 +62,23 @@ class TestProgress(TestCase):
             self.assertEqual(json.loads(artifact)["review_input_monitor"]["history"][-1]["state"], "recovered")
             self.assertEqual(json.loads(diagnostic)["operation"], "other")
 
+    def test_input_monitor_retains_typed_failure_after_recovery(self):
+        from agent_interface.process_diagnostic import diagnostic_envelope
+        with sqlite3.connect(self.database) as db:
+            for column in ("artifact text", "diagnostic text", "status text"):
+                db.execute(f"alter table calls add column {column}")
+            db.execute("update calls set status='running'")
+        failure = diagnostic_envelope(operation="fetch", phase="git", outcome="timed_out", timeout_seconds=120)
+        with progress.Progress(self.database, "run"):
+            progress.review_input_monitor_failure("GitHub input check unavailable", failure)
+            progress.review_input_monitor_recovered("GitHub input check unavailable")
+        with sqlite3.connect(self.database) as db:
+            artifact, diagnostic = db.execute("select artifact,diagnostic from calls where id='run'").fetchone()
+        evidence = json.loads(artifact)["review_input_monitor_last_failure"]
+        self.assertEqual((evidence["operation"], evidence["outcome"], evidence["timeout_seconds"]),
+                         ("fetch", "timed_out", 120))
+        self.assertIsNone(diagnostic)
+
     def test_silent_provider_has_heartbeat_but_no_invented_model_activity(self):
         with patch.object(progress, "HEARTBEAT_SECONDS", .02), progress.Progress(self.database, "run"):
             first = self.saved()["heartbeat_at"]

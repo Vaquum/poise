@@ -539,10 +539,9 @@ def run_agent(
             if evidence is not None:
                 try:
                     evidence.finish(cause=type(error).__name__)
-                except Exception:
-                    if review_receipt.get() is None:
-                        raise
+                except Exception as evidence_error:
                     evidence.flag_incomplete()
+                    raise error from evidence_error
             raise
         if evidence is not None:
             try:

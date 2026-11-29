@@ -1330,7 +1330,10 @@ def analyze(pwd, system, text, model, behavior, pr, actor, head, seconds, reposi
             moved = analysis_basis(value, "") != analysis_basis(current, "")
             progress.review_input_monitor_recovered("GitHub input check unavailable")
             return fresh if moved else None
-        except (AgentPreflightError, ReviewSuperseded, review_budget.ReviewLimitError, ValueError, OSError, KeyError, TypeError, AttributeError):
+        except AgentPreflightError as error:
+            progress.review_input_monitor_failure("GitHub input check unavailable", error.diagnostic)
+            return None
+        except (ReviewSuperseded, review_budget.ReviewLimitError, ValueError, OSError, KeyError, TypeError, AttributeError):
             progress.review_input_monitor_warning("GitHub input check unavailable")
             return None
     with ExitStack() as checkouts:

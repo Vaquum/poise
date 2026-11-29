@@ -55,7 +55,7 @@ def ordinary_followup(pwd: str, repository: str, number: int, actor: str, title:
         conn.execute("create table if not exists ordinary_review_followups "
                      "(effect text primary key, call_id text not null, body_sha text not null, "
                      "issue_number integer, verified_body_sha text)")
-        prior = conn.execute("select issue_number,body_sha from ordinary_review_followups where effect=?", (key,)).fetchone()
+        prior = conn.execute("select issue_number,body_sha,call_id from ordinary_review_followups where effect=?", (key,)).fetchone()
         if prior is None:
             if not claim:
                 return "unseen", None
@@ -84,6 +84,7 @@ def ordinary_followup(pwd: str, repository: str, number: int, actor: str, title:
         raise review_receipt.SubmissionError("cannot reconcile the original follow-up issue") from error
     if not _ordinary_followup_matches(issue, actor=actor, title=title, body_sha=body_sha, number=issue_number):
         reviewed = (isinstance(issue, dict) and isinstance(current_issue, dict)
+                    and current_issue in source.get("linked_issues", [])
                     and issue.get("number") == current_issue.get("number") == issue_number
                     and isinstance(issue.get("user"), dict)
                     and str(issue["user"].get("login", "")).lower() == actor.lower()
@@ -93,8 +94,38 @@ def ordinary_followup(pwd: str, repository: str, number: int, actor: str, title:
         if not reviewed:
             raise review_receipt.SubmissionError("the original follow-up issue cannot be verified; do not create another")
         with caller_store.connect(database) as conn:
-            conn.execute("update ordinary_review_followups set verified_body_sha=? where effect=? and issue_number=?",
-                         (sha256(issue["body"].encode()).hexdigest(), key, issue_number))
+            conn.execute("begin immediate")
+            if prior[0] is None:
+                # An edited receipt can be adopted only when the owned staged
+                # checkpoint proves this exact issue was originally created.
+                from . import review_continuation
+                try:
+                    latest = conn.execute("select status,artifact,error_code,expected_head from calls where id=?", (call,)).fetchone()
+                    if not latest or latest[0] != "running" or latest[2] is not None or latest[3] != source.get("head_sha"):
+                        raise RuntimeError("review is no longer current")
+                    current = json.loads(latest[1] or "{}")
+                    link = current.get("review_resume") or {}
+                    review_continuation.authority(conn, call, current)
+                    root = json.loads(conn.execute("select artifact from calls where id=?", (link["root_call"],)).fetchone()[0])
+                    finalization = root["review_progress"]["finalization"]
+                    saved = finalization["followup"]
+                    valid = (finalization["call"] == invocation == prior[2]
+                             and saved["issue"]["number"] == issue_number
+                             and saved["receipt_sha"] == body_sha
+                             and saved["title"] == title and saved["actor"].lower() == actor.lower())
+                except (KeyError, TypeError, ValueError, RuntimeError):
+                    valid = False
+                if not valid:
+                    raise review_receipt.SubmissionError("edited follow-up lacks its original checkpoint receipt")
+                changed = conn.execute("update ordinary_review_followups set issue_number=?,verified_body_sha=? "
+                                       "where effect=? and issue_number is null and body_sha=? and call_id=?",
+                                       (issue_number, sha256(issue["body"].encode()).hexdigest(), key, body_sha, prior[2])).rowcount
+                if changed != 1:
+                    raise review_receipt.SubmissionError("follow-up receipt lost its original claim")
+            else:
+                conn.execute("update ordinary_review_followups set verified_body_sha=? where effect=? and issue_number=?",
+                             (sha256(issue["body"].encode()).hexdigest(), key, issue_number))
+        return key, issue
     if prior[0] is None:
         confirm_ordinary_followup(repository, number, actor, title, body, issue, invocation=invocation)
     return key, issue

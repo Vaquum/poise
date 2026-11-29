@@ -10,6 +10,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 from time import monotonic
 import threading
@@ -68,7 +69,13 @@ def _git(cwd: str, env: dict[str, str], *args: str, limit: int = MAX_DIFF_BYTES,
         def expire() -> None:
             if process.poll() is None:
                 timed_out.set()
-                stop()
+                try:
+                    if probe_group:
+                        diagnostic = failure(cwd, env, args, started, capture, process=process,
+                                             timed_out=True, timeout=timeout).diagnostic
+                        print("caller_diagnostic: " + json.dumps(diagnostic), file=sys.stderr, flush=True)
+                finally:
+                    stop()
 
         reader = threading.Thread(target=capture.drain, args=(process.stderr,), daemon=True)
         reader.start()

@@ -68,6 +68,26 @@ def review_input_monitor_warning(reason: str) -> None:
     _review_input_monitor_change(reason, True)
 
 
+def review_input_monitor_failure(reason: str, diagnostic: dict | None) -> None:
+    """Retain the last bounded process failure even after monitoring recovers."""
+    review_input_monitor_warning(reason)
+    current = _current.get()
+    if not current or not isinstance(diagnostic, dict):
+        return
+    from . import caller_store
+    from .process_diagnostic import diagnostic_from_stderr
+    try:
+        parsed = diagnostic_from_stderr("caller_diagnostic: " + json.dumps(diagnostic), "review_input_monitor")
+        if parsed is None:
+            return
+        with caller_store.connect(current.database, timeout=0.1) as connection:
+            connection.execute("update calls set artifact=json_set(coalesce(artifact,'{}'),"
+                               "'$.review_input_monitor_last_failure',json(?)) where id=? and status='running'",
+                               (json.dumps(parsed), current.call_id))
+    except (OSError, sqlite3.Error, TypeError, ValueError) as error:
+        print(f"[agent-interface] Review input monitor failure could not be recorded ({type(error).__name__}).", file=sys.stderr)
+
+
 def review_input_monitor_recovered(reason: str) -> None:
     _review_input_monitor_change(reason, False)
 
