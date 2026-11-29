@@ -503,7 +503,10 @@ def run_agent(
             def probe(timeout, command_runner):
                 try:
                     previous = json.loads(packet)
-                    fresh = fresh_review_packet(pwd, pr, actor_name, head, packet, timeout, command_runner)
+                    hint = review_continuation._input_hint.get()
+                    fresh = fresh_review_packet(pwd, pr, actor_name, head, packet, timeout, command_runner,
+                                                provisional=True,
+                                                force_issues=hint.changed_issue_numbers() if hint else [])
                     moved = review_continuation.analysis_basis(json.loads(fresh), "") != review_continuation.analysis_basis(previous, "")
                     progress.review_input_monitor_recovered("GitHub input check unavailable")
                     if moved:

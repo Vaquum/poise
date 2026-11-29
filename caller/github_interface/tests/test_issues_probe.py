@@ -53,13 +53,14 @@ class ProbeClient:
 class TestProvisionalLinkedIssues(IsolatedAsyncioTestCase):
     async def test_54_changes_preserve_unrelated_search_quota(self):
         client = ProbeClient()
-        client.issues[1] = {"number": 1, "updated_at": "2026-11-29T05:00:00Z", "body": "original", "score": 1.0}
+        client.issues[1] = {"number": 1, "updated_at": "2026-11-29T05:00:00Z",
+                            "body": "https://github.com/o/r/pull/1 original", "score": 1.0}
         previous = [dict(client.issues[1])]
         for change in range(54):
             client.issues[1] = {"number": 1, "updated_at": f"2026-11-29T05:00:{change + 1:02d}Z",
-                                "body": str(change), "closed_by": None}
+                                "body": f"https://github.com/o/r/pull/1 {change}", "closed_by": None}
             previous = await provisional_linked_issues(client, "o", "r", 1, previous)
-            self.assertEqual(previous[0]["body"], str(change))
+            self.assertEqual(previous[0]["body"], f"https://github.com/o/r/pull/1 {change}")
             if change % 9 == 8:
                 await linked_issues(client, "o", "r", 1)
         self.assertEqual((client.graphql_requests, client.issue_reads, client.search_requests), (54, 54, 6))
@@ -73,11 +74,11 @@ class TestProvisionalLinkedIssues(IsolatedAsyncioTestCase):
 
     async def test_added_removed_and_inconsistent_issues(self):
         client = ProbeClient()
-        client.issues[2] = {"number": 2, "updated_at": "now", "body": "new", "closed_by": None}
+        client.issues[2] = {"number": 2, "updated_at": "now", "body": "new https://github.com/o/r/pull/1", "closed_by": None}
         client.extra_issues[1] = {"number": 1, "updated_at": "now", "body": "removed"}
         previous = [{"number": 1, "updated_at": "old", "body": "removed"}]
         self.assertEqual(await provisional_linked_issues(client, "o", "r", 1, previous),
-                         [{"number": 2, "updated_at": "now", "body": "new"}])
+                         [{"number": 2, "updated_at": "now", "body": "new https://github.com/o/r/pull/1"}])
         client.invalid_nodes = [{"__typename": "PullRequest", "number": 2, "updatedAt": "now"}]
         with self.assertRaises(ValueError):
             await provisional_linked_issues(client, "o", "r", 1, previous)
@@ -149,6 +150,13 @@ class TestProvisionalLinkedIssues(IsolatedAsyncioTestCase):
                     "body": "old https://github.com/o/r/pull/1"}
         client.issues[1] = {**previous, "body": "link removed"}
         self.assertEqual(await provisional_linked_issues(client, "o", "r", 1, [previous], force=[1]), [])
+
+    async def test_unforced_stale_search_entries_do_not_add_or_keep_unlinked_issues(self):
+        client = ProbeClient()
+        client.issues[1] = {"number": 1, "updated_at": "new", "body": "link removed"}
+        client.issues[2] = {"number": 2, "updated_at": "new", "body": "unrelated"}
+        previous = [{"number": 1, "updated_at": "old", "body": "https://github.com/o/r/pull/1"}]
+        self.assertEqual(await provisional_linked_issues(client, "o", "r", 1, previous), [])
 
     async def test_review_packet_monitor_preserves_search_quota_and_pinned_source(self):
         from github_interface.behaviors import pr_review

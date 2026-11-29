@@ -768,6 +768,94 @@ class TestGovernedClaudeContinuation(TestCase):
             self.assertEqual(sum(item["state"] == "superseded" for item in history["items"]), 54)
             self.assertTrue(all(item["inputs"][0]["available"] for item in history["items"]))
 
+    def test_ordinary_live_probes_restart_54_times_without_search_requests(self):
+        self.node = packet(1)
+        self.node["linked_issues"] = [{"number": 7, "updated_at": "same", "body": "https://github.com/o/r/pull/12"}]
+        observed = []
+        hint = SimpleNamespace(changed_issue_numbers=lambda: [7], acknowledge_reflected=lambda *_: True)
+        def monitor(command, **kwargs):
+            flag = "--provisional-packet" if "--provisional-packet" in command else "search"
+            observed.append(flag)
+            if flag == "--provisional-packet":
+                value = json.loads(Path(command[command.index(flag) + 1]).read_text())
+                self.assertEqual(value["force_issues"], [7])
+            return self.github(command, **kwargs)
+        def review(_prompt):
+            if len(self.launches) > 54:
+                review_receipt.complete_response(ASSESSMENT, HEAD)
+                done = self.github(["github-interface", "--reviewed-clean", "#12", "--repository", "o/r"])
+                review_receipt.record(done.stdout)
+            return "Review attempt finished."
+        self.reply = review
+        class Watch:
+            def __init__(watch):
+                watch.gate_path = str(self.root / f"gate-{uuid4().hex}")
+                Path(watch.gate_path).touch()
+                watch.receipt_path = str(self.root / "receipt")
+            def __enter__(watch): return watch
+            def __exit__(watch, *_args): pass
+            def prepare_submission_input(watch, *_args, **_kwargs): pass
+            def set_input_probe(watch, probe, **_kwargs): watch.probe = probe
+            def run(watch, command, **kwargs):
+                done = self.launch(command, **kwargs)
+                if len(self.launches) <= 54:
+                    change = len(self.launches)
+                    variant = change % 5
+                    if variant == 0:
+                        self.node = {**self.node, "pull": {**self.node["pull"], "title": f"title {change}"}}
+                    elif variant == 1:
+                        self.node = {**self.node, "pull": {**self.node["pull"], "body": f"body {change}"}}
+                    elif variant == 2:
+                        self.node = {**self.node, "author_pr_comments": [{"id": change, "body": f"comment {change}"}]}
+                    elif variant == 3:
+                        self.node = {**self.node, "linked_issues": [{"number": 7, "updated_at": "same",
+                            "body": f"https://github.com/o/r/pull/12 issue {change}"}]}
+                    else:
+                        self.node = {**self.node, "review_threads": [{"root_comment_id": change, "body": f"thread {change}"}]}
+                    token = continuation._input_hint.set(hint)
+                    try:
+                        fresh = watch.probe(10, monitor)
+                    finally:
+                        continuation._input_hint.reset(token)
+                    self.assertIsNotNone(fresh)
+                    Path(watch.gate_path).write_text("cancelled\n")
+                    raise continuation.InputsChanged(fresh, gate_revoked=True, stdout=done.stdout)
+                return done
+        with patch.object(review_watch, "ReviewWatch", side_effect=lambda *_: Watch()):
+            row, result = self.execute(units=6)
+        self.assertEqual((row["status"], row["action"]), ("completed", "reviewed_clean"), result)
+        self.assertEqual((len(self.launches), len(self.posts)), (55, 1))
+        self.assertEqual(observed, ["--provisional-packet"] * 54)
+
+    def test_ordinary_unchanged_live_probe_does_not_restart(self):
+        self.node = packet(1)
+        observed = []
+        def monitor(command, **kwargs):
+            self.assertIn("--provisional-packet", command)
+            value = json.loads(Path(command[command.index("--provisional-packet") + 1]).read_text())
+            observed.append(value["force_issues"])
+            return self.github(command, **kwargs)
+        def review(_prompt):
+            review_receipt.complete_response(ASSESSMENT, HEAD)
+            done = self.github(["github-interface", "--reviewed-clean", "#12", "--repository", "o/r"])
+            review_receipt.record(done.stdout)
+            return "Completed the ordinary governed review."
+        self.reply = review
+        class Watch:
+            gate_path = str(self.root / "gate")
+            receipt_path = str(self.root / "receipt")
+            def __enter__(watch): return watch
+            def __exit__(watch, *_args): pass
+            def prepare_submission_input(watch, *_args, **_kwargs): pass
+            def set_input_probe(watch, probe, **_kwargs): watch.probe = probe
+            def run(watch, command, **kwargs):
+                self.assertIsNone(watch.probe(10, monitor))
+                return self.launch(command, **kwargs)
+        with patch.object(review_watch, "ReviewWatch", return_value=Watch()):
+            row, result = self.execute(units=6)
+        self.assertEqual((row["status"], row["action"]), ("completed", "reviewed_clean"), result)
+        self.assertEqual((observed, len(self.launches), len(self.posts)), ([[]], 1, 1))
+
     def test_small_review_interrupts_a_live_provider_and_retains_its_partial_stream(self):
         self.node = packet(1)
         marker, posts, launches = self.root / "first-start", self.root / "fake-post", self.root / "launches"
