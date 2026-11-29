@@ -37,7 +37,7 @@ def _render_warnings(current) -> None:
         if len(" | ".join([*selected, message])) <= 160:
             selected.append(message)
     if len(selected) < len(ordered):
-        notice = "Additional warnings recorded."
+        notice = "Additional warnings."
         while selected and len(" | ".join([*selected, notice])) > 160:
             selected.pop()
         selected.append(notice)
