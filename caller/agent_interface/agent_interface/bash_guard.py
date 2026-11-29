@@ -55,9 +55,7 @@ def guard_submission_inputs(gate, path: str | None) -> bool:
     original = json.dumps(packet, ensure_ascii=False, separators=(",", ":"))
     # The owning review supervisor already enforces the real remaining
     # deadline. Do not impose a second short checkout/packet deadline here.
-    hints = atoms.publication_issue_hints(packet)
-    fresh = atoms.fresh_review_packet(basis["pwd"], basis["pr"], basis["actor"], basis["head"], original,
-                                      publication_precheck=hints is not None, force_issues=hints)
+    fresh = atoms.publication_review_packet(basis["pwd"], basis["pr"], basis["actor"], basis["head"], original)
     if review_continuation.analysis_basis(json.loads(fresh), "") == review_continuation.analysis_basis(packet, ""):
         return True
     # The lock stays held throughout the check, marker and cancellation, so

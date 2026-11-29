@@ -41,7 +41,8 @@ def test_publication_guard_fences_54_changed_inputs_using_the_integrated_check(t
     calls = []
     def fresh(*_args, **kwargs):
         calls.append((kwargs.get("publication_precheck"), kwargs.get("force_issues")))
-        return json.dumps({**packet, "pull": {**packet["pull"], "body": f"change {len(calls)}"}})
+        return json.dumps({**packet, "pull": {**packet["pull"], "body": f"change {len(calls)}"},
+                           "_caller_publication_precheck": True})
     with patch.dict(os.environ, {"AGENT_INTERFACE_REVIEW_INPUT_GUARD": "1"}), \
             patch.object(atoms, "fresh_review_packet", side_effect=fresh):
         for index in range(54):

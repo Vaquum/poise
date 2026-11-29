@@ -11,7 +11,7 @@ from contextlib import ExitStack, nullcontext, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import agent_interface as api
@@ -19,7 +19,7 @@ from agent_interface import atoms, bash_guard, issue_review, pr_approve, pr_revi
     review_continuation as continuation, review_evidence, review_receipt, review_repository, review_watch, structured_review
 from agent_interface.model_catalog import CATALOG
 from review_submission_fixture import submission_args
-from test_review_continuation import ASSESSMENT, HEAD, packet, supplied, verdict
+from test_review_continuation import ASSESSMENT, HEAD, packet, supplied, verdict, verified_packet_fixture
 
 MODEL = CATALOG.resolve("opus-5-high")
 REAL_WATCH = review_watch.ReviewWatch
@@ -93,6 +93,8 @@ class TestGovernedClaudeContinuation(TestCase):
             node = self.node
             if "--manifest-only" in command:
                 node = {**node, "diff": "", "diff_deferred": True, "coverage": "incomplete"}
+            if "--publication-basis" in command:
+                node = {**node, "_caller_publication_precheck": False}
             return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(node))
         if flag == "--review-activity-since":
             return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({"reviewer_latest_complete_commit": HEAD}))
@@ -137,7 +139,10 @@ class TestGovernedClaudeContinuation(TestCase):
 
     def execute(self, behavior="pr_review", resume=None, *, capped=False, cleanup=True, units=1):
         output = io.StringIO()
-        with redirect_stdout(output):
+        mock_packet = atoms.packet
+        packet_fixture = patch.object(atoms, "packet", side_effect=verified_packet_fixture(mock_packet)) \
+            if isinstance(mock_packet, Mock) else nullcontext()
+        with redirect_stdout(output), packet_fixture:
             try:
                 api.run_governed_behavior(pr_review if behavior == "pr_review" else pr_approve, behavior,
                     "https://github.com/o/r/pull/12", "reviewer", HEAD, "poise:behavior-chain", uuid4().hex,

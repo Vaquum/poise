@@ -470,21 +470,47 @@ def publication_issue_hints(packet: dict) -> list[int] | None:
 
 def publication_review_packet(pwd: str, pr: str, actor_name: str, head: str, original: str,
                               *, staged: bool = False, own_followup: dict | None = None, reserve: int = 0) -> str:
-    """Use an early change hint only when later comparison cannot remove it."""
+    """Only return an early packet when the publication comparison rejects it."""
     from . import review_continuation
     previous = json.loads(original)
-    request = review_continuation._request.get()
-    allow_early = own_followup is None and not (request and request[1])
-    hints = publication_issue_hints(previous) if allow_early else None
-    if not staged:
-        if hints is None:
-            return fresh_review_packet(pwd, pr, actor_name, head, original)
-        return fresh_review_packet(pwd, pr, actor_name, head, original,
-                                   publication_precheck=True, force_issues=hints)
-    options = ({"publication_basis": previous, "force_issues": hints} if hints is not None
-               else {"verified_issues": previous.get("linked_issues")})
-    return packet(pwd, pr, actor_name, head, previous.get("p"), previous.get("since_head_sha"),
-                  reserve=reserve, manifest=previous.get("diff_deferred") is True, fresh=True, **options)
+    hints = publication_issue_hints(previous)
+    def fetch(early: bool) -> str:
+        if not staged:
+            return (fresh_review_packet(pwd, pr, actor_name, head, original,
+                                        publication_precheck=True, force_issues=hints)
+                    if early else fresh_review_packet(pwd, pr, actor_name, head, original))
+        options = ({"publication_basis": previous, "force_issues": hints} if early
+                   else {"verified_issues": previous.get("linked_issues")})
+        return packet(pwd, pr, actor_name, head, previous.get("p"), previous.get("since_head_sha"),
+                      reserve=reserve, manifest=previous.get("diff_deferred") is True, fresh=True, **options)
+    def verified() -> str:
+        result = fetch(False)
+        if "_caller_publication_precheck" in json.loads(result):
+            raise AgentPreflightError("independent publication check remained provisional")
+        return result
+    early = hints is not None
+    fresh = fetch(early)
+    value = json.loads(fresh)
+    missing = object()
+    marker = value.pop("_caller_publication_precheck", missing)
+    if not early:
+        if marker is not missing:
+            raise AgentPreflightError("invalid publication precheck marker")
+        return fresh
+    if marker is missing:
+        # An older github-interface does not distinguish early candidates
+        # from complete verification. Never treat its response as authority.
+        return verified()
+    if type(marker) is not bool:
+        raise AgentPreflightError("invalid publication precheck marker")
+    candidate = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    if not marker:
+        return candidate
+    from .structured_review import _without_own_followup
+    checked = _without_own_followup(candidate, original, own_followup)
+    if review_continuation.analysis_basis(checked, "") == review_continuation.analysis_basis(previous, ""):
+        return verified()
+    return candidate
 
 
 def run_agent(

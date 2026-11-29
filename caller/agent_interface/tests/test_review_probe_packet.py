@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 from subprocess import CompletedProcess
 import sqlite3
+import pytest
 
 from agent_interface import atoms
 
@@ -77,25 +78,121 @@ def test_excess_issue_hints_skip_precheck_and_leave_evidence(monkeypatch):
     assert failures == ["too_many_issue_hints"]
 
 
-def test_publication_check_keeps_full_verification_for_own_followup_and_resume(monkeypatch):
-    from agent_interface import review_continuation
+def test_own_followup_only_uses_full_verification_after_normalization(monkeypatch):
     head = "a" * 40
     packet = {"repository": "o/r", "pull_number": 1, "head_sha": head, "linked_issues": [],
-              "diff_deferred": True}
+              "pull": {"title": "title", "body": "body", "base": {"sha": "b" * 40}}}
+    followup = {"number": 4, "body": "our follow-up"}
+    candidate = {**packet, "linked_issues": [followup], "_caller_publication_precheck": True}
     calls = []
-    monkeypatch.setattr(atoms, "fresh_review_packet", lambda *args, **kwargs: calls.append(kwargs) or "fresh")
-    monkeypatch.setattr(atoms, "packet", lambda *args, **kwargs: calls.append(kwargs) or "fresh")
-    original = json.dumps(packet)
-    atoms.publication_review_packet("/tmp", "https://github.com/o/r/pull/1", "reviewer", head,
-                                    original, own_followup={"number": 4})
-    assert calls.pop() == {}
-    atoms.publication_review_packet("/tmp", "https://github.com/o/r/pull/1", "reviewer", head,
-                                    original, staged=True, own_followup={"number": 4})
-    options = calls.pop()
-    assert options["verified_issues"] == [] and "publication_basis" not in options
-    token = review_continuation._request.set(("slot", "previous-call", None))
+    def fresh(*_args, **kwargs):
+        calls.append(kwargs)
+        return json.dumps(candidate if kwargs.get("publication_precheck") else {**packet, "linked_issues": [followup]})
+    monkeypatch.setattr(atoms, "fresh_review_packet", fresh)
+    result = atoms.publication_review_packet("/tmp", "https://github.com/o/r/pull/1", "reviewer", head,
+                                             json.dumps(packet), own_followup=followup)
+    assert json.loads(result)["linked_issues"] == [followup]
+    assert calls == [{"publication_precheck": True, "force_issues": []}, {}]
+
+
+def test_resumed_followup_only_uses_full_verification_after_normalization(tmp_path, monkeypatch):
+    from agent_interface import review_continuation, review_receipt
+    head, root = "a" * 40, "c" * 32
+    packet = {"repository": "o/r", "pull_number": 1, "head_sha": head, "linked_issues": [],
+              "pull": {"title": "title", "body": "body", "base": {"sha": "b" * 40}}}
+    issue = {"number": 4, "body": "our follow-up", "title": "title", "user": {"login": "reviewer"}}
+    effect = {"body_sha": review_continuation.digest(issue["body"]), "title": "title", "actor": "reviewer"}
+    database = tmp_path / "calls.sqlite"
+    with sqlite3.connect(database) as conn:
+        conn.execute("create table calls(id text, artifact text)")
+        conn.execute("insert into calls values(?,?)", (root, json.dumps({"review_progress": {"finalization": {"followup": effect}}})))
+    candidate = {**packet, "linked_issues": [issue], "_caller_publication_precheck": True}
+    calls = []
+    def fresh(*_args, **kwargs):
+        calls.append(kwargs)
+        return json.dumps(candidate if kwargs.get("publication_precheck") else {**packet, "linked_issues": [issue]})
+    monkeypatch.setattr(atoms, "fresh_review_packet", fresh)
+    request = review_continuation._request.set(("slot", root + ":1", None))
+    binding = review_receipt._call.set((database, "d" * 32))
     try:
-        atoms.publication_review_packet("/tmp", "https://github.com/o/r/pull/1", "reviewer", head, original)
-        assert calls.pop() == {}
+        result = atoms.publication_review_packet("/tmp", "https://github.com/o/r/pull/1", "reviewer", head, json.dumps(packet))
     finally:
-        review_continuation._request.reset(token)
+        review_continuation._request.reset(request)
+        review_receipt._call.reset(binding)
+    assert json.loads(result)["linked_issues"] == [issue]
+    assert calls == [{"publication_precheck": True, "force_issues": []}, {}]
+
+
+@pytest.mark.parametrize("mode", ["resumed", "own_followup"])
+@pytest.mark.parametrize("staged", [False, True])
+def test_54_normalized_changes_return_early_without_search(tmp_path, monkeypatch, mode, staged):
+    from agent_interface import review_continuation, review_receipt
+    head, root = "a" * 40, "c" * 32
+    original = {"repository": "o/r", "pull_number": 1, "head_sha": head, "linked_issues": [],
+                "pull": {"title": "title", "body": "body", "base": {"sha": "b" * 40}}}
+    issue = {"number": 4, "body": "our follow-up", "title": "title", "user": {"login": "reviewer"}}
+    database = tmp_path / "calls.sqlite"
+    with sqlite3.connect(database) as conn:
+        conn.execute("create table calls(id text, artifact text)")
+        effect = {"body_sha": review_continuation.digest(issue["body"]), "title": "title", "actor": "reviewer"}
+        conn.execute("insert into calls values(?,?)", (root, json.dumps({"review_progress": {"finalization": {"followup": effect}}})))
+    counts = {"early": 0, "full": 0}
+    def fetch(*_args, **kwargs):
+        early = kwargs.get("publication_precheck") or kwargs.get("publication_basis") is not None
+        counts["early" if early else "full"] += 1
+        candidate = {**original, "linked_issues": [issue],
+                     "pull": {**original["pull"], "body": f"new evidence {counts['early']}"},
+                     "_caller_publication_precheck": True}
+        return json.dumps(candidate)
+    monkeypatch.setattr(atoms, "fresh_review_packet", fetch)
+    monkeypatch.setattr(atoms, "packet", fetch)
+    request = review_continuation._request.set(("slot", root + ":1", None) if mode == "resumed" else None)
+    binding = review_receipt._call.set((database, "d" * 32))
+    try:
+        for index in range(54):
+            result = json.loads(atoms.publication_review_packet("/tmp", "https://github.com/o/r/pull/1",
+                "reviewer", head, json.dumps(original), staged=staged, own_followup=issue if mode == "own_followup" else None))
+            assert result["pull"]["body"] == f"new evidence {index + 1}"
+            assert "_caller_publication_precheck" not in result
+    finally:
+        review_continuation._request.reset(request)
+        review_receipt._call.reset(binding)
+    assert counts == {"early": 54, "full": 0}
+
+
+def test_markerless_old_backend_requires_independent_verification(monkeypatch):
+    head = "a" * 40
+    packet = {"repository": "o/r", "pull_number": 1, "head_sha": head, "linked_issues": [],
+              "pull": {"title": "title", "body": "body", "base": {"sha": "b" * 40}}}
+    calls = []
+    def fetch(*_args, **kwargs):
+        calls.append(kwargs)
+        return json.dumps({**packet, "pull": {**packet["pull"], "body": "unverified"}} if kwargs else packet)
+    monkeypatch.setattr(atoms, "fresh_review_packet", fetch)
+    assert json.loads(atoms.publication_review_packet("/tmp", "https://github.com/o/r/pull/1", "reviewer",
+                                                       head, json.dumps(packet))) == packet
+    assert calls == [{"publication_precheck": True, "force_issues": []}, {}]
+
+
+def test_verified_marker_does_not_duplicate_full_verification(monkeypatch):
+    head = "a" * 40
+    packet = {"repository": "o/r", "pull_number": 1, "head_sha": head, "linked_issues": [],
+              "pull": {"title": "title", "body": "body", "base": {"sha": "b" * 40}}}
+    calls = []
+    def fetch(*_args, **kwargs):
+        calls.append(kwargs)
+        return json.dumps({**packet, "_caller_publication_precheck": False})
+    monkeypatch.setattr(atoms, "fresh_review_packet", fetch)
+    assert json.loads(atoms.publication_review_packet("/tmp", "https://github.com/o/r/pull/1", "reviewer",
+                                                       head, json.dumps(packet))) == packet
+    assert calls == [{"publication_precheck": True, "force_issues": []}]
+
+
+def test_independent_check_cannot_return_a_provisional_packet(monkeypatch):
+    head = "a" * 40
+    packet = {"repository": "o/r", "pull_number": 1, "head_sha": head, "linked_issues": [],
+              "pull": {"title": "title", "body": "body", "base": {"sha": "b" * 40}}}
+    monkeypatch.setattr(atoms, "fresh_review_packet", lambda *_args, **_kwargs:
+                        json.dumps({**packet, "_caller_publication_precheck": True}))
+    with pytest.raises(atoms.AgentPreflightError, match="remained provisional"):
+        atoms.publication_review_packet("/tmp", "https://github.com/o/r/pull/1", "reviewer", head, json.dumps(packet))
