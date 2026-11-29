@@ -112,7 +112,7 @@ async def provisional_linked_issues(
         current = {key: value for key, value in current.items() if key != "closed_by"}
         if cached is not None and "score" in cached:
             current["score"] = cached["score"]
-        if number not in forced or link.search(current.get("body") or ""):
+        if link.search(current.get("body") or ""):
             items[number] = current
     if count > len(nodes) and set(old) != seen:
         # The two search APIs can rank a truncated result differently. Never
@@ -156,6 +156,8 @@ async def reconcile_linked_issues(client: GitHubClient, owner: str, repo: str, p
             raise ValueError("invalid previously reviewed issue")
         number = prior["number"]
         found = seen.get(number)
+        if found is None and number in (verified or set()):
+            continue  # The direct probe already proved that the link is gone.
         if found is not None and (found == prior or number in (verified or set())):
             continue
         direct = await read_issue(client, owner, repo, number)
