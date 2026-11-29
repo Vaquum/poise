@@ -438,6 +438,10 @@ def publication_issue_hints(packet: dict) -> list[int] | None:
     hint = review_continuation._input_hint.get()
     try:
         if hint is not None:
+            hint.changed()
+            if hint.unavailable:
+                progress.publication_precheck_failure("issue_hints_unavailable")
+                return None
             forced.update(hint.changed_issue_numbers())
         else:
             path = os.environ.get("AGENT_INTERFACE_REVIEW_HINT_DB")

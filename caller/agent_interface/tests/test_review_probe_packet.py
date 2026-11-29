@@ -65,6 +65,7 @@ def test_excess_issue_hints_skip_precheck_and_leave_evidence(monkeypatch):
     from agent_interface import progress, review_continuation
     from unittest.mock import Mock
     hint = Mock()
+    hint.unavailable = False
     hint.changed_issue_numbers.return_value = list(range(1, 102))
     token = review_continuation._input_hint.set(hint)
     failures = []
