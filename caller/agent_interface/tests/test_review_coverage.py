@@ -84,9 +84,13 @@ class TestReviewCoverage(TestCase):
         if argv[1] == "--review-activity-since":
             return SimpleNamespace(returncode=0, stdout=json.dumps(self.activity()), stderr="")
         if argv[1] == "--create-pr-linked-issue":
-            self.followups.append(argv[argv.index("--body") + 1])
+            body = argv[argv.index("--body") + 1]
+            title = argv[argv.index("--title") + 1]
+            self.followups.append(body)
             return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({
-                "action": "created_pr_linked_issue", "issue": {"number": 13, "html_url": "https://github.com/o/r/issues/13"}}))
+                "action": "created_pr_linked_issue", "issue": {"number": 13, "html_url": "https://github.com/o/r/issues/13",
+                    "title": title, "body": body.strip() + "\n\nRelated PR: https://github.com/o/r/pull/12",
+                    "user": {"login": "reviewer"}}}))
         module = {"--request-changes": request_changes, "--reviewed-clean": reviewed_clean, "--approve-pr": approve_pr}[argv[1]]
         payload = {"repository": "o/r", "pr": "12", "expected_head": self.head, "token_user": "reviewer",
                    "assessment": json.loads(argv[argv.index("--assessment-json") + 1])}
