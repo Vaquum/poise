@@ -365,10 +365,24 @@ def record_evidence_gap(conn, call_id: str, current: dict, root: str, epoch: int
                         message: str = "Superseded review replay evidence is incomplete or unverified.") -> None:
     if coverage == "native_stream_recorded":
         return
+    if coverage == "incomplete":
+        baseline = conn.execute("select baseline_missing from review_evidence_epochs where root=? and epoch=?",
+                                (root, epoch)).fetchone()
+        row = conn.execute("select sequence from review_evidence_inputs where root=? and epoch=? "
+                           "order by sequence desc limit 1", (root, epoch)).fetchone()
+        if row is not None and baseline is not None and baseline[0] == 0:
+            try:
+                event = review_evidence.read_item(conn, root, epoch, sequence=row[0])
+            except (ValueError, RuntimeError, TypeError):
+                event = None
+            if isinstance(event, dict) and event.get("type") == "native_incomplete" and event.get("cause") == "InputsChanged":
+                message = "Review inputs changed and interrupted the provider; the recorded provider stream is incomplete."
     current["review_evidence_gap"] = {"root_call": root, "epoch": epoch, "coverage": coverage}
     diagnostic = diagnostic_envelope(operation="caller.review-evidence", phase="analysis", outcome="incomplete_evidence",
                                      severity="warning", message=message, call_id=call_id)
-    conn.execute("update calls set diagnostic=case when diagnostic is null then ? else diagnostic end where id=?",
+    conn.execute("update calls set diagnostic=case when diagnostic is null or "
+                 "(json_valid(diagnostic) and json_extract(diagnostic,'$.operation')='github-interface.review-context') "
+                 "then ? else diagnostic end where id=?",
                  (json.dumps(diagnostic), call_id))
 
 
