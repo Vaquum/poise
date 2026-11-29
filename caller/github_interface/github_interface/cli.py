@@ -249,6 +249,7 @@ def _arguments(behavior: str) -> argparse.ArgumentParser:
         parser.add_argument("--manifest-only", action="store_true")
         parser.add_argument("--provisional-packet", default=None, help=argparse.SUPPRESS)
         parser.add_argument("--verified-issues", default=None, help=argparse.SUPPRESS)
+        parser.add_argument("--publication-basis", default=None, help=argparse.SUPPRESS)
         parser.add_argument("--since-head", default=None, metavar="SHA",
                             help="diff since this previously reviewed head instead of the merge base")
         _add_expected_head(parser)

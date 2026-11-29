@@ -901,10 +901,8 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                             previous = checkpoint.live_packet
                             current = json.loads(previous)
                             try:
-                                fresh = atoms.packet(pwd, pr, actor_name, head, current.get("p"), current.get("since_head_sha"),
-                                                     reserve=VERIFICATION_RESERVE_SECONDS,
-                                                     manifest=current.get("diff_deferred") is True, fresh=True,
-                                                     verified_issues=current.get("linked_issues"))
+                                fresh = atoms.publication_review_packet(pwd, pr, actor_name, head, previous, staged=True,
+                                                                       reserve=VERIFICATION_RESERVE_SECONDS)
                             except (review_budget.ReviewLimitError, AgentPreflightError, OSError, ValueError):
                                 raise error
                             if review_continuation.analysis_basis(_without_own_followup(fresh, previous, None), "") != \
@@ -915,7 +913,7 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                                 raise PostGuardMoved(checkpoint, error, fresh, force_checkout=False) from error
                         elif ordinary_evidence is not None:
                             try:
-                                fresh = atoms.fresh_review_packet(pwd, pr, actor_name, head, packet)
+                                fresh = atoms.publication_review_packet(pwd, pr, actor_name, head, packet)
                             except (review_budget.ReviewLimitError, AgentPreflightError, OSError, ValueError):
                                 raise error
                             if review_continuation.analysis_basis(json.loads(fresh), "") != \
@@ -935,7 +933,7 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                     checkpoint.retain_finalization(verdict, head, "ready")
                 if ordinary_evidence is not None and (capped or inspection_finished):
                     from .review_gate import cancel_for_restart
-                    fresh = atoms.fresh_review_packet(pwd, pr, actor_name, head, packet)
+                    fresh = atoms.publication_review_packet(pwd, pr, actor_name, head, packet)
                     if review_continuation.analysis_basis(json.loads(fresh), "") != \
                             review_continuation.analysis_basis(json.loads(packet), ""):
                         if review_continuation.ordinary_restart_allowed(atoms.repo_name(pr, pwd), atoms.pr_number(pr),
@@ -954,10 +952,8 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                             with submission_gate(watch.gate_path) as gate:
                                 previous = checkpoint.live_packet
                                 current = json.loads(previous)
-                                fresh = atoms.packet(pwd, pr, actor_name, head, current.get("p"), current.get("since_head_sha"),
-                                                     reserve=VERIFICATION_RESERVE_SECONDS,
-                                                     manifest=current.get("diff_deferred") is True, fresh=True,
-                                                     verified_issues=current.get("linked_issues"))
+                                fresh = atoms.publication_review_packet(pwd, pr, actor_name, head, previous, staged=True,
+                                                                       reserve=VERIFICATION_RESERVE_SECONDS)
                                 if review_continuation.analysis_basis(_without_own_followup(fresh, previous, None), "") != \
                                         review_continuation.analysis_basis(current, ""):
                                     gate.cancel()
@@ -1041,10 +1037,8 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                     with submission_gate(watch.gate_path) as gate:
                         previous = checkpoint.live_packet
                         current = json.loads(previous)
-                        fresh = atoms.packet(pwd, pr, actor_name, head, current.get("p"), current.get("since_head_sha"),
-                                             reserve=VERIFICATION_RESERVE_SECONDS,
-                                             manifest=current.get("diff_deferred") is True, fresh=True,
-                                             verified_issues=current.get("linked_issues"))
+                        fresh = atoms.publication_review_packet(pwd, pr, actor_name, head, previous, staged=True,
+                                                               own_followup=own_followup, reserve=VERIFICATION_RESERVE_SECONDS)
                         if review_continuation.analysis_basis(_without_own_followup(fresh, previous, own_followup), "") != \
                                 review_continuation.analysis_basis(current, ""):
                             gate.cancel()
@@ -1085,7 +1079,7 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                 if ordinary_evidence is not None:
                     from .review_gate import submission_gate
                     with submission_gate(watch.gate_path) as gate:
-                        fresh = atoms.fresh_review_packet(pwd, pr, actor_name, head, packet)
+                        fresh = atoms.publication_review_packet(pwd, pr, actor_name, head, packet, own_followup=own_followup)
                         checked = _without_own_followup(fresh, packet, own_followup)
                         if review_continuation.analysis_basis(checked, "") != \
                                 review_continuation.analysis_basis(json.loads(packet), ""):

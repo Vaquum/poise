@@ -92,6 +92,93 @@ class TestReviewSummaries(IsolatedAsyncioTestCase):
             pr_review.linked_issues.assert_awaited_once()
             reconcile.assert_awaited_once_with(self.client, "o", "r", 1, prior, [])
 
+    async def test_publication_basis_detects_54_changes_without_search_or_diff_rebuild(self):
+        original = await self.packet()
+        pr_review.linked_issues.reset_mock()
+        changed = {**original["pull"], "title": "changed"}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(pr_review, "get_pull", AsyncMock(return_value=changed)), \
+                patch.object(pr_review, "review_diff", AsyncMock()) as rebuild:
+            path = Path(directory) / "basis.json"
+            path.write_text(json.dumps({"packet": original, "force_issues": []}))
+            for _ in range(54):
+                current = await pr_review.run(self.client, {"repository": "o/r", "pr": 1, "expected_head": HEAD,
+                                                             "publication_basis": str(path)})
+                self.assertEqual(current["pull"]["title"], "changed")
+            pr_review.linked_issues.assert_not_awaited()
+            rebuild.assert_not_awaited()
+
+    async def test_publication_basis_unchanged_still_requires_full_search_and_diff(self):
+        original = await self.packet()
+        pr_review.linked_issues.reset_mock()
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(pr_review, "provisional_linked_issues", AsyncMock(return_value=[])) as provisional:
+            path = Path(directory) / "basis.json"
+            path.write_text(json.dumps({"packet": original, "force_issues": []}))
+            current = await pr_review.run(self.client, {"repository": "o/r", "pr": 1, "expected_head": HEAD,
+                                                         "publication_basis": str(path)})
+            self.assertEqual(current, original)
+            provisional.assert_awaited_once()
+            pr_review.linked_issues.assert_awaited_once()
+
+    async def test_publication_precheck_failure_falls_back_to_full_verification(self):
+        import io
+        from contextlib import redirect_stderr
+        original = await self.packet()
+        pr_review.linked_issues.reset_mock()
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(pr_review, "provisional_linked_issues", AsyncMock(side_effect=RuntimeError("private"))):
+            path = Path(directory) / "basis.json"
+            path.write_text(json.dumps({"packet": original, "force_issues": []}))
+            error = io.StringIO()
+            with redirect_stderr(error):
+                current = await pr_review.run(self.client, {"repository": "o/r", "pr": 1, "expected_head": HEAD,
+                                                             "publication_basis": str(path)})
+            self.assertEqual(current, original)
+            self.assertEqual(error.getvalue(), "publication_precheck_degraded: RuntimeError\n")
+            pr_review.linked_issues.assert_awaited_once()
+
+    async def test_publication_precheck_and_full_verification_failure_propagates(self):
+        original = await self.packet()
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(pr_review, "provisional_linked_issues", AsyncMock(side_effect=RuntimeError("unavailable"))), \
+                patch.object(pr_review, "linked_issues", AsyncMock(side_effect=RuntimeError("full check failed"))):
+            path = Path(directory) / "basis.json"
+            path.write_text(json.dumps({"packet": original, "force_issues": []}))
+            with self.assertRaisesRegex(RuntimeError, "full check failed"):
+                await pr_review.run(self.client, {"repository": "o/r", "pr": 1, "expected_head": HEAD,
+                                                   "publication_basis": str(path)})
+
+    async def test_publication_precheck_rechecks_head_before_returning_changed_packet(self):
+        original = await self.packet()
+        changed = {**original["pull"], "title": "changed"}
+        latest = {**changed, "head": {"sha": "c" * 40}}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(pr_review, "get_pull", AsyncMock(side_effect=[changed, latest])):
+            path = Path(directory) / "basis.json"
+            path.write_text(json.dumps({"packet": original, "force_issues": []}))
+            current = await pr_review.run(self.client, {"repository": "o/r", "pr": 1, "expected_head": HEAD,
+                                                         "publication_basis": str(path)})
+            self.assertEqual(current["outcome"], "superseded")
+            self.assertEqual(current["head_sha"], "c" * 40)
+
+    async def test_publication_basis_changed_issue_is_not_published_without_reanalysis(self):
+        original = await self.packet()
+        original["linked_issues"] = [{"number": 3, "updated_at": "same", "body": "old"}]
+        pr_review.linked_issues.reset_mock()
+        changed = [{"number": 3, "updated_at": "same", "body": "new"}]
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(pr_review, "provisional_linked_issues", AsyncMock(return_value=changed)) as provisional, \
+                patch.object(pr_review, "review_diff", AsyncMock()) as rebuild:
+            path = Path(directory) / "basis.json"
+            path.write_text(json.dumps({"packet": original, "force_issues": [3]}))
+            current = await pr_review.run(self.client, {"repository": "o/r", "pr": 1, "expected_head": HEAD,
+                                                         "publication_basis": str(path)})
+            self.assertEqual(current["linked_issues"], changed)
+            provisional.assert_awaited_once_with(self.client, "o", "r", 1, original["linked_issues"], force=[3])
+            pr_review.linked_issues.assert_not_awaited()
+            rebuild.assert_not_awaited()
+
     async def test_only_latest_effective_current_head_substantive_requests_are_retained(self):
         current = review()
         cases = [

@@ -79,6 +79,37 @@ def test_issue_change_signal_identifies_each_changed_issue(tmp_path):
     assert hint.changed_issue_numbers() == []
 
 
+def test_publication_hints_find_same_timestamp_and_unindexed_links(tmp_path):
+    from agent_interface import atoms
+    path = tmp_path / "mirror.sqlite"
+    mirror(path)
+    packet = {"repository": "o/r", "pull_number": 12,
+              "linked_issues": [{"number": 20, "body": "old"}]}
+    with sqlite3.connect(path) as conn:
+        conn.execute("update items set raw_json=? where item_id=2", (json.dumps({"body": "changed"}),))
+        conn.execute("update items set body='https://github.com/o/r/pull/12', raw_json=? where item_id=3",
+                     (json.dumps({"number": 21, "body": "new"}),))
+    with patch.dict(os.environ, {"AGENT_INTERFACE_REVIEW_HINT_DB": str(path)}):
+        assert atoms.publication_issue_hints(packet) == [20, 21]
+
+
+def test_publication_hints_refresh_the_in_process_mirror_before_comparison(tmp_path):
+    from agent_interface import atoms, review_continuation
+    path = tmp_path / "mirror.sqlite"
+    mirror(path)
+    hint = review_input_hint.MirrorHint(path, "o/r", 12)
+    token = review_continuation._input_hint.set(hint)
+    try:
+        with sqlite3.connect(path) as conn:
+            conn.execute("update items set body='https://github.com/o/r/pull/12', raw_json=? where item_id=3",
+                         (json.dumps({"number": 21, "body": "new"}),))
+        assert atoms.publication_issue_hints({"repository": "o/r", "pull_number": 12,
+                                              "linked_issues": [{"number": 20, "body": "old"}]}) == [20, 21]
+    finally:
+        review_continuation._input_hint.reset(token)
+        hint.close()
+
+
 def test_hint_stays_pending_until_an_authoritative_check_succeeds(tmp_path):
     path = tmp_path / "mirror.sqlite"
     mirror(path)

@@ -51,6 +51,99 @@ class ProbeClient:
 
 
 class TestProvisionalLinkedIssues(IsolatedAsyncioTestCase):
+    async def test_unchanged_publication_checks_leave_modeled_shared_capacity(self):
+        from github_interface.behaviors import pr_review
+        head, base = "a" * 40, "b" * 40
+        client = ProbeClient()
+        for number in range(1, 6):
+            client.issues[number] = {"number": number, "updated_at": "same",
+                                     "body": f"https://github.com/o/r/pull/1 issue {number}"}
+        pull = {"head": {"sha": head}, "base": {"sha": base}, "user": {"login": "author"}, "title": "title"}
+        source = {"diff": "+changed", "files": [{"filename": "file.py", "status": "modified"}],
+                  "excluded_files": [], "coverage": "complete", "merge_base_sha": base,
+                  "since_head_sha": None, "review_scope": "complete"}
+        async def pull_read(*_):
+            client.charge_rest()
+            return pull
+        async def rest_read(*_):
+            client.charge_rest()
+            return []
+        async def thread_read(*_):
+            client.charge_graphql()
+            return []
+        payload = {"repository": "o/r", "pr": 1, "expected_head": head}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(pr_review, "get_pull", AsyncMock(side_effect=pull_read)), \
+                patch.object(pr_review, "list_inline_comments", AsyncMock(side_effect=rest_read)), \
+                patch.object(pr_review, "issue_comments", AsyncMock(side_effect=rest_read)), \
+                patch.object(pr_review, "list_review_threads", AsyncMock(side_effect=thread_read)), \
+                patch.object(pr_review, "list_reviews", AsyncMock(side_effect=rest_read)), \
+                patch.object(pr_review, "review_diff", AsyncMock(return_value=source)):
+            previous = await pr_review.run(client, payload)
+            client.search_requests = 0
+            path = Path(directory) / "basis.json"
+            path.write_text(json.dumps({"packet": previous, "force_issues": list(range(1, 6))}))
+            for _ in range(20):
+                self.assertEqual(await pr_review.run(client, {**payload, "publication_basis": str(path)}), previous)
+            for _ in range(6):
+                await linked_issues(client, "o", "r", 1)
+            client.charge_rest(300)
+            for _ in range(18):
+                client.charge_graphql()
+            self.assertEqual((client.search_requests, client.graphql_requests), (26, 20))
+            self.assertLess(client.rest_points, 900)
+            self.assertLess(client.graphql_points, 2000)
+
+    async def test_publication_check_preserves_search_for_54_same_timestamp_issue_changes(self):
+        from github_interface.behaviors import pr_review
+        head, base = "a" * 40, "b" * 40
+        client = ProbeClient()
+        client.issues[1] = {"number": 1, "updated_at": "same", "body": "https://github.com/o/r/pull/1 original"}
+        pull = {"head": {"sha": head}, "base": {"sha": base}, "user": {"login": "author"}, "title": "title"}
+        source = {"diff": "+changed", "files": [{"filename": "file.py", "status": "modified"}],
+                  "excluded_files": [], "coverage": "complete", "merge_base_sha": base,
+                  "since_head_sha": None, "review_scope": "complete"}
+        async def pull_read(*_):
+            client.charge_rest()
+            return pull
+        async def rest_read(*_):
+            client.charge_rest()
+            return []
+        async def thread_read(*_):
+            client.charge_graphql()
+            return []
+        payload = {"repository": "o/r", "pr": 1, "expected_head": head}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(pr_review, "get_pull", AsyncMock(side_effect=pull_read)), \
+                patch.object(pr_review, "list_inline_comments", AsyncMock(side_effect=rest_read)), \
+                patch.object(pr_review, "issue_comments", AsyncMock(side_effect=rest_read)), \
+                patch.object(pr_review, "list_review_threads", AsyncMock(side_effect=thread_read)), \
+                patch.object(pr_review, "list_reviews", AsyncMock(side_effect=rest_read)), \
+                patch.object(pr_review, "review_diff", AsyncMock(return_value=source)) as rebuild:
+            previous = await pr_review.run(client, payload)
+            client.search_requests = 0
+            rebuild.reset_mock()
+            path = Path(directory) / "basis.json"
+            for change in range(54):
+                client.issues[1] = {"number": 1, "updated_at": "same",
+                                    "body": f"https://github.com/o/r/pull/1 evidence {change}"}
+                path.write_text(json.dumps({"packet": previous, "force_issues": [1]}))
+                previous = await pr_review.run(client, {**payload, "publication_basis": str(path)})
+                self.assertTrue(previous["linked_issues"][0]["body"].endswith(str(change)))
+                if change % 9 == 8:
+                    await linked_issues(client, "o", "r", 1)
+                    client.charge_rest(50)
+                    for _ in range(3):
+                        client.charge_graphql()
+            self.assertEqual((client.search_requests, client.graphql_requests), (6, 54))
+            rebuild.assert_not_awaited()
+            path.write_text(json.dumps({"packet": previous, "force_issues": [1]}))
+            self.assertEqual(await pr_review.run(client, {**payload, "publication_basis": str(path)}), previous)
+            self.assertEqual(client.search_requests, 7)
+            rebuild.assert_awaited_once()
+            self.assertLess(client.rest_points, 900)
+            self.assertLess(client.graphql_points, 2000)
+
     async def test_54_changes_preserve_unrelated_search_quota(self):
         client = ProbeClient()
         client.issues[1] = {"number": 1, "updated_at": "2026-11-29T05:00:00Z",

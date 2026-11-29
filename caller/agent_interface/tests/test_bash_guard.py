@@ -33,6 +33,29 @@ def test_input_guard_keeps_unchanged_review_and_fails_closed_when_check_fails(tm
     assert not Path(str(gate_path) + ".changed").exists()
 
 
+def test_publication_guard_fences_54_changed_inputs_using_the_integrated_check(tmp_path):
+    head = "a" * 40
+    packet = {"repository": "o/r", "pull_number": 12, "head_sha": head,
+              "linked_issues": [{"number": 7, "body": "old"}],
+              "pull": {"title": "title", "body": "body", "base": {"sha": "b" * 40}}}
+    calls = []
+    def fresh(*_args, **kwargs):
+        calls.append((kwargs.get("publication_precheck"), kwargs.get("force_issues")))
+        return json.dumps({**packet, "pull": {**packet["pull"], "body": f"change {len(calls)}"}})
+    with patch.dict(os.environ, {"AGENT_INTERFACE_REVIEW_INPUT_GUARD": "1"}), \
+            patch.object(atoms, "fresh_review_packet", side_effect=fresh):
+        for index in range(54):
+            path = tmp_path / f"gate-{index}"
+            path.touch()
+            Path(str(path) + ".basis").write_text(json.dumps({"packet": packet, "pwd": str(tmp_path),
+                "pr": "https://github.com/o/r/pull/12", "actor": "bit-mis", "head": head}))
+            with submission_gate(str(path)) as gate:
+                assert bash_guard.guard_submission_inputs(gate, str(path)) is False
+            assert path.read_text() == "cancelled\n"
+            assert json.loads(Path(str(path) + ".changed").read_text())["pull"]["body"] == f"change {index + 1}"
+    assert calls == [(True, [7])] * 54
+
+
 class TestBashGuard(TestCase):
     def test_markdown_is_passed_as_literal_argv(self) -> None:
         head = "a" * 40
