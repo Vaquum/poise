@@ -37,9 +37,19 @@ def usage():
     return {"used_seconds": monotonic() - budget.started, "total_seconds": budget.allowance}
 
 
+def renew_material_basis():
+    budget = _current.get()
+    if budget is None:
+        raise RuntimeError("review basis renewal lacks its original budget")
+    now = monotonic()
+    budget.allowance = now - budget.started + budget.basis_allowance
+    budget.deadline = now + budget.basis_allowance
+
+
 class ReviewBudget:
     def __init__(self, seconds=REVIEW_TIMEOUT_SECONDS, cap=REVIEW_TIMEOUT_SECONDS):
         self.allowance = min(seconds, cap)
+        self.basis_allowance = self.allowance
         self.started = monotonic()
         self.deadline = self.started + self.allowance
         self.packets = {}

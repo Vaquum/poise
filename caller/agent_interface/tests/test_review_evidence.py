@@ -38,6 +38,55 @@ def record(conn, sequence=0, value=None, cap=None):
                                   value=value or snapshot(), capacity_bytes=cap)
 
 
+@pytest.mark.parametrize("case", ["valid", "stopped", "wrong_owner", "wrong_last_call", "wrong_root",
+                                  "wrong_epoch", "wrong_basis", "wrong_generation", "unchanged", "wrong_phase",
+                                  "past_epoch",
+                                  "wrong_actor", "wrong_repo", "wrong_pull", "wrong_behavior", "wrong_head",
+                                  "wrong_context_repo", "wrong_context_pull", "wrong_analysis", "unmanaged"])
+def test_deadline_renews_only_for_this_calls_committed_basis_change(database, case):
+    from agent_interface.review_deadline import DeadlineRenewal
+
+    call = "d" * 32
+    grant = {"generation": 1, "root": ROOT, "epoch": 0, "from": BASIS, "to": NEXT}
+    link = {"root_call": ROOT, "basis": NEXT, "generation": 4, "analysis_sha": "9" * 64}
+    saved = {"owner": call, "last_call": call, "basis": NEXT, "generation": 4, "supersessions": 1}
+    context = {"head_sha": "f" * 40, "repository": "o/r", "pull_number": 12, "analysis_sha": "9" * 64}
+    artifact = {"phase": "reviewing", "review_context": context, "review_deadline": grant, "review_resume": link}
+    code, actor, repo, pull, behavior, head, source = None, "reviewer", "o/r", "12", "pr_review", "f" * 40, "poise:behavior-chain"
+    if case == "stopped": code = "stopping"
+    elif case == "wrong_owner": saved["owner"] = "e" * 32
+    elif case == "wrong_last_call": saved["last_call"] = "e" * 32
+    elif case == "wrong_root": link["root_call"] = "e" * 32
+    elif case == "wrong_epoch": grant["epoch"] = 1
+    elif case == "past_epoch": saved["supersessions"] = 2
+    elif case == "wrong_basis": saved["basis"] = "e" * 64
+    elif case == "wrong_generation": link["generation"] = 3
+    elif case == "unchanged": grant["to"] = BASIS
+    elif case == "wrong_phase": artifact["phase"] = "resources_unknown"
+    elif case == "wrong_actor": actor = "other"
+    elif case == "wrong_repo": repo = "other/repo"
+    elif case == "wrong_pull": pull = "13"
+    elif case == "wrong_behavior": behavior = "pr_approve"
+    elif case == "wrong_head": head = "e" * 40
+    elif case == "wrong_context_repo": context["repository"] = "other/repo"
+    elif case == "wrong_context_pull": context["pull_number"] = 13
+    elif case == "wrong_analysis": link["analysis_sha"] = "8" * 64
+    elif case == "unmanaged": source = "manual"
+    with sqlite3.connect(database) as conn:
+        record(conn)
+        review_evidence.supersede(conn, ROOT, 0, basis=BASIS, next_basis=NEXT,
+                                  changed_fields=["pull.body"], now=100)
+        conn.execute("insert into calls(id,status,actor,repo,pr_id,behavior,expected_head,artifact) values (?,?,?,?,?,?,?,?)",
+                     (ROOT, "failed", "reviewer", "o/r", "12", "pr_review", "f" * 40,
+                      json.dumps({"review_progress": saved})))
+        conn.execute("insert into calls(id,status,error_code,behavior,source,expected_head,artifact,actor,repo,pr_id) "
+                     "values (?,?,?,?,?,?,?,?,?,?)",
+                     (call, "running", code, behavior, source, head, json.dumps(artifact), actor, repo, pull))
+    renewal = DeadlineRenewal(database, call)
+    assert renewal.consume() is (case == "valid")
+    assert renewal.consume() is False
+
+
 def test_active_inputs_never_expire_and_72_hours_starts_at_supersession(database):
     with sqlite3.connect(database) as conn:
         checksum = record(conn)

@@ -1003,6 +1003,7 @@ class Session:
     def restart(self, packet: str, model: str, policy: str, review_scope: str, *, reserved: bool = False) -> None:
         """Discard obsolete analysis before any publication, retaining its budget."""
         context, fixes = review_receipt.response_context(packet, model, review_scope, policy=policy)
+        changed_basis = False
         with caller_store.connect(self.database) as conn:
             conn.execute("begin immediate")
             original, saved = self.owned(conn)
@@ -1031,6 +1032,7 @@ class Session:
             saved["spent_ms"] += math.ceil((monotonic() - self.meter) * 1000)
             if isinstance(old_analysis, str) and re.fullmatch(r"[0-9a-f]{64}", old_analysis) \
                     and old_analysis != context.get("analysis_sha"):
+                changed_basis = True
                 fund_changed_basis(saved)
             saved["superseded_basis"] = saved["basis"]
             saved["supersessions"] = saved.get("supersessions", 0) + 1
@@ -1046,6 +1048,14 @@ class Session:
             current = _artifact(conn, self.call)
             if evidence_status != "native_stream_recorded":
                 record_evidence_gap(conn, self.call, current, self.root, old_epoch, evidence_status)
+            if isinstance(old_analysis, str) and re.fullmatch(r"[0-9a-f]{64}", old_analysis) \
+                    and old_analysis != context.get("analysis_sha"):
+                previous = current.get("review_deadline") or {"generation": 0}
+                generation = previous.get("generation")
+                if type(generation) is not int or generation < 0:
+                    raise RuntimeError("review deadline generation is invalid")
+                current["review_deadline"] = {"generation": generation + 1, "root": self.root,
+                                              "epoch": old_epoch, "from": saved["superseded_basis"], "to": basis}
             current.pop("review_checkpoint", None)
             current.pop("review_response", None)
             current["review_context"] = context
@@ -1057,6 +1067,8 @@ class Session:
             _write(conn, self.call, current)
         if evidence_status != "native_stream_recorded":
             progress.review_evidence_warning()
+        if changed_basis:
+            review_budget.renew_material_basis()
         self.meter = monotonic()
         self.live_packet = self.packet = packet
         self.state = {"unit": 0, "results": [], "inspection": [], "pending": [],

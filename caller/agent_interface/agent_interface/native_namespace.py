@@ -321,7 +321,7 @@ class Namespace:
                         raise RuntimeError(f"native helper termination failed: {pending}: {error}") from error
             sleep(0.005)
 
-    def start(self, registered: Callable[[dict], None], *, timeout_seconds: float, guard=None) -> bool:
+    def start(self, registered: Callable[[dict], None], *, timeout_seconds: float, guard=None, renew_deadline=None) -> bool:
         """True in the confined continuation; False in the original Caller
         after the continuation and every namespace member have ended.
         `registered` must commit the original receipt before GO is delivered.
@@ -493,6 +493,9 @@ class Namespace:
                 if stop_requested and stop_deadline is None:
                     stop_deadline = monotonic() + TERM_SECONDS
                 if monotonic() >= (stop_deadline if stop_deadline is not None else deadline):
+                    if not stop_requested and renew_deadline is not None and renew_deadline():
+                        deadline = monotonic() + timeout_seconds
+                        continue
                     if monitor is not None and not stop_requested:
                         monitor.timeout()
                     if init_fd is not None and not _exited(init_fd):

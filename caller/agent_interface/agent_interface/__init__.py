@@ -378,8 +378,13 @@ def _enter_native_call(call_id: str, correlation: str) -> None:
         with db() as conn:
             raw_guard = conn.execute("select resource_guard from calls where id=?", (call_id,)).fetchone()[0]
         ceilings = json.loads(raw_guard)["limits"] if raw_guard else None
+        renewal = None
+        if sys.argv[1] in {"--pr-review", "--pr-approve"}:
+            from .review_deadline import DeadlineRenewal
+            renewal = DeadlineRenewal(DB, call_id).consume
         if scope.start(lambda receipt: resource_ownership.register_namespace(DB, call_id, receipt),
                        timeout_seconds=seconds + (0 if direct else 180),
+                       **({"renew_deadline": renewal} if renewal else {}),
                        **({"guard": lambda original: resource_guard.Guard(DB, call_id, original, ceilings)} if ceilings else {})):
             if not direct:
                 _prepare_native_clis(call_id)
