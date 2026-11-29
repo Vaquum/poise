@@ -137,9 +137,14 @@ def inspect(root: Path, requests: list[dict]) -> dict:
     if page_bytes < 1:
         raise ValueError("inspection request metadata exceeds its byte limit")
     for request in requests:
-        if not isinstance(request, dict) or set(request) != {"operation", "path", "query", "start_line"}:
+        if not isinstance(request, dict):
             raise ValueError("invalid repository inspection request")
-        operation, value, query, start = (request[key] for key in ("operation", "path", "query", "start_line"))
+        fields = set(request)
+        required = {"operation", "path", "query", "start_line"}
+        if fields != required and not (fields == required - {"query"} and request.get("operation") in ("read", "list")):
+            raise ValueError("invalid repository inspection request")
+        operation, value, start = (request[key] for key in ("operation", "path", "start_line"))
+        query = request.get("query", "")
         if (operation not in ("read", "search", "list", "diff") or not isinstance(value, str)
                 or not isinstance(query, str) or len(query) > 512 or type(start) is not int or start < 1):
             raise ValueError("invalid repository inspection operation")

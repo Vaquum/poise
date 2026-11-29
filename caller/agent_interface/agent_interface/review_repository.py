@@ -99,12 +99,35 @@ def inspect_context(repository, requests: list[dict], warnings: list[str], *,
                     timeout_s: float = 30, expected_head: str | None = None) -> dict:
     """Read optional source. An unavailable result carries its cause and no source."""
     result, batch_error = None, None
+    deadline = monotonic() + timeout_s
     try:
         result = repository.inspect(requests, timeout_s=timeout_s)
     except subprocess.TimeoutExpired:
         batch_error = f"The repository lookup timed out after {timeout_s:g} seconds."
     except (atoms.AgentPreflightError, review_budget.ReviewLimitError, ValueError, OSError) as error:
-        batch_error = atoms.bounded_cause(str(error), limit=260) or type(error).__name__
+        if (isinstance(error, atoms.AgentPreflightError) and error.code == "review_contract_violation"
+                and 1 < len(requests) <= 8 and len(json.dumps(requests, indent=2).encode()) <= 60 * 1024):
+            items = []
+            observed_head = expected_head
+            for request in requests:
+                try:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired("repository inspection", timeout_s)
+                    one = repository.inspect([request], timeout_s=remaining)
+                    if (not isinstance(one, dict) or one.get("action") != "review_context"
+                            or not isinstance(one.get("results"), list)
+                            or observed_head is not None and one.get("head_sha") != observed_head):
+                        raise ValueError("The inspection response did not match the commit being reviewed.")
+                    observed_head = one.get("head_sha")
+                    items.extend(one["results"])
+                except subprocess.TimeoutExpired:
+                    items.append({"request": request, "error": f"The repository lookup timed out after {timeout_s:g} seconds."})
+                except (atoms.AgentPreflightError, review_budget.ReviewLimitError, ValueError, OSError) as item_error:
+                    items.append({"request": request, "error": atoms.bounded_cause(str(item_error), limit=260) or type(item_error).__name__})
+            result = {"action": "review_context", "head_sha": observed_head, "results": items}
+        else:
+            batch_error = atoms.bounded_cause(str(error), limit=260) or type(error).__name__
     if batch_error is None:
         if not isinstance(result, dict) or result.get("action") != "review_context" or not isinstance(result.get("results"), list):
             batch_error = "The inspection tool did not return a repository context response."
