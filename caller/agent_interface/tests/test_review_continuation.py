@@ -694,6 +694,38 @@ class TestReviewContinuation(TestCase):
             self.assertEqual(review_budget.timeout(review_budget.REVIEW_TIMEOUT_SECONDS), before)
             self.assertNotIn("review_deadline", self.artifact(call_id))
 
+    def test_unchanged_restart_does_not_erase_a_pending_changed_basis_grant(self):
+        from agent_interface.review_deadline import DeadlineRenewal
+
+        original = packet()
+        changed = json.loads(json.dumps(original))
+        changed["pull"]["body"] = "Changed evidence"
+        with self.call(original, units_per_call=6) as call_id:
+            session = continuation.Session(json.dumps(original), MODEL.identity)
+            renewal = DeadlineRenewal(api.DB, call_id)
+            session.restart(json.dumps(changed), MODEL.identity, "policy", "")
+            session.restart(json.dumps(changed), MODEL.identity, "policy", "")
+            self.assertTrue(renewal.consume())
+            self.assertFalse(renewal.consume())
+
+    def test_unchanged_restart_cannot_reuse_an_already_consumed_grant(self):
+        from agent_interface.review_deadline import DeadlineRenewal
+
+        original = packet()
+        changed = json.loads(json.dumps(original))
+        changed["pull"]["body"] = "Changed evidence"
+        again = json.loads(json.dumps(changed))
+        again["pull"]["body"] = "Changed again"
+        with self.call(original, units_per_call=6) as call_id:
+            session = continuation.Session(json.dumps(original), MODEL.identity)
+            renewal = DeadlineRenewal(api.DB, call_id)
+            session.restart(json.dumps(changed), MODEL.identity, "policy", "")
+            self.assertTrue(renewal.consume())
+            session.restart(json.dumps(changed), MODEL.identity, "policy", "")
+            self.assertFalse(renewal.consume())
+            session.restart(json.dumps(again), MODEL.identity, "policy", "")
+            self.assertTrue(renewal.consume())
+
     def test_restarted_review_uses_fresh_call_time_and_finishes(self):
         original = packet()
         fresh = json.loads(json.dumps(original))

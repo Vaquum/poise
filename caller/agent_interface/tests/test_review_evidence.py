@@ -40,14 +40,15 @@ def record(conn, sequence=0, value=None, cap=None):
 
 @pytest.mark.parametrize("case", ["valid", "stopped", "wrong_owner", "wrong_last_call", "wrong_root",
                                   "wrong_epoch", "wrong_basis", "wrong_generation", "unchanged", "wrong_phase",
-                                  "past_epoch",
+                                  "past_epoch", "missing_chain", "wrong_grant_analysis", "wrong_current_basis",
                                   "wrong_actor", "wrong_repo", "wrong_pull", "wrong_behavior", "wrong_head",
                                   "wrong_context_repo", "wrong_context_pull", "wrong_analysis", "unmanaged"])
 def test_deadline_renews_only_for_this_calls_committed_basis_change(database, case):
     from agent_interface.review_deadline import DeadlineRenewal
 
     call = "d" * 32
-    grant = {"generation": 1, "root": ROOT, "epoch": 0, "from": BASIS, "to": NEXT}
+    grant = {"generation": 1, "root": ROOT, "epoch": 0, "through": 0, "from": BASIS, "to": NEXT,
+             "current_basis": NEXT, "analysis_sha": "9" * 64}
     link = {"root_call": ROOT, "basis": NEXT, "generation": 4, "analysis_sha": "9" * 64}
     saved = {"owner": call, "last_call": call, "basis": NEXT, "generation": 4, "supersessions": 1}
     context = {"head_sha": "f" * 40, "repository": "o/r", "pull_number": 12, "analysis_sha": "9" * 64}
@@ -59,6 +60,9 @@ def test_deadline_renews_only_for_this_calls_committed_basis_change(database, ca
     elif case == "wrong_root": link["root_call"] = "e" * 32
     elif case == "wrong_epoch": grant["epoch"] = 1
     elif case == "past_epoch": saved["supersessions"] = 2
+    elif case == "missing_chain": saved["supersessions"], grant["through"] = 2, 1
+    elif case == "wrong_grant_analysis": grant["analysis_sha"] = "8" * 64
+    elif case == "wrong_current_basis": grant["current_basis"] = "8" * 64
     elif case == "wrong_basis": saved["basis"] = "e" * 64
     elif case == "wrong_generation": link["generation"] = 3
     elif case == "unchanged": grant["to"] = BASIS

@@ -1048,14 +1048,22 @@ class Session:
             current = _artifact(conn, self.call)
             if evidence_status != "native_stream_recorded":
                 record_evidence_gap(conn, self.call, current, self.root, old_epoch, evidence_status)
+            previous = current.get("review_deadline")
             if isinstance(old_analysis, str) and re.fullmatch(r"[0-9a-f]{64}", old_analysis) \
                     and old_analysis != context.get("analysis_sha"):
-                previous = current.get("review_deadline") or {"generation": 0}
-                generation = previous.get("generation")
+                generation = (previous or {"generation": 0}).get("generation")
                 if type(generation) is not int or generation < 0:
                     raise RuntimeError("review deadline generation is invalid")
                 current["review_deadline"] = {"generation": generation + 1, "root": self.root,
-                                              "epoch": old_epoch, "from": saved["superseded_basis"], "to": basis}
+                                              "epoch": old_epoch, "through": old_epoch,
+                                              "from": saved["superseded_basis"], "to": basis,
+                                              "current_basis": basis, "analysis_sha": context["analysis_sha"]}
+            elif previous:
+                if (previous.get("root") != self.root or previous.get("through") != old_epoch - 1
+                        or previous.get("current_basis") != saved["superseded_basis"]
+                        or previous.get("analysis_sha") != old_analysis or old_analysis != context.get("analysis_sha")):
+                    raise RuntimeError("pending review deadline proof does not match the unchanged basis")
+                current["review_deadline"] = {**previous, "through": old_epoch, "current_basis": basis}
             current.pop("review_checkpoint", None)
             current.pop("review_response", None)
             current["review_context"] = context

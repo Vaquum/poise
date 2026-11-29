@@ -25,10 +25,12 @@ class DeadlineRenewal:
             grant, context, link = (artifact.get("review_deadline") or {}, artifact.get("review_context") or {},
                                     artifact.get("review_resume") or {})
             generation, root, epoch = grant.get("generation"), grant.get("root"), grant.get("epoch")
+            through = grant.get("through")
             old, fresh = grant.get("from"), grant.get("to")
             identity = (root, epoch)
             if (type(generation) is not int or generation <= self.generation or identity == self.identity
                     or type(epoch) is not int or epoch < 0 or not isinstance(root, str)
+                    or type(through) is not int or through < epoch
                     or re.fullmatch(r"[0-9a-f]{32}", root) is None
                     or not isinstance(old, str) or re.fullmatch(r"[0-9a-f]{64}", old) is None
                     or not isinstance(fresh, str) or re.fullmatch(r"[0-9a-f]{64}", fresh) is None or old == fresh
@@ -38,6 +40,7 @@ class DeadlineRenewal:
                     or not isinstance(context.get("analysis_sha"), str)
                     or re.fullmatch(r"[0-9a-f]{64}", context["analysis_sha"]) is None
                     or link.get("analysis_sha") != context["analysis_sha"]
+                    or grant.get("analysis_sha") != context["analysis_sha"]
                     or artifact.get("phase") not in {"reviewing", "submitting_review", "review_submitted"}):
                 return False
             original = conn.execute("select artifact,actor,repo,pr_id,behavior,expected_head from calls where id=?",
@@ -52,9 +55,20 @@ class DeadlineRenewal:
             if (not proof or proof[0] != old or proof[1] != fresh or proof[2] is None
                     or link.get("root_call") != root or saved.get("owner") != self.call_id
                     or saved.get("last_call") != self.call_id or type(saved.get("supersessions")) is not int
-                    or saved["supersessions"] != epoch + 1 or saved.get("basis") != fresh or link.get("basis") != fresh
+                    or saved["supersessions"] != through + 1 or saved.get("basis") != grant.get("current_basis")
+                    or link.get("basis") != grant.get("current_basis")
                     or type(saved.get("generation")) is not int or saved["generation"] < 1
                     or saved["generation"] != link.get("generation")):
+                return False
+            current, expected = fresh, epoch + 1
+            rows = conn.execute("select epoch,basis,next_basis,superseded_at from review_evidence_epochs "
+                                "where root=? and epoch>? and epoch<=? order by epoch", (root, epoch, through))
+            for position, previous, next_basis, superseded_at in rows:
+                if position != expected or previous != current or not isinstance(next_basis, str) \
+                        or re.fullmatch(r"[0-9a-f]{64}", next_basis) is None or superseded_at is None:
+                    return False
+                current, expected = next_basis, expected + 1
+            if expected != through + 1 or current != grant.get("current_basis"):
                 return False
             self.generation, self.identity = generation, identity
             return True
