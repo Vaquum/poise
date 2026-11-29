@@ -1,0 +1,101 @@
+from unittest import IsolatedAsyncioTestCase
+
+from github_interface.atoms.issues import linked_issues, provisional_linked_issues
+
+
+LINK = "https://github.com/o/r/pull/12"
+
+
+class Repository:
+    def __init__(self, issues=202):
+        self.rows = {number: {"number": number, "title": f"Issue {number}", "state": "open",
+                              "updated_at": "t0", "body": LINK if number < 202 else "unlinked"}
+                     for number in range(1, issues + 1)}
+        self.searches = self.graphql_requests = self.direct_reads = 0
+        self.incomplete = False
+        self.swap_links = False
+        self.churn = False
+        self.unstable = False
+
+    async def get(self, path, *, params=None):
+        if path == "/search/issues":
+            self.searches += 1
+            assert params["per_page"] == 100
+            assert params.get("page", 1) == 1
+            matches = [dict(row) for row in self.rows.values() if row["body"].startswith(LINK)]
+            return {"total_count": len(matches), "incomplete_results": self.incomplete, "items": matches[:100]}
+        self.direct_reads += 1
+        return dict(self.rows[int(path.rsplit("/", 1)[1])])
+
+    async def graphql(self, _query, variables):
+        self.graphql_requests += 1
+        cursor = int(variables.get("cursor") or "0")
+        if cursor == 100 and self.swap_links:
+            self.rows[50]["body"], self.rows[202]["body"] = "unlinked", LINK
+            self.swap_links = False
+        if not cursor and self.churn:
+            self.rows[1]["title"] = f"Edited {self.graphql_requests}"
+        rows = list(self.rows.values())
+        selected = rows[cursor:cursor + 100]
+        next_cursor = cursor + len(selected)
+        def node(issue):
+            return {**{key: issue[key] for key in ("number", "title", "body")},
+                    "state": "OPEN", "updatedAt": issue["updated_at"]}
+        result = {"repository": {"issues": {
+            "totalCount": len(rows), "nodes": [node(row) for row in selected],
+            "pageInfo": {"hasNextPage": next_cursor < len(rows), "endCursor": str(next_cursor)},
+        }}}
+        if variables.get("q"):
+            indexed = [row for row in rows if row["body"].startswith(LINK)]
+            result["search"] = {"issueCount": len(indexed), "nodes": [
+                {"__typename": "Issue", "number": row["number"], "updatedAt": row["updated_at"]}
+                for row in indexed[:100]]}
+        if self.unstable and cursor:
+            result["repository"]["issues"]["totalCount"] -= 1
+        return result
+
+
+class TestLinkedIssueDiscovery(IsolatedAsyncioTestCase):
+    async def test_same_count_link_swap_cannot_mix_pages_before_publication(self):
+        client = Repository()
+        client.swap_links = True
+        found = await linked_issues(client, "o", "r", 12)
+        self.assertEqual(len(found), 201)
+        self.assertCountEqual(found, [row for row in client.rows.values() if row["body"] == LINK])
+        self.assertNotIn(50, [row["number"] for row in found])
+        self.assertIn(202, [row["number"] for row in found])
+        self.assertEqual((client.searches, client.graphql_requests), (1, 9))
+
+    async def test_repeated_large_input_changes_use_no_search_requests(self):
+        client = Repository()
+        previous = await linked_issues(client, "o", "r", 12)
+        client.searches = client.graphql_requests = client.direct_reads = 0
+        for number in range(54):
+            # Same-second edits exercise live body comparison, without a mirror hint.
+            client.rows[1]["body"] = f"{LINK} edit {number}"
+            previous = await provisional_linked_issues(client, "o", "r", 12, previous)
+            self.assertEqual(previous[0], client.rows[1])
+        self.assertEqual(len(previous), 201)
+        self.assertEqual((client.searches, client.graphql_requests, client.direct_reads), (0, 216, 54))
+        self.assertLess(client.direct_reads + 300 + 6, 900)
+        self.assertLess((client.graphql_requests + 54 + 18) * 5, 2000)
+
+    async def test_single_search_page_stays_fast_and_partial_search_recovers(self):
+        client = Repository(41)
+        found = list(client.rows.values())
+        self.assertEqual(await linked_issues(client, "o", "r", 12), found)
+        self.assertEqual((client.searches, client.graphql_requests), (1, 0))
+        client.incomplete = True
+        self.assertEqual(await linked_issues(client, "o", "r", 12), found)
+        self.assertEqual((client.searches, client.graphql_requests), (2, 1))
+
+    async def test_persistent_drift_is_bounded_and_refuses_to_complete(self):
+        for adverse in ("churn", "unstable"):
+            with self.subTest(adverse=adverse):
+                client = Repository()
+                setattr(client, adverse, True)
+                with self.assertRaisesRegex(RuntimeError, "bounded repository verification"):
+                    await linked_issues(client, "o", "r", 12)
+                self.assertEqual(client.searches, 1)
+                self.assertEqual(client.direct_reads, 0)
+                self.assertLessEqual(client.graphql_requests, 9)

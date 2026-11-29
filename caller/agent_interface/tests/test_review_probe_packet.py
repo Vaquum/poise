@@ -78,6 +78,23 @@ def test_excess_issue_hints_skip_precheck_and_leave_evidence(monkeypatch):
     assert failures == ["too_many_issue_hints"]
 
 
+def test_missing_mirror_keeps_live_publication_check(monkeypatch, tmp_path):
+    head = "a" * 40
+    original = {"repository": "o/r", "pull_number": 1, "head_sha": head, "linked_issues": [],
+                "pull": {"title": "same", "body": "", "base": {"sha": "b" * 40}}}
+    linked = {"number": 4, "body": "https://github.com/o/r/pull/1"}
+    monkeypatch.setenv("AGENT_INTERFACE_REVIEW_HINT_DB", str(tmp_path / "missing.sqlite"))
+
+    def fresh(*_args, **kwargs):
+        assert kwargs == {"publication_precheck": True, "force_issues": []}
+        return json.dumps({**original, "linked_issues": [linked], "_caller_publication_precheck": True})
+
+    monkeypatch.setattr(atoms, "fresh_review_packet", fresh)
+    current = atoms.publication_review_packet(str(tmp_path), "https://github.com/o/r/pull/1",
+                                               "reviewer", head, json.dumps(original))
+    assert json.loads(current) == {**original, "linked_issues": [linked]}
+
+
 def test_own_followup_only_uses_full_verification_after_normalization(monkeypatch):
     head = "a" * 40
     packet = {"repository": "o/r", "pull_number": 1, "head_sha": head, "linked_issues": [],

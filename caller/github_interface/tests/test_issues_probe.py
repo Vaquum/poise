@@ -16,6 +16,7 @@ class ProbeClient:
         self.invalid_nodes = None
         self.count = None
         self.extra_issues = {}
+        self.recent = []
         self.rest_points = 0
         self.graphql_points = 0
 
@@ -36,7 +37,9 @@ class ProbeClient:
         nodes = [{"__typename": "Issue", "number": number, "updatedAt": issue["updated_at"]}
                  for number, issue in self.issues.items()]
         nodes = self.invalid_nodes if self.invalid_nodes is not None else nodes
-        return {"search": {"nodes": nodes, "issueCount": len(nodes) if self.count is None else self.count}}
+        return {"search": {"nodes": nodes, "issueCount": len(nodes) if self.count is None else self.count},
+                "repository": {"issues": {"totalCount": len(self.recent), "pageInfo": {"hasNextPage": False},
+                                           "nodes": self.recent}}}
 
     async def get(self, path, params=None):
         self.charge_rest()
@@ -44,7 +47,7 @@ class ProbeClient:
             self.search_requests += 1
             if self.search_requests > 30:
                 raise RuntimeError("modeled Search quota exhausted")
-            return {"items": list(self.issues.values())}
+            return {"items": list(self.issues.values()), "total_count": len(self.issues), "incomplete_results": False}
         self.issue_reads += 1
         number = int(path.rsplit("/", 1)[1])
         return dict(self.extra_issues[number] if number in self.extra_issues else self.issues[number])
@@ -194,10 +197,19 @@ class TestProvisionalLinkedIssues(IsolatedAsyncioTestCase):
         issue2 = {"number": 2, "updated_at": "2"}
         client.issues = {2: issue2, 1: issue1}
         self.assertEqual(await provisional_linked_issues(client, "o", "r", 1, [issue1, issue2]), [issue1, issue2])
-        client.count = 31
-        self.assertEqual(await provisional_linked_issues(client, "o", "r", 1, [issue1, issue2]), [issue1, issue2])
-        with self.assertRaisesRegex(ValueError, "truncated search"):
-            await provisional_linked_issues(client, "o", "r", 1, [issue1])
+
+    async def test_detects_unindexed_link_and_same_timestamp_edit_from_live_issues(self):
+        body = "https://github.com/o/r/pull/1"
+        client = ProbeClient()
+        old = {"number": 1, "title": "old title", "state": "open", "updated_at": "same", "body": body}
+        edited = {**old, "title": "new title"}
+        added = {**old, "number": 2, "title": "new issue"}
+        client.issues = {1: old}  # Neither edit is reflected in Search.
+        client.extra_issues = {1: edited, 2: added}
+        client.recent = [{"number": issue["number"], "title": issue["title"], "state": "OPEN",
+                          "updatedAt": "same", "body": body} for issue in (edited, added)]
+        self.assertEqual(await provisional_linked_issues(client, "o", "r", 1, [old]), [edited, added])
+        self.assertEqual((client.graphql_requests, client.issue_reads, client.search_requests), (1, 2, 0))
 
     async def test_stale_index_does_not_remove_a_still_linked_issue(self):
         client = ProbeClient()
