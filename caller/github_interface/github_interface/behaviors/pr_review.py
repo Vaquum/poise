@@ -88,7 +88,8 @@ async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
         if retained is not None:
             candidate = {**early_context, **retained}
             if not _same_review_inputs(previous, candidate):
-                return await _finish(client, owner, repo, pull_number, required_head, base, target, candidate)
+                return await _finish(client, owner, repo, pull_number, required_head, base, target,
+                                     {**candidate, "_caller_publication_precheck": True})
             try:
                 issues = await provisional_linked_issues(client, owner, repo, pull_number, prior_issues, force=force)
             except (RuntimeError, ValueError, OSError, TypeError, httpx.HTTPError) as error:
@@ -96,7 +97,8 @@ async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
             else:
                 candidate = {**early_context, "linked_issues": issues, **retained}
                 if not _same_review_inputs(previous, candidate):
-                    return await _finish(client, owner, repo, pull_number, required_head, base, target, candidate)
+                    return await _finish(client, owner, repo, pull_number, required_head, base, target,
+                                         {**candidate, "_caller_publication_precheck": True})
     if prior_file is not None:
         issues = await provisional_linked_issues(client, owner, repo, pull_number, previous.get("linked_issues"), force=force)
     else:
@@ -109,7 +111,10 @@ async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
     packet_diff = _retained_diff(previous, context, base, since, bool(options)) if prior_file is not None else None
     if packet_diff is None:
         packet_diff = await review_diff(client, owner, repo, pull, context, since=since, **options)
-    return await _finish(client, owner, repo, pull_number, required_head, base, target, {**context, **packet_diff})
+    packet = {**context, **packet_diff}
+    if publication_file is not None:
+        packet["_caller_publication_precheck"] = False
+    return await _finish(client, owner, repo, pull_number, required_head, base, target, packet)
 
 
 async def _finish(client, owner, repo, pull_number, required_head, base, target, packet):

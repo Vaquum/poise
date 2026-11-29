@@ -117,6 +117,7 @@ class TestReviewSummaries(IsolatedAsyncioTestCase):
             path.write_text(json.dumps({"packet": original, "force_issues": []}))
             current = await pr_review.run(self.client, {"repository": "o/r", "pr": 1, "expected_head": HEAD,
                                                          "publication_basis": str(path)})
+            self.assertFalse(current.pop("_caller_publication_precheck"))
             self.assertEqual(current, original)
             provisional.assert_awaited_once()
             pr_review.linked_issues.assert_awaited_once()
@@ -134,6 +135,7 @@ class TestReviewSummaries(IsolatedAsyncioTestCase):
             with redirect_stderr(error):
                 current = await pr_review.run(self.client, {"repository": "o/r", "pr": 1, "expected_head": HEAD,
                                                              "publication_basis": str(path)})
+            self.assertFalse(current.pop("_caller_publication_precheck"))
             self.assertEqual(current, original)
             self.assertEqual(error.getvalue(), "publication_precheck_degraded: RuntimeError\n")
             pr_review.linked_issues.assert_awaited_once()

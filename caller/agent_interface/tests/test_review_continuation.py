@@ -14,7 +14,7 @@ from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import httpx
@@ -45,6 +45,18 @@ def packet(count=1):
             "excluded_files": [{"path": "data.zip", "reason": "archive payload"}], "coverage": "complete",
             "diff": "\n".join(f"diff --git a/{name} b/{name}\n--- /dev/null\n+++ b/{name}\n"
                                "@@ -0,0 +1,2 @@\n+contract = 'value'\n+consumer(contract)" for name in names)}
+
+
+def verified_packet_fixture(fetch):
+    """Existing packet mocks represent completed, independently verified reads."""
+    def run(*args, **kwargs):
+        raw = fetch(*args, **kwargs)
+        if kwargs.get("publication_basis") is not None and isinstance(raw, str):
+            value = json.loads(raw)
+            if isinstance(value, dict) and value.get("outcome") != "superseded":
+                raw = json.dumps({**value, "_caller_publication_precheck": False})
+        return raw
+    return run
 
 
 def supplied(prompt):
@@ -125,7 +137,10 @@ class TestReviewContinuation(TestCase):
 
     def run_review(self, node, ask, behavior="pr_review", **kwargs):
         raw = json.dumps(node)
-        with (patch.dict(structured_review.ASK, {"codex": ask}) if ask is not None else nullcontext()):
+        mock_packet = atoms.packet
+        packet_fixture = patch.object(atoms, "packet", side_effect=verified_packet_fixture(mock_packet)) \
+            if isinstance(mock_packet, Mock) else nullcontext()
+        with (patch.dict(structured_review.ASK, {"codex": ask}) if ask is not None else nullcontext()), packet_fixture:
             return structured_review.run(self.directory.name, "system", "PR packet:\n" + raw, MODEL, behavior,
                                         "https://github.com/o/r/pull/12", "reviewer", HEAD, 1413,
                                         repository=self.repository, packet=raw, continuation_policy="policy", **kwargs)
@@ -467,7 +482,10 @@ class TestReviewContinuation(TestCase):
             if "--pr-review" not in args:
                 return self.submit(args, **kwargs)
             commands.append("--manifest-only" in args)
-            return SimpleNamespace(returncode=0, stdout=json.dumps(manifest if commands[-1] else ordinary), stderr="")
+            node = manifest if commands[-1] else ordinary
+            if "--publication-basis" in args:
+                node = {**node, "_caller_publication_precheck": False}
+            return SimpleNamespace(returncode=0, stdout=json.dumps(node), stderr="")
 
         def ask(*args):
             value = supplied(args[3])

@@ -84,7 +84,9 @@ class TestProvisionalLinkedIssues(IsolatedAsyncioTestCase):
             path = Path(directory) / "basis.json"
             path.write_text(json.dumps({"packet": previous, "force_issues": list(range(1, 6))}))
             for _ in range(20):
-                self.assertEqual(await pr_review.run(client, {**payload, "publication_basis": str(path)}), previous)
+                current = await pr_review.run(client, {**payload, "publication_basis": str(path)})
+                self.assertFalse(current.pop("_caller_publication_precheck"))
+                self.assertEqual(current, previous)
             for _ in range(6):
                 await linked_issues(client, "o", "r", 1)
             client.charge_rest(300)
@@ -129,6 +131,7 @@ class TestProvisionalLinkedIssues(IsolatedAsyncioTestCase):
                                     "body": f"https://github.com/o/r/pull/1 evidence {change}"}
                 path.write_text(json.dumps({"packet": previous, "force_issues": [1]}))
                 previous = await pr_review.run(client, {**payload, "publication_basis": str(path)})
+                self.assertTrue(previous.pop("_caller_publication_precheck"))
                 self.assertTrue(previous["linked_issues"][0]["body"].endswith(str(change)))
                 if change % 9 == 8:
                     await linked_issues(client, "o", "r", 1)
@@ -138,7 +141,9 @@ class TestProvisionalLinkedIssues(IsolatedAsyncioTestCase):
             self.assertEqual((client.search_requests, client.graphql_requests), (6, 54))
             rebuild.assert_not_awaited()
             path.write_text(json.dumps({"packet": previous, "force_issues": [1]}))
-            self.assertEqual(await pr_review.run(client, {**payload, "publication_basis": str(path)}), previous)
+            current = await pr_review.run(client, {**payload, "publication_basis": str(path)})
+            self.assertFalse(current.pop("_caller_publication_precheck"))
+            self.assertEqual(current, previous)
             self.assertEqual(client.search_requests, 7)
             rebuild.assert_awaited_once()
             self.assertLess(client.rest_points, 900)
