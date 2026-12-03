@@ -86,7 +86,8 @@ async def _repository_links(client: GitHubClient, owner: str, repo: str, link: r
 
 
 async def _complete_repository_links(client: GitHubClient, owner: str, repo: str,
-                                     link: re.Pattern, cached: list[dict], *, since: str | None = None) -> list[dict]:
+                                     link: re.Pattern, cached: list[dict], *, since: str | None = None,
+                                     verify_cached: bool = False) -> list[dict]:
     # A repository cursor does not move an issue across pages when its link
     # changes. For a multi-page result, confirm the linked versions again
     # before using the inventory. Retry drift here, without another Search.
@@ -100,12 +101,15 @@ async def _complete_repository_links(client: GitHubClient, owner: str, repo: str
             by_number = {issue["number"]: issue for issue in cached}
             async def read(number: int, version: dict) -> dict:
                 old = by_number.get(number)
-                if old is not None and _matches_version(old, version):
+                if old is not None and not verify_cached and _matches_version(old, version):
                     return old
                 current = await read_issue(client, owner, repo, number)
                 if not isinstance(current, dict) or not _matches_version(current, version):
                     raise _IssueInventoryChanged("linked issue changed during repository verification")
-                return {key: value for key, value in current.items() if key != "closed_by"}
+                current = {key: value for key, value in current.items() if key != "closed_by"}
+                if old is not None and "score" in old:
+                    current["score"] = old["score"]
+                return current
             order = list(dict.fromkeys([*(number for number in by_number if number in versions), *versions]))
             result = []
             for start in range(0, len(order), 6):
@@ -173,7 +177,7 @@ async def linked_issues(client: GitHubClient, owner: str, repo: str, pull_number
         # A publication check cannot rely on Search indexing or a short
         # lookback after a review has stopped polling live inputs.
         if since is None:
-            return await _complete_repository_links(client, owner, repo, _issue_link(owner, repo, pull_number), previous)
+            return await _complete_repository_links(client, owner, repo, _issue_link(owner, repo, pull_number), previous, verify_cached=True)
         created = datetime.fromisoformat(since.replace("Z", "+00:00"))
         if created.tzinfo is None or created > datetime.now(UTC):
             raise ValueError("invalid linked issue discovery start")
@@ -183,7 +187,7 @@ async def linked_issues(client: GitHubClient, owner: str, repo: str, pull_number
         indexed = await linked_issues(client, owner, repo, pull_number)
         known = {issue["number"]: issue for issue in [*indexed, *previous]}
         discovered = await _complete_repository_links(client, owner, repo, _issue_link(owner, repo, pull_number),
-                                                       list(known.values()), since=since)
+                                                       list(known.values()), since=since, verify_cached=True)
         return await reconcile_linked_issues(client, owner, repo, pull_number, list(known.values()), discovered)
     url = f"https://github.com/{owner}/{repo}/pull/{pull_number}"
     data = await client.get("/search/issues", params={"q": f'repo:{owner}/{repo} type:issue in:body "{url}"',

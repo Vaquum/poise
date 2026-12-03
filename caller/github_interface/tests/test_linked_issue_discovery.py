@@ -62,6 +62,14 @@ class Repository:
 
 
 class TestLinkedIssueDiscovery(IsolatedAsyncioTestCase):
+    async def test_final_verification_reads_fields_outside_the_repository_version_projection(self):
+        client = Repository(1)
+        client.rows[1].update(closed_at="2026-11-29T05:00:00Z", score=1.0)
+        previous = [{**client.rows[1], "closed_at": "2026-11-28T05:00:00Z"}]
+        found = await linked_issues(client, "o", "r", 12, previous=previous)
+        self.assertEqual(found, [client.rows[1]])
+        self.assertEqual(client.direct_reads, 1)
+
     async def test_large_historical_repository_verifies_lifetime_changes_and_older_known_links(self):
         client = Repository(3003)
         for row in client.rows.values():
