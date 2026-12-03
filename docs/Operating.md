@@ -473,6 +473,15 @@ server: the checkout fetches with the run's own token, which expires with the
 run, and the settings reach the server over SSH alone, never on a command
 line.
 
+**GitHub review webhooks.** Deploy the gateway and workspace release together.
+In an HTTPS workspace, open **Settings → Accounts → GitHub webhooks** and
+enable a followed repository using a GitHub account that administers its hooks.
+After GitHub's signed ping reaches the workspace, the row shows **Receiving
+updates**. Check the row and the repository's recent webhook deliveries when
+delivery stalls. Poise checks for missed deliveries in the background. Until a
+hook verifies, active reviews use conditional GitHub checks. See
+[GitHub webhook deliveries](Service-architecture.md#github-webhook-deliveries).
+
 **Repair exhaustion reports.** Set `POISE_REPAIR_EXHAUSTION_REPOSITORIES` as an
 Actions repository variable to opt in explicit repositories. The gateway forwards
 it through trusted service configuration to compatible running workspaces,

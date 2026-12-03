@@ -25,6 +25,9 @@ interface World {
   onboarding?: { status: 'pending' | 'done', step: string }
   /** Signing in on a phone, as the gateway would answer it. */
   phone?: PhoneWorld
+  webhooks?: Array<{ repository: string, enabled: boolean, registered: boolean, receiving: boolean, error: string | null }>
+  webhookCalls?: Array<Record<string, unknown>>
+  webhookError?: string
 }
 
 interface PhoneWorld {
@@ -145,6 +148,15 @@ async function settings(page: Page, world: Partial<World> = {}, address = '/?vie
       return route.fulfill({ status: answer.status, json: answer.json })
     }
     if (path === '/api/settings') return route.fulfill({ json: w.settings })
+    if (path === '/api/github-webhooks') {
+      if (body) {
+        (w.webhookCalls ??= []).push(body)
+        if (w.webhookError) return route.fulfill({ status: 403, json: { error: w.webhookError } })
+        w.webhooks = [{ repository: String(body.repository), enabled: body.enabled === true,
+          registered: body.enabled === true, receiving: body.enabled === true, error: null }]
+      }
+      return route.fulfill({ json: { available: w.mode === 'service', webhooks: w.webhooks ?? [] } })
+    }
     if (path === '/api/workspace') return route.fulfill({ json: w.mode === 'service' ? { mode: 'service', owner: 'octocat' } : { mode: 'local' } })
     if (path === '/api/onboarding') return route.fulfill({ json: w.onboarding ? { available: true, ...w.onboarding, owner: 'octocat', logins: {} } : { available: false } })
     if (path === '/api/snippets') return route.fulfill({ json: { snippets: [{ trigger: ';combo', replace: 'Work closely together.' }], version: 'a'.repeat(64), skills: { revision: 0, switches: [] }, desktop: null } })
@@ -545,4 +557,18 @@ test('Settings → Behaviors fits the columns it keeps', async ({ page }) => {
   await expect(table).toBeVisible()
   const [width, room] = await table.evaluate((t) => [t.getBoundingClientRect().width, (t.closest('main') as HTMLElement).clientWidth])
   expect(width).toBeLessThanOrEqual(room)
+})
+
+test('enables repository webhook updates, disables them and reports a registration refusal', async ({ page }) => {
+  const world = await settings(page, { mode: 'service', webhooks: [], webhookCalls: [] }, '/?settings=accounts')
+  await page.getByRole('textbox', { name: 'Repository', exact: true }).fill('o/r')
+  await page.getByRole('button', { name: 'Enable webhook', exact: true }).click()
+  await expect(page.getByText('o/r · Receiving updates', { exact: true })).toBeVisible()
+  expect(world.webhookCalls).toEqual([{ repository: 'o/r', enabled: true }])
+  await page.getByRole('button', { name: 'Disable', exact: true }).click()
+  await expect(page.getByText('o/r · Disabled', { exact: true })).toBeVisible()
+  world.webhookError = 'GitHub refused webhook registration: repository admin access is required'
+  await page.getByRole('button', { name: 'Enable', exact: true }).click()
+  await expect(page.getByRole('alert')).toHaveText(world.webhookError)
+  await expect(page.getByText('o/r · Disabled', { exact: true })).toBeVisible()
 })

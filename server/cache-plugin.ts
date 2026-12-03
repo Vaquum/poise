@@ -32,7 +32,7 @@ import { checkGithubQuota, readGithubQuota, startGithubQuotaRuntime, stopGithubQ
 import { dependencySnapshot, livenessSnapshot } from './health'
 import { handleGhBody, listOrgRepos, listOrganizationsRepos, selectOrganizations, repoBelongsTo, requireConfiguredRepository } from './gh'
 import { handlePullRequestApprove, handlePullRequestMerge } from './pull-requests'
-import { getOrganizations, readyOrganizations, organizationsSyncedSince, addOrganization, retryOrganization, removeOrganization, startOrganizationsRuntime, stopOrganizationsRuntime } from './organizations'
+import { getOrganizations, readyOrganizations, organizationsSyncedSince, addOrganization, retryOrganization, removeOrganization, requestOrganizationSync, startOrganizationsRuntime, stopOrganizationsRuntime } from './organizations'
 import { startAgentCollaboratorRuntime, stopAgentCollaboratorRuntime } from './agent-collaborator'
 import { fetchAgentLogs, fetchAgentLogSnapshot, fetchAgentResponse, fetchAgentReasoning, fetchSelectedAgentLogSnapshot, fetchRunningAgentLogSnapshot, fetchAgentLogPage, fetchAgentLogById, triggerPrReview, replayAgentJob, stopAgentJob, RUNNING_SNAPSHOT_SERVED_MS } from './agent'
 import { readBehaviorMetrics } from './behavior-metrics'
@@ -59,7 +59,10 @@ import { ProcessLockError } from './process-lock'
 import { retryFailedPrReviews, setBehaviorCheckSlots } from './behaviors'
 import { setWorkerChatReader } from './worker-capacity'
 import { bindings as workBindings } from './chat/control-store'
-import { endJson, enforceApiRequest, httpStatus, readJson, setApiHeaders, type RequestAuthority } from './http'
+import { endJson, enforceApiRequest, httpStatus, readBuffer, readJson, setApiHeaders, type RequestAuthority } from './http'
+import { GITHUB_WEBHOOK_BODY_BYTES, isGithubWebhookPath } from '../gateway/src/github-webhook-contract'
+import { receiveGithubWebhook } from './github-webhook-store'
+import { configureGithubWebhook, githubWebhookStatus, startGithubWebhooks, stopGithubWebhooks } from './github-webhooks'
 import { stallSnapshot } from './stall-observer'
 import { CPU_SUMMARY_MAX_SECONDS, captureCpuSummary } from './cpu-summary'
 import { ChatRuntime } from './chat/runtime'
@@ -223,6 +226,7 @@ export function startPoiseRuntime(opts: CachePluginOptions = {}): void {
   recordRunningRelease()
   setCallerAccounts(callerAccounts)
   startOrganizationsRuntime()
+  if (service) startGithubWebhooks(service.publicOrigin)
   startAgentCollaboratorRuntime()
   startBehaviorsRuntime()
   startNoticesRuntime()
@@ -361,6 +365,7 @@ export async function stopPoiseRuntime(): Promise<void> {
     stop('organizations', stopOrganizationsRuntime), stop('agent_collaborator', stopAgentCollaboratorRuntime),
     stop('behaviors', stopBehaviorsRuntime), stop('notices', stopNoticesRuntime),
     stop('publication_reviews', stopPublicationReviewsRuntime), stop('github_quota', stopGithubQuotaRuntime),
+    stop('github_webhooks', stopGithubWebhooks),
     stop('ledger_health', stopLedgerHealthRuntime), stop('temporary_storage', stopTemporaryStorageRuntime),
     stop('review_checkout_pruning', stopReviewCheckoutPruning), stop('storage_maintenance', stopStorageMaintenanceRuntime),
     stop('content_finalizer', stopContentFinalizer), stop('jev', stopJev),
@@ -417,6 +422,27 @@ export function createPoiseMiddleware(opts: CachePluginOptions = {}): Connect.Ne
           return json(res, httpStatus(err, 403), { error: (err as Error).message })
         }
         if (path === '/api/mcp/read') return handleMcpRead(req, res, service, authority, chatRuntime?.instance, chatControl?.status().running)
+        if (isGithubWebhookPath(url)) {
+          if (req.method !== 'POST') return json(res, 405, { error: 'method must be POST' })
+          if (req.headers['content-type']?.split(';')[0].trim() !== 'application/json' || req.headers['content-encoding']) {
+            return json(res, 415, { error: 'webhook must be uncompressed application/json' })
+          }
+          const raw = await readBuffer(req, GITHUB_WEBHOOK_BODY_BYTES)
+          const delivery = receiveGithubWebhook(path.slice(path.lastIndexOf('/') + 1), String(req.headers['x-github-delivery'] ?? ''),
+            String(req.headers['x-github-event'] ?? ''), String(req.headers['x-hub-signature-256'] ?? ''), raw)
+          if (delivery.fresh && req.headers['x-github-event'] !== 'ping') requestOrganizationSync(delivery.repository)
+          return json(res, 202, { accepted: true, duplicate: !delivery.fresh })
+        }
+        if (url === '/api/github-webhooks') {
+          if (req.method === 'GET') return json(res, 200, { available: !!service && service.publicProtocol === 'https:', webhooks: githubWebhookStatus() })
+          if (req.method !== 'POST') return json(res, 405, { error: 'method must be GET or POST' })
+          if (!speaksForPerson(req, !!service, authority)) return json(res, 403, { error: 'webhook configuration requires the workspace owner' })
+          if (!service || service.publicProtocol !== 'https:') return json(res, 409, { error: 'GitHub webhooks require an HTTPS service workspace' })
+          const body = await readJson<Record<string, unknown>>(req)
+          if (typeof body.repository !== 'string' || typeof body.enabled !== 'boolean') return json(res, 400, { error: 'repository and enabled are required' })
+          await configureGithubWebhook(body.repository, body.enabled, service.publicOrigin)
+          return json(res, 200, { available: true, webhooks: githubWebhookStatus() })
+        }
         if (path === '/api/mcp/manager') return handleMcpControl(req, res, authority, chatControl)
         if (path === '/api/mcp/owner' && service) return handleMcpOwner(req, res, authority, service.owner)
         if (path === '/api/behavior-ledger/pr-status') {

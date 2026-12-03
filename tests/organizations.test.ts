@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3'
+import { createHmac, randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
@@ -314,6 +315,44 @@ describe('organization activation', () => {
 })
 
 describe('managed organization synchronization', () => {
+  it('coalesces durable webhook wakeups without consuming arrivals during a sync or bypassing quota', async () => {
+    const background = await import('../server/release-background')
+    const hooks = await import('../server/github-webhook-store')
+    organizations!.addOrganization('acme')
+    await ready('acme')
+    await vi.waitFor(() => expect(background.releaseBackgroundBusy()).toBe(0))
+    const hook = hooks.prepareWebhook('acme/repo')
+    database!.db.prepare('UPDATE github_webhooks SET repository_id = 7').run()
+    const deliver = () => {
+      const body = Buffer.from(JSON.stringify({ repository: { id: 7, full_name: 'acme/repo' }, issue: { number: 3, body: 'https://github.com/acme/repo/pull/988' } }))
+      hooks.receiveGithubWebhook(hook.endpoint, randomUUID(), 'issues', `sha256=${createHmac('sha256', hook.secret).update(body).digest('hex')}`, body)
+    }
+    deliver()
+    database!.db.prepare('UPDATE organizations SET last_sync_at = ?').run(Date.now() - 20_000)
+    let injected = false
+    mocks.runFile.mockClear()
+    mocks.runFile.mockImplementation(async (command, args, options) => {
+      if (command === 'github-datastore' && args[2] === 'sync' && !injected) { injected = true; deliver() }
+      return cli(command, args, options)
+    })
+    organizations!.requestOrganizationSync('acme/repo')
+    await vi.waitFor(() => expect(background.releaseBackgroundBusy()).toBe(0))
+    expect(operations('sync')).toHaveLength(1)
+    expect(hooks.webhookSyncPending('acme')).toBe(true)
+    organizations!.requestOrganizationSync('acme/repo')
+    await vi.waitFor(() => expect(background.releaseBackgroundBusy()).toBe(0))
+    expect(operations('sync')).toHaveLength(1)
+    database!.db.prepare('UPDATE organizations SET last_sync_at = ?').run(Date.now() - 11_000)
+    organizations!.requestOrganizationSync('acme/repo')
+    await vi.waitFor(() => expect(background.releaseBackgroundBusy()).toBe(0))
+    expect(operations('sync')).toHaveLength(2)
+    expect(hooks.webhookSyncPending('acme')).toBe(false)
+    deliver()
+    database!.setMeta('github_rate_limit:octocat:reset_at', String(Date.now() + 120_000))
+    organizations!.requestOrganizationSync('acme/repo')
+    expect(operations('sync')).toHaveLength(2)
+    expect(hooks.webhookSyncPending('acme')).toBe(true)
+  })
   it('refreshes stale labelled intake after lock setup exceeds 500 ms without failure backoff', async () => {
     const background = await import('../server/release-background')
     const { nativeChainOperations } = await import('../server/behavior-chain-native')

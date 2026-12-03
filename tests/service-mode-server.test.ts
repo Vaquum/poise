@@ -3,6 +3,7 @@
 // on the container network) and from its own health check (loopback), with
 // every piece of state under an isolated home folder.
 
+import { createHmac, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type Server } from 'node:http'
@@ -265,6 +266,41 @@ async function callerCalls(): Promise<Array<{ args: string[], dataDir: string | 
 }
 
 describe('Poise in service mode', () => {
+  it('receives authenticated GitHub deliveries through the production API and confines their authority', async () => {
+    const { db } = await import('../server/db')
+    const hooks = await import('../server/github-webhook-store')
+    const registration = hooks.prepareWebhook('webhook-test/repo')
+    db.prepare('UPDATE github_webhooks SET repository_id = 7 WHERE endpoint = ?').run(registration.endpoint)
+    const path = `/api/github-webhooks/${registration.endpoint}`
+    const payload = { repository: { id: 7, full_name: 'webhook-test/repo' }, issue: { number: 3, body: 'Näyttö: https://github.com/webhook-test/repo/pull/12' } }
+    const headers = { 'x-github-delivery': randomUUID(), 'x-github-event': 'issues',
+      'x-hub-signature-256': `sha256=${createHmac('sha256', registration.secret).update(JSON.stringify(payload)).digest('hex')}` }
+    const caller = { ...fromGateway('github-webhook'), origin: undefined, headers }
+    try {
+      expect((await send('POST', path, caller, payload)).json).toEqual({ accepted: true, duplicate: false })
+      expect((await send('POST', path, caller, payload)).json).toEqual({ accepted: true, duplicate: true })
+      expect(db.prepare('SELECT pull_number, issue_number FROM github_webhook_hints WHERE repository = ?').all('webhook-test/repo'))
+        .toEqual([{ pull_number: 12, issue_number: 3 }])
+      for (const scope of ['browser', 'link', 'admin']) expect((await send('POST', path, { ...fromGateway(scope), headers }, payload)).status).toBe(403)
+      for (const identity of [undefined, 'forged', signAssertion(gateway.privateKey, { scope: 'github-webhook', aud: 'workspace:someone-else' }),
+        signAssertion(gateway.privateKey, { scope: 'github-webhook', iat: 1, exp: 61 })]) {
+        expect((await send('POST', path, { ...caller, identity }, payload)).status).toBe(401)
+      }
+      expect((await send('GET', '/api/settings', caller)).status).toBe(403)
+      expect((await send('GET', path, caller)).status).toBe(405)
+      expect((await send('POST', path, { ...caller, headers: { ...headers, 'x-hub-signature-256': `sha256=${'0'.repeat(64)}` } }, payload)).status).toBe(401)
+      expect((await send('POST', path, caller, { ...payload, oversized: 'x'.repeat(2 * 1024 * 1024) })).status).toBe(413)
+      const status = await send('GET', '/api/github-webhooks', fromGateway())
+      expect(status.status).toBe(200)
+      expect(status.text).not.toContain(registration.secret)
+      expect((await send('POST', '/api/github-webhooks', fromGateway(), { repository: 12 })).status).toBe(400)
+      expect((await send('POST', '/api/github-webhooks', { ...fromGateway(), origin: undefined }, { repository: 'webhook-test/repo', enabled: true })).status).toBe(403)
+    } finally {
+      db.prepare('DELETE FROM github_webhook_hints WHERE repository = ?').run('webhook-test/repo')
+      db.prepare('DELETE FROM github_webhook_deliveries WHERE endpoint = ?').run(registration.endpoint)
+      db.prepare('DELETE FROM github_webhooks WHERE endpoint = ?').run(registration.endpoint)
+    }
+  })
   it('serves workspace identity and read capabilities through the dedicated MCP assertion', async () => {
     const mcp = { resource: 'https://poise.example.test/mcp', ownerId: 1001, handle: 'octocat', grantId: '12345678-1234-1234-1234-123456789abc' }
     const read = { name: 'poise_describe', arguments: {} }

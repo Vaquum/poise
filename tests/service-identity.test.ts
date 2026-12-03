@@ -17,7 +17,7 @@ const refused = (token: string, now = NOW) => {
 
 describe('gateway identity assertions', () => {
   it('accepts the gateway\'s assertion for this workspace in each scope', () => {
-    for (const scope of ['browser', 'link', 'admin']) {
+    for (const scope of ['browser', 'link', 'admin', 'github-webhook']) {
       expect(verifyAt(at({ scope }))).toEqual({ ok: true, assertion: { subject: OWNER, scope } })
     }
   })
@@ -114,6 +114,15 @@ describe('gateway identity assertions', () => {
 })
 
 describe('assertion scope by route', () => {
+  it('confines GitHub delivery assertions to one exact delivery route', () => {
+    const path = '/api/github-webhooks/12345678-1234-1234-1234-123456789abc'
+    expect(scopeAllowsPath('github-webhook', path)).toBe(true)
+    for (const scope of ['browser', 'link', 'admin', 'mcp'] as const) expect(scopeAllowsPath(scope, path)).toBe(false)
+    for (const other of ['/api/settings', '/api/github-webhooks', '/api/service/health', '/api/mcp/read', '/',
+      `${path}/../settings`, '/api/github-webhooks/%2e%2e/settings', `${path}?route=/api/settings`]) {
+      expect(scopeAllowsPath('github-webhook', other)).toBe(false)
+    }
+  })
   it('lets the browser reach every route', () => {
     for (const path of ['/', '/assets/app.js', '/api/settings', '/ws/chat', '/api/link/hello', '/api/service/health']) {
       expect(scopeAllowsPath('browser', path)).toBe(true)

@@ -18,6 +18,10 @@ async def review_clearance(payload: dict) -> dict:
     return await run_behavior("review_clearance", payload)
 
 
+async def repository_webhook(payload: dict) -> dict:
+    return await run_behavior("repository_webhook", payload)
+
+
 async def run_behavior(name: str, payload: dict[str, Any]) -> Any:
     if not name.isidentifier() or name.startswith("_"):
         raise UnknownBehavior(name)

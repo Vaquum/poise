@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 
 from .client import GitHubRequestError
-from .interface import close_old_pr_if_ready, issue_work, review_clearance
+from .interface import close_old_pr_if_ready, issue_work, repository_webhook, review_clearance
 from .behaviors.merge_if_ready import MergeAdmissionError
 from .behaviors.issue_work import failure_diagnostic as issue_work_failure_diagnostic
 
@@ -19,6 +19,7 @@ from .interface import chain_seed, checkout_review, review_context, approve_pr, 
 TOP_HELP = """usage: github-interface BEHAVIOR ...
 
 behaviors:
+  --repository-webhook OWNER/REPO --mode inspect|create|recover|redeliver|delete --url URL --token-user USER [--config-file FILE] [--hook-id ID] [--delivery-id ID]
   --pr-review PR [--p p2] [--since-head SHA] [--manifest-only] --expected-head SHA --token-user USER [--repository OWNER/REPO]
   --approve-pr PR --expected-head SHA --token-user USER
   --head-sha PR --token-user USER [--repository OWNER/REPO]
@@ -85,7 +86,7 @@ def main() -> None:
     if argv in (["-h"], ["--help"]):
         print(TOP_HELP)
         return
-    if not argv or argv[0] not in {"--pr-review", "--approve-pr", "--head-sha", "--list-failing-ci", "--read-failing-ci-log", "--checkout-pr-head", "--commit-work", "--issue-work", "--list-test-files", "--read-file", "--write-file", "--request-change", "--request-changes", "--reviewed-clean", "--requested-changes-addressed", "--requested-review-ready", "--review-activity-since", "--resolve-conversation", "--resolve-pr-conversations", "--resolve-nonblocking-conversations-if-ready", "--create-issue", "--create-pr-linked-issue", "--post-pr-comment", "--mergeable", "--merge-if-ready", "--merge-pr", "--pull-action-state", "--update-branch-if-behind", "--merge-candidates", "--grey-ci-candidates", "--rerun-grey-ci-if-ready", "--close-old-pr-if-ready", "--current-pr", "--pr-readiness", "--local-checkout-path", "--view-repos", "--read-issue", "--assign-issue", "--comment-issue", "--edit-issue-comment", "--issue-comments", "--sub-issues", "--checkout-repo", "--checkout-review", "--review-context", "--prune-mirrors", "--chain-seed", "--review-clearance"}:
+    if not argv or argv[0] not in {"--pr-review", "--approve-pr", "--head-sha", "--list-failing-ci", "--read-failing-ci-log", "--checkout-pr-head", "--commit-work", "--issue-work", "--list-test-files", "--read-file", "--write-file", "--request-change", "--request-changes", "--reviewed-clean", "--requested-changes-addressed", "--requested-review-ready", "--review-activity-since", "--resolve-conversation", "--resolve-pr-conversations", "--resolve-nonblocking-conversations-if-ready", "--create-issue", "--create-pr-linked-issue", "--post-pr-comment", "--mergeable", "--merge-if-ready", "--merge-pr", "--pull-action-state", "--update-branch-if-behind", "--merge-candidates", "--grey-ci-candidates", "--rerun-grey-ci-if-ready", "--close-old-pr-if-ready", "--current-pr", "--pr-readiness", "--local-checkout-path", "--view-repos", "--read-issue", "--assign-issue", "--comment-issue", "--edit-issue-comment", "--issue-comments", "--sub-issues", "--checkout-repo", "--checkout-review", "--review-context", "--prune-mirrors", "--chain-seed", "--review-clearance", "--repository-webhook"}:
         print("error: first argument must be a behavior switch\n", file=sys.stderr)
         print(TOP_HELP, file=sys.stderr)
         raise SystemExit(2)
@@ -104,7 +105,7 @@ def main() -> None:
         payload: dict[str, Any] = vars(args)
     else:
         args = _parser(argv[0]).parse_args(argv[2:])
-        key = "root" if argv[0] == "--prune-mirrors" else "path" if argv[0] in {"--read-file", "--write-file"} else "issue" if argv[0] in {"--issue-work", "--read-issue", "--assign-issue", "--comment-issue", "--edit-issue-comment", "--issue-comments", "--sub-issues", "--chain-seed"} else "repository" if argv[0] == "--checkout-repo" else "log_id" if argv[0] == "--read-failing-ci-log" else "conversation" if argv[0] == "--resolve-conversation" else "pr"
+        key = "root" if argv[0] == "--prune-mirrors" else "path" if argv[0] in {"--read-file", "--write-file"} else "issue" if argv[0] in {"--issue-work", "--read-issue", "--assign-issue", "--comment-issue", "--edit-issue-comment", "--issue-comments", "--sub-issues", "--chain-seed"} else "repository" if argv[0] in {"--checkout-repo", "--repository-webhook"} else "log_id" if argv[0] == "--read-failing-ci-log" else "conversation" if argv[0] == "--resolve-conversation" else "pr"
         payload = {key: argv[1], **vars(args)}
 
     if batch or argv[0] in {"--merge-candidates", "--grey-ci-candidates"}:
@@ -176,6 +177,7 @@ def main() -> None:
         "--review-context": review_context,
         "--chain-seed": chain_seed,
         "--review-clearance": review_clearance,
+        "--repository-webhook": repository_webhook,
     }[argv[0]]
     try:
         result = asyncio.run(behavior(payload))
@@ -221,6 +223,15 @@ def _parser(behavior: str) -> argparse.ArgumentParser:
 
 
 def _arguments(behavior: str) -> argparse.ArgumentParser:
+    if behavior == "--repository-webhook":
+        parser = argparse.ArgumentParser(prog="github-interface --repository-webhook OWNER/REPO")
+        parser.add_argument("--mode", required=True, choices=("inspect", "create", "recover", "redeliver", "delete"))
+        parser.add_argument("--url", required=True)
+        parser.add_argument("--hook-id", type=int)
+        parser.add_argument("--repository-id", type=int)
+        parser.add_argument("--delivery-id", type=int)
+        parser.add_argument("--config-file")
+        return parser
     if behavior == "--review-clearance":
         parser = argparse.ArgumentParser(prog="github-interface --review-clearance")
         parser.add_argument("--mode", required=True, choices=("snapshot", "begin", "complete"))

@@ -11,6 +11,7 @@ import { runFile } from './process'
 import { releaseBackgroundPaused, trackReleaseBackground } from './release-background'
 import { conditionCorrelation } from './logging-context'
 import { datastoreSyncFailed, datastoreSyncRecovered } from './alerts/producers'
+import { acknowledgeWebhookSync, webhookSyncPending, webhookSyncSequence } from './github-webhook-store'
 
 export interface Organization {
   login: string
@@ -72,6 +73,7 @@ db.transaction(() => {
 
 const RUNTIME_TICK_MS = 5_000
 const SYNC_INTERVAL_MS = 60_000
+const WEBHOOK_COALESCE_MS = 10_000
 const FRESHNESS_LIMIT_MS = 120_000
 // Match Caller's daily full reconciliation; incremental freshness stays per minute.
 const RECONCILE_INTERVAL_MS = 24 * 60 * 60_000
@@ -81,6 +83,16 @@ const CLI_TIMEOUT_MS = 30 * 60_000
 let timer: ReturnType<typeof setInterval> | undefined
 let stopping = false
 const jobs = new Map<string, { controller: AbortController, promise: Promise<void> }>()
+
+function syncInterval(row: OrganizationRow): number {
+  return webhookSyncPending(row.login) ? WEBHOOK_COALESCE_MS : SYNC_INTERVAL_MS
+}
+
+/** Deliveries wake the existing shared worker; they never bypass its lock, backoff or account quota. */
+export function requestOrganizationSync(repository: string): void {
+  const row = rowFor(repository.split('/')[0])
+  if (row?.managed && row.status !== 'error') launch(row.login)
+}
 
 export function normalizeOrganizationLogin(value: unknown): string {
   const login = typeof value === 'string' ? value.trim().toLowerCase() : ''
@@ -562,7 +574,7 @@ function launch(login: string): void {
     if (!initial?.managed || !initial.datastore_path) return
     const me = getMeta('me')?.trim()
     if (initial.status === 'ready' && initial.next_sync_at > Date.now()) return
-    if (initial.status === 'ready' && initial.indexed_user === me && Date.now() - initial.last_sync_at < SYNC_INTERVAL_MS) return
+    if (initial.status === 'ready' && initial.indexed_user === me && Date.now() - initial.last_sync_at < syncInterval(initial)) return
     let env: NodeJS.ProcessEnv | undefined
     try {
       const directory = dirname(initial.datastore_path)
@@ -581,11 +593,16 @@ function launch(login: string): void {
         const me = getMeta('me')?.trim()
         if (me) requireQuota(me)
         if (row.status === 'ready' && row.next_sync_at > Date.now()) return
-        if (row.status === 'ready' && row.indexed_user === me && Date.now() - row.last_sync_at < SYNC_INTERVAL_MS) return
+        if (row.status === 'ready' && row.indexed_user === me && Date.now() - row.last_sync_at < syncInterval(row)) return
+        const webhookSequence = webhookSyncSequence(login)
         if (row.status === 'initializing') stage(login, 'authenticating', generation)
         env = await githubEnvironment(me, controller.signal)
         if (row.status === 'ready') await synchronize(row, me!, controller.signal, env, generation)
         else await activate(row, me!, controller.signal, env, generation)
+        const synchronized = rowFor(login)
+        if (publishAdmitted(login, generation) && synchronized && synchronized.last_sync_at > row.last_sync_at) {
+          acknowledgeWebhookSync(login, webhookSequence)
+        }
       })
     } catch (error) {
       if (controller.signal.aborted || (error instanceof ProcessLockError && !initial.activated_at)) return
@@ -599,7 +616,7 @@ function launch(login: string): void {
           || getMeta('me')?.trim() !== me
           || failed.last_sync_at !== initial.last_sync_at || failed.next_sync_at !== initial.next_sync_at
           || failed.next_sync_at > Date.now()
-          || (failed.indexed_user === me && Date.now() - failed.last_sync_at < SYNC_INTERVAL_MS))) return
+          || (failed.indexed_user === me && Date.now() - failed.last_sync_at < syncInterval(failed)))) return
         const failures = error instanceof GitHubRateLimitError ? failed.sync_failures : failed.activated_at ? failed.sync_failures + 1 : 0
         const retryAt = error instanceof GitHubRateLimitError ? error.resetAt : failures ? Date.now() + Math.min(SYNC_INTERVAL_MS * 2 ** Math.min(failures - 1, 6), MAX_SYNC_RETRY_MS) : 0
         const failingSince = failures ? failed.sync_failing_since || Date.now() : 0

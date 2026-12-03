@@ -4,6 +4,7 @@
 
 import { verify, type KeyObject } from 'node:crypto'
 import { MCP_CONTROL_PATH, MCP_OWNER_PATH, MCP_READ_PATH, isMcpRepository, type McpGrantScope } from '../../gateway/src/mcp-contract'
+import { isGithubWebhookPath } from '../../gateway/src/github-webhook-contract'
 
 export const IDENTITY_HEADER = 'x-poise-identity'
 export const ASSERTION_ISSUER = 'poise-gateway'
@@ -13,7 +14,7 @@ const MAX_ASSERTION_BYTES = 4096
 const ED25519_SIGNATURE_BYTES = 64
 const SEGMENT = /^[A-Za-z0-9_-]+$/
 
-export const ASSERTION_SCOPES = ['browser', 'link', 'admin', 'mcp'] as const
+export const ASSERTION_SCOPES = ['browser', 'link', 'admin', 'mcp', 'github-webhook'] as const
 export type AssertionScope = typeof ASSERTION_SCOPES[number]
 
 export interface IdentityAssertion {
@@ -103,6 +104,8 @@ export function verifyIdentityAssertion(token: string, expected: AssertionExpect
 /** MCP reads require their dedicated scope. Ordinary routes retain browser,
  *  Link API and gateway service authority. */
 export function scopeAllowsPath(scope: AssertionScope, path: string): boolean {
+  if (isGithubWebhookPath(path)) return scope === 'github-webhook'
+  if (scope === 'github-webhook') return false
   if (path === MCP_READ_PATH || path === MCP_CONTROL_PATH || path === MCP_OWNER_PATH) return scope === 'mcp'
   if (scope === 'mcp') return false
   if (scope === 'browser') return true

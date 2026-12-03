@@ -271,7 +271,14 @@ threads together on their first page. Each overflowing connection follows its
 own cursor to completion. Thread summaries retain the same fields and comment
 bodies. This changes neither the polling cadence nor checks before writes.
 
-Governed reviews use the shared mirror and existing conditional head checks
+Service workspaces can register GitHub webhooks in Settings → Accounts. Signed
+deliveries become durable local change hints; an active registered hook replaces
+the per-review remote head timer. Caller reads only new local invalidations while
+idle, verifies changed inputs against GitHub, and preserves events arriving during
+a check. Registration, recovery and the wire contract are described in
+[GitHub webhook deliveries](../docs/Service-architecture.md#github-webhook-deliveries).
+
+Without an active hook, governed reviews use the shared mirror and existing conditional head checks
 to trigger input verification during provider work. An unchanged review does
 not periodically rebuild its input packet. Before publication, including
 resumed verification, Caller scans issue updates from the original packet read

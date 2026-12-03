@@ -121,10 +121,16 @@ def ordinary_restart_allowed(repository: str, number: str, actor: str, head: str
 
 def prime_input_hint(pwd: str, pr: str) -> None:
     path = os.environ.get("AGENT_INTERFACE_REVIEW_HINT_DB")
-    if not path or _input_hint.get() is not None:
+    events = os.environ.get("AGENT_INTERFACE_REVIEW_EVENTS_DB")
+    if not (path or events) or _input_hint.get() is not None:
         return
     from . import atoms, review_input_hint
-    _input_hint.set(review_input_hint.MirrorHint(Path(path), atoms.repo_name(pr, pwd), int(atoms.pr_number(pr))))
+    repository, number = atoms.repo_name(pr, pwd), int(atoms.pr_number(pr))
+    if events:
+        from .review_webhook_hint import ReviewHints
+        _input_hint.set(ReviewHints(Path(events), repository, number, Path(path) if path else None))
+    else:
+        _input_hint.set(review_input_hint.MirrorHint(Path(path), repository, number))
 
 
 def digest(value) -> str:
@@ -1350,6 +1356,8 @@ def analyze(pwd, system, text, model, behavior, pr, actor, head, seconds, reposi
                     (current.get("repository"), current.get("pull_number"), head):
                 raise ValueError("review input check returned a different target")
             moved = analysis_basis(value, "") != analysis_basis(current, "")
+            if hint is not None and hasattr(hint, "verified"):
+                hint.verified()
             progress.review_input_monitor_recovered("GitHub input check unavailable")
             return fresh if moved else None
         except (AgentPreflightError, review_budget.ReviewLimitError) as error:

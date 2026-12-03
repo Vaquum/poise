@@ -38,6 +38,7 @@ import { resolveReviewCheckout, reviewPrRef } from './review-checkout'
 import { ISSUE_REVIEW_BEHAVIOR, freezeAgentLogSnapshot, parseAgentLogPage, parseAgentLogRow, parseAgentLogStdout, scopedAgentLogs } from './agent-log-parse'
 import type { AgentLogParseReply, AgentLogParseRequest } from './agent-log-worker'
 import type { AgentLogIdentity, AgentLogSnapshot, LogEntry, QuarantinedAgentLog } from './agent-log-parse'
+import { webhookEnvironment } from './github-webhook-env'
 
 export { ISSUE_REVIEW_BEHAVIOR, freezeAgentLogSnapshot, quarantinedLogMayMatch, scopedAgentLogs } from './agent-log-parse'
 export type {
@@ -937,7 +938,7 @@ export async function triggerPrReview(
     ...reviewRoundArgs(completed, reviewCap),
   ], {
     cwd: agentCwd(),
-    env: { ...claudeSubscriptionEnvironment(), ...modelCliEnv },
+    env: { ...claudeSubscriptionEnvironment(), ...modelCliEnv, ...webhookEnvironment() },
     onExit: (result) => {
       if (claude) claudeAuth.observeProcessFailure(result)
       observeDetachedReview(correlationId)
@@ -1034,7 +1035,7 @@ export async function replayAgentJob(input: {
     ...capFlags,
   ], {
     cwd: agentCwd(),
-    env: { ...claudeSubscriptionEnvironment(), ...modelCliEnv, ...admission.reviewEnvironment },
+    env: { ...claudeSubscriptionEnvironment(), ...modelCliEnv, ...admission.reviewEnvironment, ...webhookEnvironment() },
     onExit: (result) => {
       if (claude) claudeAuth.observeProcessFailure(result)
       observeDetachedReview(correlationId)

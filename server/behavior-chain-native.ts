@@ -22,6 +22,7 @@ import { requestHeldReviewInput } from './held-review-probe'
 import { reviewClearanceOnly } from './review-clearance'
 import { diagnosticFailure } from './logging'
 import { countReviewRounds } from './db'
+import { webhookEnvironment } from './github-webhook-env'
 
 type Roster = Pick<ChainObservation, 'issueReviewers' | 'prReviewers' | 'implementer' | 'repairer' | 'approver' | 'reviewCap'>
 type Invoke = Extract<ChainDecision, { kind: 'invoke' }>
@@ -748,7 +749,7 @@ export function nativeChainOperations(org: Organization, hooks: NativeChainHooks
         const identities = ['--model', '--recovery-model'].flatMap((flag) => { const index = invocation.request.argv.indexOf(flag); return index >= 0 ? [invocation.request.argv[index + 1]] : [] })
         const env = { ...await hooks.prepare(identities),
           ...(['review-pr', 'approve-pr'].includes(invocation.behavior)
-            ? { AGENT_INTERFACE_REVIEW_HINT_DB: organizationDatastorePath(org) } : {}) }
+            ? { AGENT_INTERFACE_REVIEW_HINT_DB: organizationDatastorePath(org), ...webhookEnvironment() } : {}) }
         if (!allowed()) { release(); return false }
         requireCallerReceipts()
         await spawnDetached('agent-interface', invocation.request.argv, { cwd: invocation.request.cwd, env,

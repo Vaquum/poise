@@ -1,3 +1,4 @@
+import { webhookEnvironment } from './github-webhook-env'
 import { diagnosticIdentity, withNoticeDiagnosticIdentity } from './logging-context'
 import { diagnostic, diagnosticFailure, loggingWorkspace } from './logging'
 import { callerDiagnostic } from '../gateway/src/diagnostics/sources'
@@ -150,7 +151,7 @@ function currentOrganization(): Organization | null {
 
 function reviewInputHintEnvironment(): NodeJS.ProcessEnv {
   const org = currentOrganization()
-  return org ? { AGENT_INTERFACE_REVIEW_HINT_DB: organizationDatastorePath(org) } : {}
+  return { ...webhookEnvironment(), ...(org ? { AGENT_INTERFACE_REVIEW_HINT_DB: organizationDatastorePath(org) } : {}) }
 }
 
 export function withBehaviorOrganization<T>(orgLogin: string | undefined, operation: () => T): T {
