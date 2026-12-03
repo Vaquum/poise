@@ -881,6 +881,19 @@ export function listBehaviorLaunchClaims(key: string): BehaviorLaunchClaim[] {
   }))
 }
 
+/** Clear the physical reservation while preserving the original Call and result hold. */
+export function releaseQuarantinedReviewSlotOwned(claim: BehaviorLaunchClaim, callId: string): boolean {
+  return cachedStatement(db, `
+    UPDATE behavior_seen
+    SET launch_review_slot = NULL, launch_call_id = COALESCE(launch_call_id, ?)
+    WHERE key = ? AND target = ? AND claim_id = ? AND claim_id <> ''
+      AND launch_review_slot = ? AND launch_quarantine = 'invalid_result'
+      AND launch_requested_at = ? AND launch_correlation_id = ?
+      AND (launch_call_id IS NULL OR launch_call_id = ?)
+  `).run(callId, claim.key, claim.target, claim.claimId, claim.launchReviewSlot,
+    claim.launchRequestedAt, claim.launchCorrelationId, callId).changes === 1
+}
+
 export function getFailedBehaviorLaunch(
   key: string,
   target: string,

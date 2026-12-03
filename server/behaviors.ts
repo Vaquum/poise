@@ -86,6 +86,7 @@ import {
   reserveBehaviorReplay,
   retireBehaviorDeadLettersForTarget,
   recordSeen,
+  releaseQuarantinedReviewSlotOwned,
   releaseSeen,
   releaseSeenOwned,
   releaseFailedBehaviorLaunch,
@@ -1537,9 +1538,7 @@ function markClaimLaunched(claimId: string): void {
   if (claim) claim.launched = true
 }
 
-// A claim's check slot lives exactly as long as its active entry: worker
-// exit, durable settlement and shutdown all drop the entry, and every path
-// funnels through here.
+// Drop any check slot the active claim still owns.
 function dropActiveClaim(claimId: string): void {
   const claim = activeClaims.get(claimId)
   if (!claim) return
@@ -1977,6 +1976,29 @@ function claimLogIdentity(claim: BehaviorLaunchClaim): AgentLogIdentity {
     repo: claim.launchRepo, prId: String(claim.launchPr), behavior: claim.launchBehavior }
 }
 
+function reconcileQuarantinedReviewSlot(claim: BehaviorLaunchClaim, snapshot: AgentLogSnapshot): void {
+  if (!claim.launchReviewSlot) return
+  const identity = claimLogIdentity(claim)
+  const matching = snapshot.quarantined.filter((row) => quarantinedLogMayMatch(row, identity))
+  if (matching.length !== 1) return
+  const [row] = matching
+  const release = row.resourceRelease
+  const startedAt = Date.parse(row.startedAt ?? '')
+  if (!release || !row.id || (claim.launchCallId && row.id !== claim.launchCallId)
+    || row.correlationId !== claim.launchCorrelationId || row.repo !== claim.launchRepo
+    || row.prId !== String(claim.launchPr) || row.behavior !== claim.launchBehavior || row.source !== claim.launchSource
+    || release.actor.toLowerCase() !== claim.launchActor.toLowerCase() || release.expectedHead !== claim.launchExpectedHead
+    || !Number.isFinite(startedAt) || startedAt < Date.parse(claim.launchRequestedAt)
+    || Date.parse(release.settledAt) < startedAt
+    || snapshot.entries.some((call) => call.id === row.id || call.correlation_id === row.correlationId)) return
+
+  if (releaseQuarantinedReviewSlotOwned(claim, row.id)) {
+    const active = activeClaims.get(claim.claimId)
+    active?.releaseCheckSlot?.()
+    if (active) active.releaseCheckSlot = undefined
+  }
+}
+
 // A row at least as new as the launch records that launch's failure. An older
 // one is an earlier attempt's and says nothing about this launch.
 function launchFailureRecorded(claim: BehaviorLaunchClaim): boolean {
@@ -2191,7 +2213,7 @@ async function reconcileBehaviorLaunchClaims(
   const claims = listBehaviorLaunchClaims(behavior).filter((claim) => {
     if (claim.launchQuarantine !== 'invalid_result') return true
     retainClaimSafely(claim, claim.launchError || 'invalid agent result remains held')
-    return false
+    return !!claim.launchReviewSlot
   })
   const deadLetters = listBehaviorDeadLetters(500).filter(
     (letter) => letter.behavior === behavior && letter.callId !== null
@@ -2291,6 +2313,11 @@ async function reconcileBehaviorLaunchClaims(
       continue
     }
 
+    if (claim.launchQuarantine === 'invalid_result') {
+      reconcileQuarantinedReviewSlot(claim, snapshot)
+      continue
+    }
+
     const candidates = logs.filter(
       (row) => row.correlation_id === claim.launchCorrelationId,
     )
@@ -2319,6 +2346,7 @@ async function reconcileBehaviorLaunchClaims(
       quarantineClaim(claim, evidence.terminal ? 'invalid_result' : 'unreadable',
         `agent log row quarantined: ${evidence.terminal?.error || quarantine.error}`,
         claim.launchCallId ?? observed?.id ?? evidence.terminal?.id ?? null, evidence.mayRun)
+      reconcileQuarantinedReviewSlot(claim, snapshot)
       continue
     }
     if (claim.launchQuarantine === 'unreadable' && !observed) {

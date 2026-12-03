@@ -6,7 +6,7 @@
 
 import { parseProgress, type ModelProgress } from '../src/agent-progress'
 import { parseProcessDiagnostic, type ProcessDiagnostic } from './process-diagnostic'
-import { parseResourceOwnership, resourceReleaseContradicted, type ResourceOwnershipReceipt } from './behavior-resource-receipt'
+import { parseResourceOwnership, resourceReleaseContradicted, resourceReleaseProven, type ResourceOwnershipReceipt } from './behavior-resource-receipt'
 import { parseExecutionResourceGuard } from './behavior-resources'
 import { parseReviewCheckpoint, reviewContinuationCode, reviewContinuationNoWrite } from './review-continuation'
 
@@ -143,6 +143,14 @@ export interface QuarantinedAgentLog {
   prId: string | null
   behavior: string | null
   sessionId: string | null
+  /** Validated cleanup for the original Call, independent of its rejected continuation. */
+  resourceRelease?: Readonly<{ actor: string, expectedHead: string, settledAt: string }>
+}
+
+class ReviewContinuationEvidenceError extends Error {
+  constructor(index: number, readonly resourceRelease: QuarantinedAgentLog['resourceRelease']) {
+    super(`agent-interface log row ${index} lacks its authoritative review continuation evidence`)
+  }
 }
 
 export interface AgentLogSnapshot {
@@ -186,6 +194,8 @@ function quarantineLogEntry(value: unknown, index: number, error: unknown): Quar
     prId: text('pr_id', LOG_PR_ID),
     behavior: text('behavior'),
     sessionId: text('session_id'),
+    ...(error instanceof ReviewContinuationEvidenceError && error.resourceRelease
+      ? { resourceRelease: error.resourceRelease } : {}),
   }
 }
 
@@ -307,7 +317,13 @@ function validateLogEntry(value: unknown, index: number): LogEntry {
     head_sha: headSha, review_id: row.review_id, review_comments: row.review_comments, receipts: row.receipts, artifact: reviewArtifact })
     || finalizationContinuation)
   if (reviewContinuationCode(errorCode) && (!reviewContinuation || errorCode === 'review_continuation_required' && !checkpoint)) {
-    throw new Error(`agent-interface log row ${index} lacks its authoritative review continuation evidence`)
+    const managedLegacyReview = behavior === 'pr_review' && source === 'poise:review-new-prs'
+      || behavior === 'pr_approve' && source === 'poise:approve-prs'
+    const release = managedLegacyReview && status === 'failed' && actor && expectedHead && resourcesSettledAt
+      && resourceOwnership?.version === 2
+      && resourceReleaseProven({ resources_settled_at: resourcesSettledAt, resource_ownership: resourceOwnership, artifact }, true)
+      ? Object.freeze({ actor, expectedHead, settledAt: resourcesSettledAt }) : undefined
+    throw new ReviewContinuationEvidenceError(index, release)
   }
   const incompleteReview = (behavior === 'pr_review' || behavior === 'pr_approve') && headSha === expectedHead
     && (status === 'failed' && action === null && errorCode === 'review_incomplete'
@@ -566,7 +582,10 @@ export function parseAgentLogPage(stdout: string, source: string): AgentLogSnaps
 // Co-waiters alias one snapshot; freezing makes misuse fail loud.
 export function freezeAgentLogSnapshot(snapshot: AgentLogSnapshot): AgentLogSnapshot {
   for (const row of snapshot.entries) Object.freeze(row)
-  for (const row of snapshot.quarantined) Object.freeze(row)
+  for (const row of snapshot.quarantined) {
+    if (row.resourceRelease) Object.freeze(row.resourceRelease)
+    Object.freeze(row)
+  }
   Object.freeze(snapshot.entries)
   Object.freeze(snapshot.quarantined)
   return Object.freeze(snapshot)
