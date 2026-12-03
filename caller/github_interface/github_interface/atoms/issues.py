@@ -26,6 +26,10 @@ def _issue_link(owner: str, repo: str, pull_number: int) -> re.Pattern:
     return re.compile(re.escape(f"https://github.com/{owner}/{repo}/pull/{pull_number}") + r"(?![0-9])", re.IGNORECASE)
 
 
+def issue_scan_start() -> str:
+    return (datetime.now(UTC) - timedelta(seconds=_RECENT_ISSUE_SECONDS)).isoformat(timespec="seconds")
+
+
 def _issue_version(node: dict) -> dict:
     if (not isinstance(node, dict) or type(node.get("number")) is not int or node["number"] < 1
             or any(not isinstance(node.get(name), str) for name in ("title", "body", "state", "updatedAt"))
@@ -86,32 +90,44 @@ async def _repository_links(client: GitHubClient, owner: str, repo: str, link: r
 
 
 async def _complete_repository_links(client: GitHubClient, owner: str, repo: str,
-                                     link: re.Pattern, cached: list[dict]) -> list[dict]:
+                                     link: re.Pattern, cached: list[dict], *, since: str | None = None,
+                                     verify_cached: bool = False) -> list[dict]:
     # A repository cursor does not move an issue across pages when its link
     # changes. For a multi-page result, confirm the linked versions again
     # before using the inventory. Retry drift here, without another Search.
     previous = None
+    by_number = {issue["number"]: issue for issue in cached}
     for _ in range(3):
         try:
-            versions, pages = await _repository_links(client, owner, repo, link)
+            versions, pages = await _repository_links(client, owner, repo, link, since=since, known=by_number)
             if pages > 1 and versions != previous:
                 previous = versions
                 continue
-            by_number = {issue["number"]: issue for issue in cached}
-            async def read(number: int, version: dict) -> dict:
+            async def read(number: int, version: dict | None) -> dict:
                 old = by_number.get(number)
-                if old is not None and _matches_version(old, version):
+                if old is not None and version is not None and not verify_cached and _matches_version(old, version):
                     return old
                 current = await read_issue(client, owner, repo, number)
-                if not isinstance(current, dict) or not _matches_version(current, version):
+                if (not isinstance(current, dict) or current.get("number") != number
+                        or not isinstance(current.get("updated_at"), str)
+                        or current.get("body") is not None and not isinstance(current["body"], str)):
+                    raise ValueError("cannot verify linked issue record")
+                if version is None:
+                    updated = datetime.fromisoformat(current["updated_at"].replace("Z", "+00:00"))
+                    if updated.tzinfo is None or since is None or updated >= datetime.fromisoformat(since.replace("Z", "+00:00")):
+                        raise _IssueInventoryChanged("linked issue entered the discovery interval after its scan")
+                elif not _matches_version(current, version):
                     raise _IssueInventoryChanged("linked issue changed during repository verification")
-                return {key: value for key, value in current.items() if key != "closed_by"}
-            order = list(dict.fromkeys([*(number for number in by_number if number in versions), *versions]))
+                current = {key: value for key, value in current.items() if key != "closed_by"}
+                if old is not None and "score" in old:
+                    current["score"] = old["score"]
+                return current
+            order = list(dict.fromkeys([*(number for number in by_number if number in versions or since is not None), *versions]))
             result = []
             for start in range(0, len(order), 6):
                 # Collect the whole batch before retrying so a failed attempt
                 # cannot leave concurrent GitHub reads running into the next.
-                batch = await asyncio.gather(*(read(number, versions[number]) for number in order[start:start + 6]),
+                batch = await asyncio.gather(*(read(number, versions.get(number)) for number in order[start:start + 6]),
                                              return_exceptions=True)
                 for issue in batch:
                     if isinstance(issue, BaseException) and not isinstance(issue, _IssueInventoryChanged):
@@ -119,7 +135,8 @@ async def _complete_repository_links(client: GitHubClient, owner: str, repo: str
                 for issue in batch:
                     if isinstance(issue, BaseException):
                         raise issue
-                    result.append(issue)
+                    if link.search(issue.get("body") or ""):
+                        result.append(issue)
             return result
         except _IssueInventoryChanged:
             previous = None
@@ -167,7 +184,35 @@ async def edit_issue_comment(client: GitHubClient, owner: str, repo: str, commen
     return await client.patch(f"/repos/{owner}/{repo}/issues/comments/{comment_id}", json={"body": body})
 
 
-async def linked_issues(client: GitHubClient, owner: str, repo: str, pull_number: int) -> list[dict[str, Any]]:
+async def linked_issues(client: GitHubClient, owner: str, repo: str, pull_number: int, *,
+                        previous: list[dict] | None = None, since: str | None = None) -> list[dict[str, Any]]:
+    if previous is not None:
+        # A publication check cannot rely on Search indexing or a short
+        # lookback after a review has stopped polling live inputs.
+        if since is None:
+            return await _complete_repository_links(client, owner, repo, _issue_link(owner, repo, pull_number), previous, verify_cached=True)
+        started = datetime.fromisoformat(since.replace("Z", "+00:00"))
+        if started.tzinfo is None or started > datetime.now(UTC):
+            raise ValueError("invalid linked issue discovery start")
+        # The review pins the discovery window before its initial read. It
+        # stays fixed through analysis and does not grow with the PR's age.
+        # Search and prior links outside this interval are verified directly.
+        indexed, total, incomplete = await _linked_issue_search(client, owner, repo, pull_number)
+        known = {issue["number"]: issue for issue in [*indexed, *previous]}
+        if incomplete or total != len(indexed):
+            # A partial index cannot establish which older links exist. Keep
+            # the original complete-inventory bound instead of certifying a prefix.
+            return await _complete_repository_links(client, owner, repo, _issue_link(owner, repo, pull_number),
+                                                     list(known.values()), verify_cached=True)
+        return await _complete_repository_links(client, owner, repo, _issue_link(owner, repo, pull_number),
+                                                 list(known.values()), since=since, verify_cached=True)
+    items, total, incomplete = await _linked_issue_search(client, owner, repo, pull_number)
+    if not incomplete and total == len(items):
+        return items
+    return await _complete_repository_links(client, owner, repo, _issue_link(owner, repo, pull_number), items)
+
+
+async def _linked_issue_search(client: GitHubClient, owner: str, repo: str, pull_number: int) -> tuple[list[dict], int, bool]:
     url = f"https://github.com/{owner}/{repo}/pull/{pull_number}"
     data = await client.get("/search/issues", params={"q": f'repo:{owner}/{repo} type:issue in:body "{url}"',
                                                       "per_page": _ISSUE_PAGE})
@@ -180,9 +225,7 @@ async def linked_issues(client: GitHubClient, owner: str, repo: str, pull_number
                    or issue["number"] < 1 or "pull_request" in issue for issue in items)
             or len({issue["number"] for issue in items}) != len(items)):
         raise ValueError("GitHub linked issue Search returned invalid results")
-    if not incomplete and total == len(items):
-        return items
-    return await _complete_repository_links(client, owner, repo, _issue_link(owner, repo, pull_number), items)
+    return items, total, incomplete
 
 
 async def provisional_linked_issues(
@@ -210,7 +253,7 @@ async def provisional_linked_issues(
         old[number] = item
     url = f"https://github.com/{owner}/{repo}/pull/{pull_number}"
     link = _issue_link(owner, repo, pull_number)
-    since = (datetime.now(UTC) - timedelta(seconds=_RECENT_ISSUE_SECONDS)).isoformat(timespec="seconds")
+    since = issue_scan_start()
     result = await client.graphql(
         "query($q:String!,$owner:String!,$repo:String!,$since:DateTime,$cursor:String){"
         "search(query:$q,type:ISSUE,first:100){issueCount nodes{__typename ... on Issue{number updatedAt}}}"

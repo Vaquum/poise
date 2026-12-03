@@ -748,7 +748,7 @@ def run(pwd: str, system: str, text: str, model: Model, behavior: str,
                 current = checkpoint.live_packet
                 fresh = moved.fresh or atoms.packet(pwd, pr, actor_name, head, json.loads(current).get("p"),
                                                      reserve=VERIFICATION_RESERVE_SECONDS, manifest=True, fresh=True,
-                                                     verified_issues=json.loads(current).get("linked_issues"))
+                                                     verified_issues=atoms.issue_verification_basis(json.loads(current)))
                 if review_continuation.analysis_basis(json.loads(fresh), "") == review_continuation.analysis_basis(json.loads(current), ""):
                     raise moved.error
                 text = text.replace(packet, current, 1)

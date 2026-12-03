@@ -271,19 +271,24 @@ threads together on their first page. Each overflowing connection follows its
 own cursor to completion. Thread summaries retain the same fields and comment
 bodies. This changes neither the polling cadence nor checks before writes.
 
-Governed reviews check GitHub for live input changes every 15 seconds during
-provider work, in addition to the existing head check and mirror signals.
-These checks use GraphQL to discover recently edited issues independently of
-the Search index and verify changes against current issue reads. The mirror
-can still wake the review sooner. GitHub unavailability is reported and the
-publication fence still verifies the current inputs.
+Governed reviews use the shared mirror and existing conditional head checks
+to trigger input verification during provider work. An unchanged review does
+not periodically rebuild its input packet. Before publication, including
+resumed verification, Caller scans issue updates from the original packet read
+with a three-minute overlap and verifies prior and indexed links directly.
+The fixed window detects edits made while the review runs regardless of how
+long the PR has been open.
+Partial Search retains the existing complete-repository recovery bound.
+Changes outside the mirror's coverage can therefore restart a
+review at publication. GitHub unavailability is reported and cannot authorize
+publication from incomplete evidence.
 
 Linked-issue discovery reads up to 100 Search results in one request. If
 Search reports a partial result, Caller walks the repository's issue
 connection, where editing a link does not change the issue's place in the
 inventory. A multi-page inventory requires matching passes before publication
 can use it. Caller retries drift within the existing review budget and reports
-unresolved drift or more than 2,000 repository issues on this recovery path
+unresolved drift or more than 2,000 issues in the requested discovery interval
 instead of publishing from the truncated Search page. GitHub reads are
 observations taken over time, so changes can still arrive between reads.
 

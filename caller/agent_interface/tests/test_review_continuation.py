@@ -903,7 +903,10 @@ class TestReviewContinuation(TestCase):
         self.assertEqual(self.posts, [])
 
     def test_unchanged_idle_checkpoint_remains_usable_before_expiry(self):
+        self.stack.enter_context(patch.object(review_evidence, "admit_storage"))
         node = packet()
+        since = "2026-11-29T04:30:00Z"
+        node["pull"]["_caller_issue_since"] = since
         with self.call(node, units_per_call=6) as root:
             session = continuation.Session(json.dumps(node), MODEL.identity)
             session.require_basis(json.dumps(node))
@@ -914,10 +917,12 @@ class TestReviewContinuation(TestCase):
         with sqlite3.connect(api.DB) as conn:
             conn.execute("update calls set action='not_started',outcome='incomplete' where id=?", (root,))
             self.assertEqual(review_evidence.retire_idle(conn, now=100, clock=("boot", 10)), 1)
-        with self.call(node, self.resume(root), units_per_call=6):
-            resumed = continuation.Session(json.dumps(node), MODEL.identity)
+        fresh = {**node, "pull": {**node["pull"], "_caller_issue_since": "2026-11-29T06:00:00Z"}}
+        with self.call(fresh, self.resume(root), units_per_call=6):
+            resumed = continuation.Session(json.dumps(fresh), MODEL.identity)
             self.assertEqual(resumed.saved["checkpoint"], before["checkpoint"])
             self.assertIsNotNone(resumed.manifest)
+            self.assertEqual(json.loads(resumed.live_packet)["pull"]["_caller_issue_since"], since)
         with sqlite3.connect(api.DB) as conn:
             self.assertIsNone(review_evidence.inventory(conn, root, 0)["retired_at"])
 

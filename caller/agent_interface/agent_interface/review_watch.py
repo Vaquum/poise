@@ -21,7 +21,6 @@ PROGRESS_SECONDS = 1
 POLL_SECONDS = 30
 REVIEW_CONTEXT_POLL_SECONDS = 5
 SIGNAL_POLL_SECONDS = 1
-LIVE_INPUT_POLL_SECONDS = 15
 HEAD_TIMEOUT_SECONDS = 10
 STOP_GRACE_SECONDS = 2
 # A provider CLI stuck in its own reconnect loop (codex retries a 429 for
@@ -201,7 +200,6 @@ class ReviewWatch:
         self.head = atoms.expected_head(head)
         self.closed_target: dict | None = None
         self.input_probe = None
-        self.next_live_input_check = None
         self.input_hint = None
         self.context_sha = None
         self.context_moved = False
@@ -305,8 +303,6 @@ class ReviewWatch:
         self.input_probe_on_change = on_change
         self.context_sha = context_sha
         self.context_moved = False
-        if context_sha is not None and self.next_live_input_check is None:
-            self.next_live_input_check = monotonic() + LIVE_INPUT_POLL_SECONDS
 
     def set_input_hint(self, hint) -> None:
         self.input_hint = hint
@@ -458,8 +454,6 @@ class ReviewWatch:
                         wait = min(PROGRESS_SECONDS, max(0.001, next_head_check - monotonic()), remaining)
                         if self.input_hint is not None:
                             wait = min(wait, max(0.001, next_hint_check - monotonic()))
-                        if self.next_live_input_check is not None:
-                            wait = min(wait, max(0.001, self.next_live_input_check - monotonic()))
                         process.wait(timeout=wait)
                     except subprocess.TimeoutExpired:
                         remaining = deadline - monotonic()
@@ -468,10 +462,7 @@ class ReviewWatch:
                         now = monotonic()
                         head_due = now >= next_head_check
                         hint_due = self.input_hint is not None and now >= next_hint_check
-                        live_due = self.next_live_input_check is not None and now >= self.next_live_input_check
-                        if live_due:
-                            self.next_live_input_check = now + LIVE_INPUT_POLL_SECONDS
-                        if not (head_due or hint_due or live_due):
+                        if not (head_due or hint_due):
                             continue
                         changed = self.changed_head(min(HEAD_TIMEOUT_SECONDS, remaining)) if head_due else None
                         if head_due:
@@ -496,13 +487,11 @@ class ReviewWatch:
                         signal_due = (self.context_sha is None or self.context_moved or hint_changed) and (
                             monotonic() >= next_probe_check or (hint_version is not None and hint_version != last_probed_hint))
                         if self.input_probe is not None and pending_probe is None \
-                                and (live_due or signal_due) \
+                                and signal_due \
                                 and restart_may_be_safe(self.gate_path):
                             from .review_input_probe import InputProbe
                             pending_probe = InputProbe(self.input_probe, max(0.001, deadline - monotonic()))
                             next_probe_check = monotonic() + (head_interval() if self.context_moved else POLL_SECONDS)
-                            if self.next_live_input_check is not None:
-                                self.next_live_input_check = monotonic() + LIVE_INPUT_POLL_SECONDS
                             if hint_version is not None:
                                 last_probed_hint = hint_version
             finally:

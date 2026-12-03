@@ -10,6 +10,7 @@ from github_interface.behaviors import pr_review
 
 HEAD = "a" * 40
 BASE = "b" * 40
+ISSUE_SINCE = "2026-11-29T04:30:00Z"
 
 
 def review(identity=1, state="CHANGES_REQUESTED", head=HEAD, body="  Repair the current blocker.\n", user="Reviewer"):
@@ -23,6 +24,7 @@ class TestReviewSummaries(IsolatedAsyncioTestCase):
         self.client.token = "test-token"
         self.client.get.return_value = {"merge_base_commit": {"sha": BASE}}
         self.client.paginate.return_value = []
+        self.enterContext(patch.object(pr_review, "issue_scan_start", return_value=ISSUE_SINCE))
         self.enterContext(patch.object(pr_review, "get_pull", AsyncMock(return_value={"head": {"sha": HEAD}, "base": {"sha": BASE}})))
         for name in ("list_inline_comments", "issue_comments", "list_review_threads", "linked_issues"):
             self.enterContext(patch.object(pr_review, name, AsyncMock(return_value=[])))
@@ -83,14 +85,13 @@ class TestReviewSummaries(IsolatedAsyncioTestCase):
         prior = [{"number": 3, "updated_at": "new"}]
         verified = [{"number": 3, "updated_at": "new", "body": "verified"}]
         with tempfile.TemporaryDirectory() as directory, \
-                patch.object(pr_review, "reconcile_linked_issues", AsyncMock(return_value=verified)) as reconcile:
+                patch.object(pr_review, "linked_issues", AsyncMock(return_value=verified)) as discovery:
             path = Path(directory) / "prior.json"
             path.write_text(json.dumps(prior))
             packet = await pr_review.run(self.client, {"repository": "o/r", "pr": 1, "expected_head": HEAD,
                                                         "verified_issues": str(path)})
             self.assertEqual(packet["linked_issues"], verified)
-            pr_review.linked_issues.assert_awaited_once()
-            reconcile.assert_awaited_once_with(self.client, "o", "r", 1, prior, [])
+            discovery.assert_awaited_once_with(self.client, "o", "r", 1, previous=prior, since=ISSUE_SINCE)
 
     async def test_publication_basis_detects_54_changes_without_search_or_diff_rebuild(self):
         original = await self.packet()
@@ -108,7 +109,8 @@ class TestReviewSummaries(IsolatedAsyncioTestCase):
             pr_review.linked_issues.assert_not_awaited()
             rebuild.assert_not_awaited()
 
-    async def test_publication_basis_unchanged_still_requires_full_search_and_diff(self):
+    async def test_publication_basis_unchanged_still_requires_complete_discovery_and_diff(self):
+        pr_review.get_pull.return_value["created_at"] = "2026-11-29T00:00:00Z"
         original = await self.packet()
         pr_review.linked_issues.reset_mock()
         with tempfile.TemporaryDirectory() as directory, \
@@ -120,7 +122,48 @@ class TestReviewSummaries(IsolatedAsyncioTestCase):
             self.assertFalse(current.pop("_caller_publication_precheck"))
             self.assertEqual(current, original)
             provisional.assert_awaited_once()
-            pr_review.linked_issues.assert_awaited_once()
+            pr_review.linked_issues.assert_awaited_once_with(self.client, "o", "r", 1, previous=original["linked_issues"], since=ISSUE_SINCE)
+
+    async def test_publication_and_resumed_verification_find_unindexed_old_issue_link(self):
+        from github_interface.atoms.issues import linked_issues
+
+        pr_review.get_pull.return_value["created_at"] = "2026-01-01T00:00:00Z"
+        original = await self.packet()
+        pr_review.issue_scan_start.return_value = "2026-11-29T06:00:00Z"
+        issue = {"number": 7, "title": "New evidence", "state": "open", "updated_at": "2026-11-29T05:00:00Z",
+                 "body": "https://github.com/o/r/pull/1"}
+        async def inventory(_query, variables):
+            floor = variables["since"]
+            return {"repository": {"issues": {
+                "totalCount": 3003 if not floor or floor < ISSUE_SINCE else 1,
+                "pageInfo": {"hasNextPage": False}, "nodes": [{
+                "number": 7, "title": issue["title"], "body": issue["body"], "state": "OPEN", "updatedAt": issue["updated_at"],
+                }] if floor and floor <= issue["updated_at"] else [],
+            }}}
+        self.client.graphql.side_effect = inventory
+        async def get(path, **_kwargs):
+            if path == "/search/issues":
+                return {"total_count": 0, "items": [], "incomplete_results": False}
+            self.assertEqual(path, "/repos/o/r/issues/7")
+            return dict(issue)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(pr_review, "linked_issues", linked_issues), \
+                patch.object(pr_review, "provisional_linked_issues", AsyncMock(return_value=[])), \
+                patch.object(self.client, "get", AsyncMock(side_effect=get)), \
+                patch.object(pr_review, "review_diff", AsyncMock(return_value={
+                    key: original[key] for key in ("diff", "files", "excluded_files", "coverage", "merge_base_sha", "since_head_sha", "review_scope")
+                })):
+            for mode in ("publication_basis", "verified_issues"):
+                with self.subTest(mode=mode):
+                    path = Path(directory) / "basis.json"
+                    path.write_text(json.dumps({"packet": original, "force_issues": []}
+                                               if mode == "publication_basis" else {"issues": [], "since": ISSUE_SINCE}))
+                    current = await pr_review.run(self.client, {"repository": "o/r", "pr": 1, "expected_head": HEAD,
+                                                               mode: str(path)})
+                    self.assertEqual(current["linked_issues"], [issue])
+                    self.assertNotEqual(current["linked_issues"], original["linked_issues"])
+        self.assertEqual([call.args[1]["since"] for call in self.client.graphql.await_args_list], [ISSUE_SINCE] * 2)
 
     async def test_publication_precheck_failure_falls_back_to_full_verification(self):
         import io

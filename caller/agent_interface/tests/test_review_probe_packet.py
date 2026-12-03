@@ -8,11 +8,14 @@ import pytest
 from agent_interface import atoms
 
 
-def test_only_provisional_probe_receives_private_prior_inputs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("since", [None, "2026-11-29T04:30:00Z"])
+def test_prior_packet_options_keep_the_review_input_window(tmp_path, monkeypatch, since):
     head = "a" * 40
     pr = "https://github.com/o/r/pull/1"
     original = {"repository": "o/r", "pull_number": 1, "head_sha": head,
                 "linked_issues": [{"number": 7, "body": "retained"}]}
+    if since is not None:
+        original["pull"] = {"_caller_issue_since": since}
     seen = []
     monkeypatch.setattr(atoms.review_budget, "timeout", lambda *args, **kwargs: 30)
 
@@ -23,6 +26,7 @@ def test_only_provisional_probe_receives_private_prior_inputs(tmp_path, monkeypa
             path = Path(args[args.index(flag) + 1])
             assert os.stat(path).st_mode & 0o777 == 0o600
             expected = ({"packet": original, "force_issues": [7]} if flag != "--verified-issues"
+                        else {"issues": original["linked_issues"], "since": since} if since is not None
                         else original["linked_issues"])
             assert json.loads(path.read_text()) == expected
             seen.append((flag, path))
