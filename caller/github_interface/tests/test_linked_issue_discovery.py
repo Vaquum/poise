@@ -17,13 +17,15 @@ class Repository:
         self.churn = False
         self.unstable = False
         self.windows = []
+        self.filter_since = False
+        self.search_excludes = set()
 
     async def get(self, path, *, params=None):
         if path == "/search/issues":
             self.searches += 1
             assert params["per_page"] == 100
             assert params.get("page", 1) == 1
-            matches = [dict(row) for row in self.rows.values() if row["body"].startswith(LINK)]
+            matches = [dict(row) for row in self.rows.values() if row["body"].startswith(LINK) and row["number"] not in self.search_excludes]
             return {"total_count": len(matches), "incomplete_results": self.incomplete, "items": matches[:100]}
         self.direct_reads += 1
         return dict(self.rows[int(path.rsplit("/", 1)[1])])
@@ -38,6 +40,8 @@ class Repository:
         if not cursor and self.churn:
             self.rows[1]["title"] = f"Edited {self.graphql_requests}"
         rows = list(self.rows.values())
+        if self.filter_since and variables.get("since"):
+            rows = [row for row in rows if row["updated_at"] >= variables["since"]]
         selected = rows[cursor:cursor + 100]
         next_cursor = cursor + len(selected)
         def node(issue):
@@ -58,6 +62,22 @@ class Repository:
 
 
 class TestLinkedIssueDiscovery(IsolatedAsyncioTestCase):
+    async def test_large_historical_repository_verifies_lifetime_changes_and_older_known_links(self):
+        client = Repository(3003)
+        for row in client.rows.values():
+            row.update(body="unrelated", updated_at="2026-11-01T00:00:00Z")
+        client.rows[1]["body"] = LINK
+        previous = [dict(client.rows[1]), {**client.rows[2], "body": LINK}]
+        client.rows[2]["updated_at"] = "2026-12-01T00:00:00Z"
+        client.rows[3003].update(body=LINK, updated_at="2026-12-01T00:00:00Z")
+        client.search_excludes = {3003}
+        client.filter_since = True
+        since = "2026-11-29T00:00:00Z"
+        found = await linked_issues(client, "o", "r", 12, previous=previous, since=since)
+        self.assertCountEqual(found, [client.rows[1], client.rows[3003]])
+        self.assertEqual((client.searches, client.graphql_requests, client.direct_reads), (1, 1, 3))
+        self.assertEqual(client.windows, [since])
+
     async def test_final_verification_discovers_old_links_without_search_or_recent_window(self):
         client = Repository(3)
         client.rows[1]["body"] = client.rows[3]["body"] = "unrelated"

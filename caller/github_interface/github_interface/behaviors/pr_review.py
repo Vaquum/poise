@@ -107,7 +107,7 @@ async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
                             else previous["linked_issues"])
             if not isinstance(prior_issues, list):
                 raise ValueError("verification basis lacks linked issues")
-            issues = await linked_issues(client, owner, repo, pull_number, previous=prior_issues)
+            issues = await linked_issues(client, owner, repo, pull_number, previous=prior_issues, since=pull.get("created_at"))
             issues = await reconcile_linked_issues(client, owner, repo, pull_number, prior_issues, issues)
         else:
             issues = await linked_issues(client, owner, repo, pull_number)

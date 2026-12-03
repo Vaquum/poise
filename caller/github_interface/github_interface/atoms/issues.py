@@ -86,14 +86,14 @@ async def _repository_links(client: GitHubClient, owner: str, repo: str, link: r
 
 
 async def _complete_repository_links(client: GitHubClient, owner: str, repo: str,
-                                     link: re.Pattern, cached: list[dict]) -> list[dict]:
+                                     link: re.Pattern, cached: list[dict], *, since: str | None = None) -> list[dict]:
     # A repository cursor does not move an issue across pages when its link
     # changes. For a multi-page result, confirm the linked versions again
     # before using the inventory. Retry drift here, without another Search.
     previous = None
     for _ in range(3):
         try:
-            versions, pages = await _repository_links(client, owner, repo, link)
+            versions, pages = await _repository_links(client, owner, repo, link, since=since)
             if pages > 1 and versions != previous:
                 previous = versions
                 continue
@@ -168,11 +168,23 @@ async def edit_issue_comment(client: GitHubClient, owner: str, repo: str, commen
 
 
 async def linked_issues(client: GitHubClient, owner: str, repo: str, pull_number: int, *,
-                        previous: list[dict] | None = None) -> list[dict[str, Any]]:
+                        previous: list[dict] | None = None, since: str | None = None) -> list[dict[str, Any]]:
     if previous is not None:
         # A publication check cannot rely on Search indexing or a short
         # lookback after a review has stopped polling live inputs.
-        return await _complete_repository_links(client, owner, repo, _issue_link(owner, repo, pull_number), previous)
+        if since is None:
+            return await _complete_repository_links(client, owner, repo, _issue_link(owner, repo, pull_number), previous)
+        created = datetime.fromisoformat(since.replace("Z", "+00:00"))
+        if created.tzinfo is None or created > datetime.now(UTC):
+            raise ValueError("invalid linked issue discovery start")
+        # The PR's immutable creation time covers its entire lifetime, not a
+        # moving monitoring window. Historical inventory size is irrelevant.
+        # Search and prior links outside this interval are verified directly.
+        indexed = await linked_issues(client, owner, repo, pull_number)
+        known = {issue["number"]: issue for issue in [*indexed, *previous]}
+        discovered = await _complete_repository_links(client, owner, repo, _issue_link(owner, repo, pull_number),
+                                                       list(known.values()), since=since)
+        return await reconcile_linked_issues(client, owner, repo, pull_number, list(known.values()), discovered)
     url = f"https://github.com/{owner}/{repo}/pull/{pull_number}"
     data = await client.get("/search/issues", params={"q": f'repo:{owner}/{repo} type:issue in:body "{url}"',
                                                       "per_page": _ISSUE_PAGE})

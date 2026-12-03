@@ -109,6 +109,7 @@ class TestReviewSummaries(IsolatedAsyncioTestCase):
             rebuild.assert_not_awaited()
 
     async def test_publication_basis_unchanged_still_requires_complete_discovery_and_diff(self):
+        pr_review.get_pull.return_value["created_at"] = "2026-11-29T00:00:00Z"
         original = await self.packet()
         pr_review.linked_issues.reset_mock()
         with tempfile.TemporaryDirectory() as directory, \
@@ -120,7 +121,7 @@ class TestReviewSummaries(IsolatedAsyncioTestCase):
             self.assertFalse(current.pop("_caller_publication_precheck"))
             self.assertEqual(current, original)
             provisional.assert_awaited_once()
-            pr_review.linked_issues.assert_awaited_once_with(self.client, "o", "r", 1, previous=original["linked_issues"])
+            pr_review.linked_issues.assert_awaited_once_with(self.client, "o", "r", 1, previous=original["linked_issues"], since="2026-11-29T00:00:00Z")
 
     async def test_publication_and_resumed_verification_find_unindexed_old_issue_link(self):
         from github_interface.atoms.issues import linked_issues

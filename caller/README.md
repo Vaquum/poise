@@ -275,8 +275,9 @@ Governed reviews use the shared mirror and existing conditional head checks
 to trigger input verification during provider work. An unchanged review does
 not periodically rebuild its input packet. Before publication, including
 resumed verification, Caller reads the complete repository issue connection
-and verifies linked versions independently of Search and the monitor's recent
-issue window. Changes outside the mirror's coverage can therefore restart a
+since the PR's creation and verifies prior and indexed links directly when
+outside that interval. This discovers unindexed changes throughout the PR's
+lifetime without scanning its entire historical repository. Changes outside the mirror's coverage can therefore restart a
 review at publication. GitHub unavailability is reported and cannot authorize
 publication from incomplete evidence.
 
@@ -285,7 +286,7 @@ Search reports a partial result, Caller walks the repository's issue
 connection, where editing a link does not change the issue's place in the
 inventory. A multi-page inventory requires matching passes before publication
 can use it. Caller retries drift within the existing review budget and reports
-unresolved drift or more than 2,000 repository issues on this recovery path
+unresolved drift or more than 2,000 issues in the requested discovery interval
 instead of publishing from the truncated Search page. GitHub reads are
 observations taken over time, so changes can still arrive between reads.
 
