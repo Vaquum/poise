@@ -1977,7 +1977,9 @@ function claimLogIdentity(claim: BehaviorLaunchClaim): AgentLogIdentity {
 }
 
 function reconcileQuarantinedReviewSlot(claim: BehaviorLaunchClaim, snapshot: AgentLogSnapshot): void {
-  if (!claim.launchReviewSlot) return
+  const requestedAt = Date.parse(claim.launchRequestedAt)
+  if (!claim.launchReviewSlot || !Number.isFinite(requestedAt)
+    || claim.launchCorrelationId !== claim.claimId || claim.launchSource !== `poise:${claim.key}`) return
   const identity = claimLogIdentity(claim)
   const matching = snapshot.quarantined.filter((row) => quarantinedLogMayMatch(row, identity))
   if (matching.length !== 1) return
@@ -1988,7 +1990,7 @@ function reconcileQuarantinedReviewSlot(claim: BehaviorLaunchClaim, snapshot: Ag
     || row.correlationId !== claim.launchCorrelationId || row.repo !== claim.launchRepo
     || row.prId !== String(claim.launchPr) || row.behavior !== claim.launchBehavior || row.source !== claim.launchSource
     || release.actor.toLowerCase() !== claim.launchActor.toLowerCase() || release.expectedHead !== claim.launchExpectedHead
-    || !Number.isFinite(startedAt) || startedAt < Date.parse(claim.launchRequestedAt)
+    || !Number.isFinite(startedAt) || startedAt < requestedAt
     || Date.parse(release.settledAt) < startedAt
     || snapshot.entries.some((call) => call.id === row.id || call.correlation_id === row.correlationId)) return
 
@@ -2210,17 +2212,19 @@ async function reconcileBehaviorLaunchClaims(
   behavior: 'review-new-prs' | 'approve-prs',
   fresh = false,
 ): Promise<void> {
+  const heldSlots: BehaviorLaunchClaim[] = []
   const claims = listBehaviorLaunchClaims(behavior).filter((claim) => {
     if (claim.launchQuarantine !== 'invalid_result') return true
     retainClaimSafely(claim, claim.launchError || 'invalid agent result remains held')
-    return !!claim.launchReviewSlot
+    if (claim.launchReviewSlot) heldSlots.push(claim)
+    return false
   })
   const deadLetters = listBehaviorDeadLetters(500).filter(
     (letter) => letter.behavior === behavior && letter.callId !== null
       && !quarantineBlocksLogCorrection(letter.behavior, letter.target),
   )
   const failedClaims = failedBehaviorLaunches(behavior).filter((claim) => claim.launchQuarantine !== 'invalid_result')
-  if (claims.length === 0 && deadLetters.length === 0 && failedClaims.length === 0) return
+  if (claims.length === 0 && heldSlots.length === 0 && deadLetters.length === 0 && failedClaims.length === 0) return
 
   let snapshot: AgentLogSnapshot
   try {
@@ -2231,6 +2235,8 @@ async function reconcileBehaviorLaunchClaims(
     for (const failed of failedClaims) quarantineFailedClaim(failed, 'unreadable', message)
     throw error
   }
+  for (const claim of heldSlots) reconcileQuarantinedReviewSlot(claim, snapshot)
+  if (claims.length === 0 && deadLetters.length === 0 && failedClaims.length === 0) return
   const logs = snapshot.entries
   for (const failed of failedClaims) {
     const call = logs.find((row) => row.id === failed.launchCallId)
@@ -2310,11 +2316,6 @@ async function reconcileBehaviorLaunchClaims(
     const requestedAtMs = Date.parse(claim.launchRequestedAt)
     if (!Number.isFinite(requestedAtMs)) {
       deadLetterClaim(claim, 'launch watermark is invalid; retained to prevent duplicate launch')
-      continue
-    }
-
-    if (claim.launchQuarantine === 'invalid_result') {
-      reconcileQuarantinedReviewSlot(claim, snapshot)
       continue
     }
 
