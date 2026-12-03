@@ -10,7 +10,8 @@ describe('durable behavior quarantine', () => {
       const claim = launched.database.listBehaviorLaunchClaims(behavior)[0]
       expect(claim.launchReviewSlot).toBeTruthy()
       const id = 'a'.repeat(32)
-      const settledAt = Date.now()
+      const startedAt = claim.launchRequestedAt
+      const settledAt = Date.parse(startedAt) + 1_000
       const namespace = { callId: id, correlation: claim.launchCorrelationId, state: 'settled', settled_at: settledAt / 1000,
         controller: { version: 1, instance: 'b'.repeat(32) },
         binding: { pid: 104, start: '12', namespace: 'pid:[91]', owner: { pid: 102, start: '10' },
@@ -22,6 +23,7 @@ describe('durable behavior quarantine', () => {
       const call = agentLog({
         id, behavior: claim.launchBehavior, actor: claim.launchActor, source: claim.launchSource,
         expected_head: claim.launchExpectedHead, correlation_id: claim.launchCorrelationId,
+        started_at: startedAt, started_at_precise: startedAt,
         completed_at: new Date(settledAt).toISOString(), status: 'failed',
         error_code: 'review_continuation_held', error: 'invalid retained continuation',
         artifact: { phase: 'reviewing', review_response: {} },
