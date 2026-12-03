@@ -1186,6 +1186,9 @@ Behavior run metrics reuse the existing Caller snapshot and direct-run ledger.
 Optional quarantine source/start hints limit reporting uncertainty; they never
 change execution or replay authority. [Run analytics](Behavior-Contract.md#run-analytics)
 defines historical diagnostic compatibility and scoped metric availability.
+For a legacy PR review or approval with a quarantined continuation, the original
+version 2 cleanup receipt can release its shared check slot. Poise matches the
+receipt to one exact Caller invocation and preserves the result quarantine.
 
 Overview's *Answer here* lists Behaviors' diagnostics: red Poise faults, amber
 conditions that need the person and folded grey automatic recovery, with grouped

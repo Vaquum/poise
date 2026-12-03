@@ -1,7 +1,80 @@
 import { describe, expect, it, vi } from 'vitest'
+import { CheckSemaphore } from '../server/check-semaphore'
 import { mocks, pr, HEAD_SHA, NEXT_HEAD_SHA, loadModules, restartModules, resetLogCache, arrangeCli, agentLog, launchReviewBeforeCrash, launchApprovalBeforeCrash, fixture } from './behaviors-runtime-fixture'
 
 describe('durable behavior quarantine', () => {
+  it.each(['review-new-prs', 'approve-prs'] as const)('releases the %s slot only after exact cleanup of the quarantined Call', async (behavior) => {
+    vi.stubEnv('POISE_NATIVE_CONTROL', 'fixture')
+    try {
+      const launched = behavior === 'review-new-prs' ? await launchReviewBeforeCrash() : await launchApprovalBeforeCrash()
+      const claim = launched.database.listBehaviorLaunchClaims(behavior)[0]
+      expect(claim.launchReviewSlot).toBeTruthy()
+      const id = 'a'.repeat(32)
+      const startedAt = claim.launchRequestedAt
+      const settledAt = Date.parse(startedAt) + 1_000
+      const namespace = { callId: id, correlation: claim.launchCorrelationId, state: 'settled', settled_at: settledAt / 1000,
+        controller: { version: 1, instance: 'b'.repeat(32) },
+        binding: { pid: 104, start: '12', namespace: 'pid:[91]', owner: { pid: 102, start: '10' },
+          holder: { pid: 103, start: '11' }, epoch: { boot: 'test-epoch', init_start: '1', namespace_dev: '2', namespace_ino: '3' } } }
+      const ownership = { version: 2, namespace, errors: [], roots: [{
+        path: '/isolated/call', state: 'reclaimed', device: '1', inode: '2',
+        parent_device: '1', parent_inode: '3', reclaimed_at: settledAt / 1000,
+      }] }
+      const call = agentLog({
+        id, behavior: claim.launchBehavior, actor: claim.launchActor, source: claim.launchSource,
+        expected_head: claim.launchExpectedHead, correlation_id: claim.launchCorrelationId,
+        started_at: startedAt, started_at_precise: startedAt,
+        completed_at: new Date(settledAt).toISOString(), status: 'failed',
+        error_code: 'review_continuation_held', error: 'invalid retained continuation',
+        artifact: { phase: 'reviewing', review_response: {} },
+        resources_settled_at: new Date(settledAt).toISOString(),
+        resource_ownership: ownership,
+      })
+      const loaded = await restartModules()
+      const slots = new CheckSemaphore(() => 1)
+      loaded.behaviors.setBehaviorCheckSlots(slots)
+      loaded.behaviors.startBehaviorsRuntime()
+
+      for (const rows of [
+        [{ ...call, resources_settled_at: null }],
+        [{ ...call, resource_ownership: { ...ownership, process_pending: true } }],
+        [{ ...call, resource_ownership: { ...ownership, namespace: { ...namespace, callId: 'c'.repeat(32) } } }],
+        [{ ...call, expected_head: NEXT_HEAD_SHA }],
+        [call, { ...call, id: 'c'.repeat(32), status: 'running', error_code: null, resource_ownership: null, resources_settled_at: null }],
+      ]) {
+        fixture.agentLogs = rows
+        await resetLogCache()
+        await loaded.behaviors.runEnabledBehaviorsOnce()
+        expect(slots.stats().behaviorRunning).toBe(1)
+        expect(loaded.database.listBehaviorLaunchClaims(behavior)[0]).toMatchObject({
+          launchQuarantine: 'invalid_result', launchReviewSlot: claim.launchReviewSlot,
+        })
+      }
+
+      fixture.agentLogs = [call]
+      await resetLogCache()
+      await loaded.behaviors.runEnabledBehaviorsOnce()
+      expect(slots.stats().behaviorRunning).toBe(0)
+      expect(loaded.database.listBehaviorLaunchClaims(behavior)[0]).toMatchObject({
+        launchCallId: id, launchQuarantine: 'invalid_result', claimId: claim.claimId,
+      })
+      expect(loaded.database.listBehaviorLaunchClaims(behavior)[0].launchReviewSlot).toBeUndefined()
+      expect(loaded.database.listBehaviorDeadLetters()).toEqual([expect.objectContaining({ target: claim.target })])
+      expect(mocks.spawnDetached).toHaveBeenCalledOnce()
+
+      const restarted = await restartModules()
+      restarted.behaviors.startBehaviorsRuntime()
+      await restarted.behaviors.runEnabledBehaviorsOnce()
+      expect(restarted.behaviors.getBehaviorCheckSlots().stats().behaviorRunning).toBe(0)
+      if (behavior === 'review-new-prs') {
+        fixture.listedPrs.push({ ...pr, number: 18, url: `https://github.com/${pr.repo}/pull/18` })
+        await restarted.behaviors.runEnabledBehaviorsOnce()
+        expect(mocks.spawnDetached).toHaveBeenCalledTimes(2)
+        expect(mocks.spawnDetached.mock.lastCall![1]).toContain('#18')
+      }
+    } finally { vi.unstubAllEnvs() }
+  })
+
   it.each(['review-new-prs', 'approve-prs'] as const)('retains later corruption of an already failed %s launch after logs are revised', async (behavior) => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-07-15T12:00:00.000Z'))
