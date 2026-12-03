@@ -1,4 +1,4 @@
-import { webhookEnvironment } from './github-webhook-store'
+import { webhookEnvironment } from './github-webhook-env'
 import { diagnosticIdentity, withNoticeDiagnosticIdentity } from './logging-context'
 import { diagnostic, diagnosticFailure, loggingWorkspace } from './logging'
 import { callerDiagnostic } from '../gateway/src/diagnostics/sources'

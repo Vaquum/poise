@@ -1,5 +1,4 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { resolve } from 'node:path'
 import { db, getMeta } from './db'
 import { HttpError } from './http'
 import { GITHUB_WEBHOOK_EVENTS } from '../gateway/src/github-webhook-contract'
@@ -64,11 +63,6 @@ export function pruneWebhookDeliveries(): void {
     db.prepare('DELETE FROM github_webhook_deliveries WHERE received_at < ?').run(before)
     db.prepare('DELETE FROM github_webhook_redeliveries WHERE attempted_at < ?').run(before)
   }).immediate()
-}
-
-export function webhookEnvironment(): NodeJS.ProcessEnv {
-  return process.env.POISE_MODE === 'service' && db.name !== ':memory:'
-    ? { AGENT_INTERFACE_REVIEW_EVENTS_DB: resolve(db.name) } : {}
 }
 
 export function webhookSyncSequence(login: string): number {

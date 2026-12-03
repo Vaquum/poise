@@ -22,7 +22,7 @@ import { requestHeldReviewInput } from './held-review-probe'
 import { reviewClearanceOnly } from './review-clearance'
 import { diagnosticFailure } from './logging'
 import { countReviewRounds } from './db'
-import { webhookEnvironment } from './github-webhook-store'
+import { webhookEnvironment } from './github-webhook-env'
 
 type Roster = Pick<ChainObservation, 'issueReviewers' | 'prReviewers' | 'implementer' | 'repairer' | 'approver' | 'reviewCap'>
 type Invoke = Extract<ChainDecision, { kind: 'invoke' }>
