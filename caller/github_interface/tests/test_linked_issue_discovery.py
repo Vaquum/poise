@@ -79,13 +79,40 @@ class TestLinkedIssueDiscovery(IsolatedAsyncioTestCase):
         client.rows[2]["updated_at"] = "2026-12-01T00:00:00Z"
         client.rows[3003].update(body=LINK, updated_at="2026-12-01T00:00:00Z")
         client.search_excludes = {3003}
-        client.incomplete = True
         client.filter_since = True
         since = "2026-11-29T00:00:00Z"
         found = await linked_issues(client, "o", "r", 12, previous=previous, since=since)
         self.assertCountEqual(found, [client.rows[1], client.rows[3003]])
         self.assertEqual((client.searches, client.graphql_requests, client.direct_reads), (1, 1, 3))
         self.assertEqual(client.windows, [since])
+
+    async def test_partial_search_keeps_complete_discovery_for_links_older_than_pr_creation(self):
+        client = Repository(2)
+        client.rows[1].update(body="unrelated", updated_at="2026-11-01T00:00:00Z")
+        client.rows[2].update(body=LINK, updated_at="2026-11-01T00:00:00Z")
+        client.incomplete = True
+        client.search_excludes = {2}
+        client.filter_since = True
+        found = await linked_issues(client, "o", "r", 12, previous=[], since="2026-11-29T00:00:00Z")
+        self.assertEqual(found, [client.rows[2]])
+        self.assertEqual(client.windows, [None])
+        large = Repository(3003)
+        large.incomplete = True
+        with self.assertRaisesRegex(ValueError, "exceeds the review read limit"):
+            await linked_issues(large, "o", "r", 12, previous=[], since="2026-11-29T00:00:00Z")
+
+    async def test_complete_inventory_drops_a_deleted_search_hit_without_a_failing_direct_read(self):
+        client = Repository(1)
+        stale = dict(client.rows[1])
+        client.rows.clear()
+        original_get = client.get
+        async def get(path, *, params=None):
+            if path == "/search/issues":
+                return {"total_count": 1, "incomplete_results": True, "items": [stale]}
+            return await original_get(path, params=params)
+        client.get = get
+        self.assertEqual(await linked_issues(client, "o", "r", 12), [])
+        self.assertEqual(client.direct_reads, 0)
 
     async def test_a_verified_row_is_not_reread_and_replaced_with_a_later_partial_link_move(self):
         client = Repository(2)

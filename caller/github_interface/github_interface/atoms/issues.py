@@ -118,7 +118,7 @@ async def _complete_repository_links(client: GitHubClient, owner: str, repo: str
                 if old is not None and "score" in old:
                     current["score"] = old["score"]
                 return current
-            order = list(dict.fromkeys([*by_number, *versions]))
+            order = list(dict.fromkeys([*(number for number in by_number if number in versions or since is not None), *versions]))
             result = []
             for start in range(0, len(order), 6):
                 # Collect the whole batch before retrying so a failed attempt
@@ -193,8 +193,13 @@ async def linked_issues(client: GitHubClient, owner: str, repo: str, pull_number
         # The PR's immutable creation time covers its entire lifetime, not a
         # moving monitoring window. Historical inventory size is irrelevant.
         # Search and prior links outside this interval are verified directly.
-        indexed, _total, _incomplete = await _linked_issue_search(client, owner, repo, pull_number)
+        indexed, total, incomplete = await _linked_issue_search(client, owner, repo, pull_number)
         known = {issue["number"]: issue for issue in [*indexed, *previous]}
+        if incomplete or total != len(indexed):
+            # A partial index cannot establish which older links exist. Keep
+            # the original complete-inventory bound instead of certifying a prefix.
+            return await _complete_repository_links(client, owner, repo, _issue_link(owner, repo, pull_number),
+                                                     list(known.values()), verify_cached=True)
         return await _complete_repository_links(client, owner, repo, _issue_link(owner, repo, pull_number),
                                                  list(known.values()), since=since, verify_cached=True)
     items, total, incomplete = await _linked_issue_search(client, owner, repo, pull_number)

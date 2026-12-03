@@ -277,7 +277,9 @@ not periodically rebuild its input packet. Before publication, including
 resumed verification, Caller reads the complete repository issue connection
 since the PR's creation and verifies prior and indexed links directly when
 outside that interval. This discovers unindexed changes throughout the PR's
-lifetime without scanning its entire historical repository. Changes outside the mirror's coverage can therefore restart a
+lifetime without scanning its entire historical repository when Search is complete.
+Partial Search retains the existing complete-repository recovery bound.
+Changes outside the mirror's coverage can therefore restart a
 review at publication. GitHub unavailability is reported and cannot authorize
 publication from incomplete evidence.
 
