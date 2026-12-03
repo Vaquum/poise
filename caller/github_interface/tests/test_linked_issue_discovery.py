@@ -16,6 +16,7 @@ class Repository:
         self.swap_links = False
         self.churn = False
         self.unstable = False
+        self.windows = []
 
     async def get(self, path, *, params=None):
         if path == "/search/issues":
@@ -29,6 +30,7 @@ class Repository:
 
     async def graphql(self, _query, variables):
         self.graphql_requests += 1
+        self.windows.append(variables.get("since"))
         cursor = int(variables.get("cursor") or "0")
         if cursor == 100 and self.swap_links:
             self.rows[50]["body"], self.rows[202]["body"] = "unlinked", LINK
@@ -56,6 +58,33 @@ class Repository:
 
 
 class TestLinkedIssueDiscovery(IsolatedAsyncioTestCase):
+    async def test_final_verification_discovers_old_links_without_search_or_recent_window(self):
+        client = Repository(3)
+        client.rows[1]["body"] = client.rows[3]["body"] = "unrelated"
+        client.rows[2]["updated_at"] = "2026-11-29T05:00:00Z"
+        found = await linked_issues(client, "o", "r", 12, previous=[])
+        self.assertEqual(found, [client.rows[2]])
+        self.assertEqual((client.searches, client.graphql_requests), (0, 1))
+        self.assertEqual(client.windows, [None])
+
+    async def test_final_verification_preserves_complete_multi_page_link_swap_checks(self):
+        client = Repository()
+        previous = [dict(row) for row in client.rows.values() if row["body"] == LINK]
+        client.swap_links = True
+        found = await linked_issues(client, "o", "r", 12, previous=previous)
+        self.assertCountEqual(found, [row for row in client.rows.values() if row["body"] == LINK])
+        self.assertNotIn(50, [row["number"] for row in found])
+        self.assertIn(202, [row["number"] for row in found])
+        self.assertEqual((client.searches, client.graphql_requests), (0, 9))
+
+    async def test_final_verification_refuses_incomplete_repository_evidence(self):
+        client = Repository()
+        client.unstable = True
+        with self.assertRaisesRegex(RuntimeError, "bounded repository verification"):
+            await linked_issues(client, "o", "r", 12, previous=[])
+        self.assertEqual(client.searches, 0)
+        self.assertLessEqual(client.graphql_requests, 9)
+
     async def test_same_count_link_swap_cannot_mix_pages_before_publication(self):
         client = Repository()
         client.swap_links = True

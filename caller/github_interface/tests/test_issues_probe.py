@@ -33,6 +33,12 @@ class ProbeClient:
     async def graphql(self, query, variables):
         self.charge_graphql()
         self.graphql_requests += 1
+        if "q" not in variables:
+            nodes = [{"number": issue["number"], "title": issue["title"], "body": issue["body"],
+                      "state": issue["state"].upper(), "updatedAt": issue["updated_at"]}
+                     for issue in self.issues.values()]
+            return {"repository": {"issues": {"nodes": nodes, "totalCount": len(nodes),
+                                               "pageInfo": {"hasNextPage": False}}}}
         assert 'repo:o/r type:issue in:body "https://github.com/o/r/pull/1"' == variables["q"]
         nodes = [{"__typename": "Issue", "number": number, "updatedAt": issue["updated_at"]}
                  for number, issue in self.issues.items()]
@@ -59,7 +65,7 @@ class TestProvisionalLinkedIssues(IsolatedAsyncioTestCase):
         head, base = "a" * 40, "b" * 40
         client = ProbeClient()
         for number in range(1, 6):
-            client.issues[number] = {"number": number, "updated_at": "same",
+            client.issues[number] = {"number": number, "updated_at": "same", "title": f"Issue {number}", "state": "open",
                                      "body": f"https://github.com/o/r/pull/1 issue {number}"}
         pull = {"head": {"sha": head}, "base": {"sha": base}, "user": {"login": "author"}, "title": "title"}
         source = {"diff": "+changed", "files": [{"filename": "file.py", "status": "modified"}],
@@ -95,7 +101,7 @@ class TestProvisionalLinkedIssues(IsolatedAsyncioTestCase):
             client.charge_rest(300)
             for _ in range(18):
                 client.charge_graphql()
-            self.assertEqual((client.search_requests, client.graphql_requests), (26, 20))
+            self.assertEqual((client.search_requests, client.graphql_requests), (6, 40))
             self.assertLess(client.rest_points, 900)
             self.assertLess(client.graphql_points, 2000)
 
@@ -103,7 +109,8 @@ class TestProvisionalLinkedIssues(IsolatedAsyncioTestCase):
         from github_interface.behaviors import pr_review
         head, base = "a" * 40, "b" * 40
         client = ProbeClient()
-        client.issues[1] = {"number": 1, "updated_at": "same", "body": "https://github.com/o/r/pull/1 original"}
+        client.issues[1] = {"number": 1, "updated_at": "same", "body": "https://github.com/o/r/pull/1 original",
+                            "title": "Issue 1", "state": "open"}
         pull = {"head": {"sha": head}, "base": {"sha": base}, "user": {"login": "author"}, "title": "title"}
         source = {"diff": "+changed", "files": [{"filename": "file.py", "status": "modified"}],
                   "excluded_files": [], "coverage": "complete", "merge_base_sha": base,
@@ -131,7 +138,7 @@ class TestProvisionalLinkedIssues(IsolatedAsyncioTestCase):
             path = Path(directory) / "basis.json"
             for change in range(54):
                 client.issues[1] = {"number": 1, "updated_at": "same",
-                                    "body": f"https://github.com/o/r/pull/1 evidence {change}"}
+                                    "body": f"https://github.com/o/r/pull/1 evidence {change}", "title": "Issue 1", "state": "open"}
                 path.write_text(json.dumps({"packet": previous, "force_issues": [1]}))
                 previous = await pr_review.run(client, {**payload, "publication_basis": str(path)})
                 self.assertTrue(previous.pop("_caller_publication_precheck"))
@@ -147,7 +154,7 @@ class TestProvisionalLinkedIssues(IsolatedAsyncioTestCase):
             current = await pr_review.run(client, {**payload, "publication_basis": str(path)})
             self.assertFalse(current.pop("_caller_publication_precheck"))
             self.assertEqual(current, previous)
-            self.assertEqual(client.search_requests, 7)
+            self.assertEqual(client.search_requests, 6)
             rebuild.assert_awaited_once()
             self.assertLess(client.rest_points, 900)
             self.assertLess(client.graphql_points, 2000)
@@ -273,7 +280,7 @@ class TestProvisionalLinkedIssues(IsolatedAsyncioTestCase):
         head, base = "a" * 40, "b" * 40
         client = ProbeClient()
         client.issues[1] = {"number": 1, "updated_at": "2026-11-29T05:00:00Z",
-                            "body": "https://github.com/o/r/pull/1", "score": 1.0}
+                            "body": "https://github.com/o/r/pull/1", "score": 1.0, "title": "Issue 1", "state": "open"}
         pull = {"head": {"sha": head}, "base": {"sha": base}, "user": {"login": "author"}}
         source = {"diff": "+changed", "files": [{"filename": "file.py", "status": "modified"}],
                   "excluded_files": [], "coverage": "complete", "merge_base_sha": base,
@@ -300,7 +307,7 @@ class TestProvisionalLinkedIssues(IsolatedAsyncioTestCase):
             path = Path(directory) / "packet.json"
             for change in range(54):
                 client.issues[1] = {"number": 1, "updated_at": f"2026-11-29T05:00:{change + 1:02d}Z",
-                                    "body": f"https://github.com/o/r/pull/1 evidence {change}"}
+                                    "body": f"https://github.com/o/r/pull/1 evidence {change}", "title": "Issue 1", "state": "open"}
                 path.write_text(json.dumps({"packet": previous, "force_issues": [1]}))
                 previous = await pr_review.run(client, {**payload, "provisional_packet": str(path)})
                 self.assertTrue(previous["linked_issues"][0]["body"].endswith(str(change)))
@@ -314,7 +321,7 @@ class TestProvisionalLinkedIssues(IsolatedAsyncioTestCase):
             rebuild.assert_not_awaited()
             path.write_text(json.dumps(previous["linked_issues"]))
             await pr_review.run(client, {**payload, "verified_issues": str(path)})
-            self.assertEqual(client.search_requests, 7)
+            self.assertEqual(client.search_requests, 6)
             rebuild.assert_awaited_once()
             self.assertLess(client.rest_points, 900)
             self.assertLess(client.graphql_points, 2000)

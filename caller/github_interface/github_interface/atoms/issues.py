@@ -167,7 +167,12 @@ async def edit_issue_comment(client: GitHubClient, owner: str, repo: str, commen
     return await client.patch(f"/repos/{owner}/{repo}/issues/comments/{comment_id}", json={"body": body})
 
 
-async def linked_issues(client: GitHubClient, owner: str, repo: str, pull_number: int) -> list[dict[str, Any]]:
+async def linked_issues(client: GitHubClient, owner: str, repo: str, pull_number: int, *,
+                        previous: list[dict] | None = None) -> list[dict[str, Any]]:
+    if previous is not None:
+        # A publication check cannot rely on Search indexing or a short
+        # lookback after a review has stopped polling live inputs.
+        return await _complete_repository_links(client, owner, repo, _issue_link(owner, repo, pull_number), previous)
     url = f"https://github.com/{owner}/{repo}/pull/{pull_number}"
     data = await client.get("/search/issues", params={"q": f'repo:{owner}/{repo} type:issue in:body "{url}"',
                                                       "per_page": _ISSUE_PAGE})

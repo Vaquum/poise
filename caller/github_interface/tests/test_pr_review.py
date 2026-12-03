@@ -108,7 +108,7 @@ class TestReviewSummaries(IsolatedAsyncioTestCase):
             pr_review.linked_issues.assert_not_awaited()
             rebuild.assert_not_awaited()
 
-    async def test_publication_basis_unchanged_still_requires_full_search_and_diff(self):
+    async def test_publication_basis_unchanged_still_requires_complete_discovery_and_diff(self):
         original = await self.packet()
         pr_review.linked_issues.reset_mock()
         with tempfile.TemporaryDirectory() as directory, \
@@ -120,7 +120,40 @@ class TestReviewSummaries(IsolatedAsyncioTestCase):
             self.assertFalse(current.pop("_caller_publication_precheck"))
             self.assertEqual(current, original)
             provisional.assert_awaited_once()
-            pr_review.linked_issues.assert_awaited_once()
+            pr_review.linked_issues.assert_awaited_once_with(self.client, "o", "r", 1, previous=original["linked_issues"])
+
+    async def test_publication_and_resumed_verification_find_unindexed_old_issue_link(self):
+        from github_interface.atoms.issues import linked_issues
+
+        original = await self.packet()
+        issue = {"number": 7, "title": "New evidence", "state": "open", "updated_at": "2026-11-29T05:00:00Z",
+                 "body": "https://github.com/o/r/pull/1"}
+        self.client.graphql.return_value = {"repository": {"issues": {
+            "totalCount": 1, "pageInfo": {"hasNextPage": False}, "nodes": [{
+                "number": 7, "title": issue["title"], "body": issue["body"], "state": "OPEN", "updatedAt": issue["updated_at"],
+            }],
+        }}}
+        async def read_issue_only(path, **_kwargs):
+            self.assertEqual(path, "/repos/o/r/issues/7")
+            return dict(issue)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(pr_review, "linked_issues", linked_issues), \
+                patch.object(pr_review, "provisional_linked_issues", AsyncMock(return_value=[])), \
+                patch.object(self.client, "get", AsyncMock(side_effect=read_issue_only)), \
+                patch.object(pr_review, "review_diff", AsyncMock(return_value={
+                    key: original[key] for key in ("diff", "files", "excluded_files", "coverage", "merge_base_sha", "since_head_sha", "review_scope")
+                })):
+            for mode in ("publication_basis", "verified_issues"):
+                with self.subTest(mode=mode):
+                    path = Path(directory) / "basis.json"
+                    path.write_text(json.dumps({"packet": original, "force_issues": []}
+                                               if mode == "publication_basis" else []))
+                    current = await pr_review.run(self.client, {"repository": "o/r", "pr": 1, "expected_head": HEAD,
+                                                               mode: str(path)})
+                    self.assertEqual(current["linked_issues"], [issue])
+                    self.assertNotEqual(current["linked_issues"], original["linked_issues"])
+        self.assertTrue(all(call.args[1].get("since") is None for call in self.client.graphql.await_args_list))
 
     async def test_publication_precheck_failure_falls_back_to_full_verification(self):
         import io

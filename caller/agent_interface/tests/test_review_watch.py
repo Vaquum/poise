@@ -465,24 +465,20 @@ class TestSupervisedProcess(TestCase):
             self.assertEqual(read.call_count, 1)
             self.assertFalse(watch.head_conditional_supported)
 
-    def test_live_probe_without_head_or_mirror_change_revokes_old_review(self):
-        from agent_interface.review_continuation import InputsChanged
-
+    def test_unchanged_review_does_not_read_inputs_periodically(self):
         probes = []
         def probe(_timeout, _runner):
             probes.append("live")
-            return '{"changed":"discussion"}' if len(probes) == 2 else None
 
         with patch.multiple(review_watch, POLL_SECONDS=10, REVIEW_CONTEXT_POLL_SECONDS=10,
-                            LIVE_INPUT_POLL_SECONDS=.05, STOP_GRACE_SECONDS=.02), \
+                            STOP_GRACE_SECONDS=.02), \
+                patch.object(review_watch, "LIVE_INPUT_POLL_SECONDS", .03, create=True), \
                 ReviewWatch("/tmp", PR, "bit-mis", HEAD) as watch, \
-                patch.object(watch, "changed_head") as head_check, self.assertRaises(InputsChanged) as changed:
+                patch.object(watch, "changed_head") as head_check:
             watch.set_input_probe(probe, context_sha="a" * 64)
-            self.run_worker(watch, "import time; time.sleep(5)", timeout=2)
-        self.assertEqual(probes, ["live", "live"])
+            self.run_worker(watch, "import time; time.sleep(.15)", timeout=2)
+        self.assertEqual(probes, [])
         head_check.assert_not_called()
-        self.assertEqual(changed.exception.packet, '{"changed":"discussion"}')
-        self.assertTrue(changed.exception.gate_revoked)
 
     def test_slow_input_check_does_not_block_a_finished_provider(self):
         with ReviewWatch("/tmp", PR, "bit-mis", HEAD) as watch:

@@ -271,12 +271,14 @@ threads together on their first page. Each overflowing connection follows its
 own cursor to completion. Thread summaries retain the same fields and comment
 bodies. This changes neither the polling cadence nor checks before writes.
 
-Governed reviews check GitHub for live input changes every 15 seconds during
-provider work, in addition to the existing head check and mirror signals.
-These checks use GraphQL to discover recently edited issues independently of
-the Search index and verify changes against current issue reads. The mirror
-can still wake the review sooner. GitHub unavailability is reported and the
-publication fence still verifies the current inputs.
+Governed reviews use the shared mirror and existing conditional head checks
+to trigger input verification during provider work. An unchanged review does
+not periodically rebuild its input packet. Before publication, including
+resumed verification, Caller reads the complete repository issue connection
+and verifies linked versions independently of Search and the monitor's recent
+issue window. Changes outside the mirror's coverage can therefore restart a
+review at publication. GitHub unavailability is reported and cannot authorize
+publication from incomplete evidence.
 
 Linked-issue discovery reads up to 100 Search results in one request. If
 Search reports a partial result, Caller walks the repository's issue

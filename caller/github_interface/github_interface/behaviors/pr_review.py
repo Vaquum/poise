@@ -102,11 +102,15 @@ async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
     if prior_file is not None:
         issues = await provisional_linked_issues(client, owner, repo, pull_number, previous.get("linked_issues"), force=force)
     else:
-        issues = await linked_issues(client, owner, repo, pull_number)
         if verified_file is not None or publication_file is not None:
             prior_issues = (json.loads(Path(verified_file).read_text()) if verified_file is not None
                             else previous["linked_issues"])
+            if not isinstance(prior_issues, list):
+                raise ValueError("verification basis lacks linked issues")
+            issues = await linked_issues(client, owner, repo, pull_number, previous=prior_issues)
             issues = await reconcile_linked_issues(client, owner, repo, pull_number, prior_issues, issues)
+        else:
+            issues = await linked_issues(client, owner, repo, pull_number)
     context["linked_issues"] = issues
     packet_diff = _retained_diff(previous, context, base, since, bool(options)) if prior_file is not None else None
     if packet_diff is None:
