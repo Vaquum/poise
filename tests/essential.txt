@@ -138,5 +138,6 @@ tests/behaviors-preparation.test.ts
 tests/behaviors-repo-skips-api.test.ts
 tests/notification-evidence.test.ts
 tests/organizations-api.test.ts
+tests/ui-registry.test.ts
 
 tests/github-webhooks.test.ts
