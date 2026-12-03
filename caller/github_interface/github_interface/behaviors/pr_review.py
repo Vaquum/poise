@@ -6,7 +6,7 @@ from pathlib import Path
 
 import httpx
 
-from github_interface.atoms.issues import issue_comments, linked_issues, provisional_linked_issues
+from github_interface.atoms.issues import issue_comments, issue_scan_start, linked_issues, provisional_linked_issues
 from github_interface.atoms.pulls import (
     get_pull,
     list_inline_comments,
@@ -29,6 +29,7 @@ async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
     required_head = expected_head(payload)
     since = parse_since_head(payload)
     p = _p(payload.get("p"))
+    issue_since = issue_scan_start()
 
     pull = await get_pull(client, owner, repo, pull_number)
     actual_head = expected_head({"expected_head": (pull.get("head") or {}).get("sha")})
@@ -45,7 +46,7 @@ async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
     publication_file = payload.get("publication_basis")
     if sum(value is not None for value in (prior_file, verified_file, publication_file)) > 1:
         raise ValueError("cannot combine review input modes")
-    previous = force = None
+    previous = force = prior_issues = None
     if prior_file is not None or publication_file is not None:
         # This packet is a monitoring hint only. Publication requires a new
         # packet without this option, even when this read succeeds.
@@ -59,6 +60,16 @@ async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
         if (not isinstance(force, list) or len(force) > 100
                 or any(type(value) is not int or value < 1 for value in force) or len(set(force)) != len(force)):
             raise ValueError("invalid changed issue identities")
+        issue_since = previous.get("pull", {}).get("_caller_issue_since", issue_since)
+    if verified_file is not None:
+        retained = json.loads(Path(verified_file).read_text())
+        if isinstance(retained, dict):
+            issue_since = retained.get("since", issue_since)
+            prior_issues = retained.get("issues")
+        else:
+            prior_issues = retained
+    if not isinstance(issue_since, str):
+        raise ValueError("invalid linked issue discovery start")
 
     author = str((pull.get("user") or {}).get("login") or "").lower()
     reviewer = str(payload.get("token_user") or "").lower()
@@ -70,7 +81,7 @@ async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
         "head_sha": required_head,
         "p": f"p{p}",
         "instructions": _instructions(p),
-        "pull": pull,
+        "pull": {**pull, "_caller_issue_since": issue_since},
         "existing_inline_comments": _comment_summary(rest_comments),
         "author_pr_comments": _author_comment_summary(public_comments, pull),
         "review_threads": threads,
@@ -103,11 +114,11 @@ async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
         issues = await provisional_linked_issues(client, owner, repo, pull_number, previous.get("linked_issues"), force=force)
     else:
         if verified_file is not None or publication_file is not None:
-            prior_issues = (json.loads(Path(verified_file).read_text()) if verified_file is not None
-                            else previous["linked_issues"])
+            if publication_file is not None:
+                prior_issues = previous["linked_issues"]
             if not isinstance(prior_issues, list):
                 raise ValueError("verification basis lacks linked issues")
-            issues = await linked_issues(client, owner, repo, pull_number, previous=prior_issues, since=pull.get("created_at"))
+            issues = await linked_issues(client, owner, repo, pull_number, previous=prior_issues, since=issue_since)
         else:
             issues = await linked_issues(client, owner, repo, pull_number)
     context["linked_issues"] = issues

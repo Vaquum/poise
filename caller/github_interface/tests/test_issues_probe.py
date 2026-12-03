@@ -101,7 +101,7 @@ class TestProvisionalLinkedIssues(IsolatedAsyncioTestCase):
             client.charge_rest(300)
             for _ in range(18):
                 client.charge_graphql()
-            self.assertEqual((client.search_requests, client.graphql_requests), (6, 40))
+            self.assertEqual((client.search_requests, client.graphql_requests), (26, 40))
             self.assertLess(client.rest_points, 900)
             self.assertLess(client.graphql_points, 2000)
 
@@ -154,7 +154,7 @@ class TestProvisionalLinkedIssues(IsolatedAsyncioTestCase):
             current = await pr_review.run(client, {**payload, "publication_basis": str(path)})
             self.assertFalse(current.pop("_caller_publication_precheck"))
             self.assertEqual(current, previous)
-            self.assertEqual(client.search_requests, 6)
+            self.assertEqual(client.search_requests, 7)
             rebuild.assert_awaited_once()
             self.assertLess(client.rest_points, 900)
             self.assertLess(client.graphql_points, 2000)
@@ -321,7 +321,7 @@ class TestProvisionalLinkedIssues(IsolatedAsyncioTestCase):
             rebuild.assert_not_awaited()
             path.write_text(json.dumps(previous["linked_issues"]))
             await pr_review.run(client, {**payload, "verified_issues": str(path)})
-            self.assertEqual(client.search_requests, 6)
+            self.assertEqual(client.search_requests, 7)
             rebuild.assert_awaited_once()
             self.assertLess(client.rest_points, 900)
             self.assertLess(client.graphql_points, 2000)

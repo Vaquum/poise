@@ -726,6 +726,13 @@ class Session:
             self.state = self.read(saved["checkpoint"])
             self.manifest = self.read(saved["manifest"])
             self.packet = self.read(self.manifest["packet"])
+            # A resumed analysis still covers changes since its original
+            # packet, including edits that happened between invocations.
+            since = json.loads(self.packet)["pull"].get("_caller_issue_since")
+            if since is not None:
+                live = json.loads(packet)
+                live["pull"]["_caller_issue_since"] = since
+                self.live_packet = json.dumps(live, ensure_ascii=False, separators=(",", ":"))
         else:
             self.state = {"unit": 0, "results": [], "inspection": [], "pending": [],
                           "provisional": [], "verified": {}, "stalled": 0}

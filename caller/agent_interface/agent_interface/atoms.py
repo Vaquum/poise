@@ -215,7 +215,7 @@ def packet(
     command_runner=None,
     provisional_packet: dict | None = None,
     force_issues: list[int] | None = None,
-    verified_issues: list[dict] | None = None,
+    verified_issues: list[dict] | dict | None = None,
     publication_basis: dict | None = None,
 ) -> str:
     from . import review_continuation, review_stages
@@ -398,6 +398,12 @@ def analysis_policy(system: str, text: str, packet: str) -> str:
     return system + "\n" + (base.replace(packet, "<pinned packet>", 1) if packet else base)
 
 
+def issue_verification_basis(packet: dict) -> list[dict] | dict | None:
+    issues = packet.get("linked_issues")
+    since = (packet.get("pull") or {}).get("_caller_issue_since")
+    return {"issues": issues, "since": since} if since is not None else issues
+
+
 def fresh_review_packet(pwd: str, pr: str, actor_name: str, head: str, original: str, timeout=None, command_runner=None,
                         *, provisional=False, force_issues=None, publication_precheck=False) -> str:
     previous = json.loads(original)
@@ -411,7 +417,7 @@ def fresh_review_packet(pwd: str, pr: str, actor_name: str, head: str, original:
         options["provisional_packet" if provisional else "publication_basis"] = previous
         options["force_issues"] = force_issues
     elif isinstance(previous.get("linked_issues"), list):
-        options["verified_issues"] = previous["linked_issues"]
+        options["verified_issues"] = issue_verification_basis(previous)
     try:
         fresh = packet(pwd, pr, actor_name, head, previous.get("p"), previous.get("since_head_sha"),
                        manifest=False, **options)
@@ -480,7 +486,7 @@ def publication_review_packet(pwd: str, pr: str, actor_name: str, head: str, ori
                                         publication_precheck=True, force_issues=hints)
                     if early else fresh_review_packet(pwd, pr, actor_name, head, original))
         options = ({"publication_basis": previous, "force_issues": hints} if early
-                   else {"verified_issues": previous.get("linked_issues")})
+                   else {"verified_issues": issue_verification_basis(previous)})
         return packet(pwd, pr, actor_name, head, previous.get("p"), previous.get("since_head_sha"),
                       reserve=reserve, manifest=previous.get("diff_deferred") is True, fresh=True, **options)
     def verified() -> str:

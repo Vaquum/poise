@@ -274,10 +274,10 @@ bodies. This changes neither the polling cadence nor checks before writes.
 Governed reviews use the shared mirror and existing conditional head checks
 to trigger input verification during provider work. An unchanged review does
 not periodically rebuild its input packet. Before publication, including
-resumed verification, Caller reads the complete repository issue connection
-since the PR's creation and verifies prior and indexed links directly when
-outside that interval. This discovers unindexed changes throughout the PR's
-lifetime without scanning its entire historical repository when Search is complete.
+resumed verification, Caller scans issue updates from the original packet read
+with a three-minute overlap and verifies prior and indexed links directly.
+The fixed window detects edits made while the review runs regardless of how
+long the PR has been open.
 Partial Search retains the existing complete-repository recovery bound.
 Changes outside the mirror's coverage can therefore restart a
 review at publication. GitHub unavailability is reported and cannot authorize

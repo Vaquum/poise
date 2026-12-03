@@ -26,6 +26,10 @@ def _issue_link(owner: str, repo: str, pull_number: int) -> re.Pattern:
     return re.compile(re.escape(f"https://github.com/{owner}/{repo}/pull/{pull_number}") + r"(?![0-9])", re.IGNORECASE)
 
 
+def issue_scan_start() -> str:
+    return (datetime.now(UTC) - timedelta(seconds=_RECENT_ISSUE_SECONDS)).isoformat(timespec="seconds")
+
+
 def _issue_version(node: dict) -> dict:
     if (not isinstance(node, dict) or type(node.get("number")) is not int or node["number"] < 1
             or any(not isinstance(node.get(name), str) for name in ("title", "body", "state", "updatedAt"))
@@ -187,11 +191,11 @@ async def linked_issues(client: GitHubClient, owner: str, repo: str, pull_number
         # lookback after a review has stopped polling live inputs.
         if since is None:
             return await _complete_repository_links(client, owner, repo, _issue_link(owner, repo, pull_number), previous, verify_cached=True)
-        created = datetime.fromisoformat(since.replace("Z", "+00:00"))
-        if created.tzinfo is None or created > datetime.now(UTC):
+        started = datetime.fromisoformat(since.replace("Z", "+00:00"))
+        if started.tzinfo is None or started > datetime.now(UTC):
             raise ValueError("invalid linked issue discovery start")
-        # The PR's immutable creation time covers its entire lifetime, not a
-        # moving monitoring window. Historical inventory size is irrelevant.
+        # The review pins the discovery window before its initial read. It
+        # stays fixed through analysis and does not grow with the PR's age.
         # Search and prior links outside this interval are verified directly.
         indexed, total, incomplete = await _linked_issue_search(client, owner, repo, pull_number)
         known = {issue["number"]: issue for issue in [*indexed, *previous]}
@@ -249,7 +253,7 @@ async def provisional_linked_issues(
         old[number] = item
     url = f"https://github.com/{owner}/{repo}/pull/{pull_number}"
     link = _issue_link(owner, repo, pull_number)
-    since = (datetime.now(UTC) - timedelta(seconds=_RECENT_ISSUE_SECONDS)).isoformat(timespec="seconds")
+    since = issue_scan_start()
     result = await client.graphql(
         "query($q:String!,$owner:String!,$repo:String!,$since:DateTime,$cursor:String){"
         "search(query:$q,type:ISSUE,first:100){issueCount nodes{__typename ... on Issue{number updatedAt}}}"

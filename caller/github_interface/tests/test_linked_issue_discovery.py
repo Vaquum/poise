@@ -70,7 +70,7 @@ class TestLinkedIssueDiscovery(IsolatedAsyncioTestCase):
         self.assertEqual(found, [client.rows[1]])
         self.assertEqual(client.direct_reads, 1)
 
-    async def test_large_historical_repository_verifies_lifetime_changes_and_older_known_links(self):
+    async def test_large_historical_repository_verifies_review_window_changes_and_older_known_links(self):
         client = Repository(3003)
         for row in client.rows.values():
             row.update(body="unrelated", updated_at="2026-11-01T00:00:00Z")
