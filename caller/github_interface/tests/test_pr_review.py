@@ -83,14 +83,13 @@ class TestReviewSummaries(IsolatedAsyncioTestCase):
         prior = [{"number": 3, "updated_at": "new"}]
         verified = [{"number": 3, "updated_at": "new", "body": "verified"}]
         with tempfile.TemporaryDirectory() as directory, \
-                patch.object(pr_review, "reconcile_linked_issues", AsyncMock(return_value=verified)) as reconcile:
+                patch.object(pr_review, "linked_issues", AsyncMock(return_value=verified)) as discovery:
             path = Path(directory) / "prior.json"
             path.write_text(json.dumps(prior))
             packet = await pr_review.run(self.client, {"repository": "o/r", "pr": 1, "expected_head": HEAD,
                                                         "verified_issues": str(path)})
             self.assertEqual(packet["linked_issues"], verified)
-            pr_review.linked_issues.assert_awaited_once()
-            reconcile.assert_awaited_once_with(self.client, "o", "r", 1, prior, [])
+            discovery.assert_awaited_once_with(self.client, "o", "r", 1, previous=prior, since=None)
 
     async def test_publication_basis_detects_54_changes_without_search_or_diff_rebuild(self):
         original = await self.packet()

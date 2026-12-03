@@ -79,12 +79,55 @@ class TestLinkedIssueDiscovery(IsolatedAsyncioTestCase):
         client.rows[2]["updated_at"] = "2026-12-01T00:00:00Z"
         client.rows[3003].update(body=LINK, updated_at="2026-12-01T00:00:00Z")
         client.search_excludes = {3003}
+        client.incomplete = True
         client.filter_since = True
         since = "2026-11-29T00:00:00Z"
         found = await linked_issues(client, "o", "r", 12, previous=previous, since=since)
         self.assertCountEqual(found, [client.rows[1], client.rows[3003]])
         self.assertEqual((client.searches, client.graphql_requests, client.direct_reads), (1, 1, 3))
         self.assertEqual(client.windows, [since])
+
+    async def test_a_verified_row_is_not_reread_and_replaced_with_a_later_partial_link_move(self):
+        client = Repository(2)
+        client.rows[1].update(body=LINK + " fresh", updated_at="2026-12-01T00:00:00Z")
+        client.rows[2].update(body="unrelated", updated_at="2026-12-01T00:00:00Z")
+        reads = 0
+        original_get = client.get
+        async def get(path, *, params=None):
+            nonlocal reads
+            if path == "/search/issues":
+                client.searches += 1
+                return {"total_count": 1, "incomplete_results": False,
+                        "items": [{**client.rows[1], "body": LINK + " stale"}]}
+            if path.endswith("/1"):
+                reads += 1
+                if reads == 2:
+                    client.rows[1]["body"], client.rows[2]["body"] = "unrelated", LINK
+            return await original_get(path, params=params)
+        client.get = get
+        found = await linked_issues(client, "o", "r", 12, previous=[], since="2026-11-29T00:00:00Z")
+        self.assertEqual([row["number"] for row in found], [1])
+        self.assertEqual(found[0]["body"], LINK + " fresh")
+        self.assertEqual(reads, 1)
+
+    async def test_observed_entry_into_the_interval_retries_discovery_instead_of_omitting_both_links(self):
+        client = Repository(2)
+        client.rows[1].update(body=LINK, updated_at="2026-11-01T00:00:00Z")
+        client.rows[2].update(body="unrelated", updated_at="2026-11-01T00:00:00Z")
+        client.filter_since = True
+        original_get = client.get
+        moved = False
+        async def get(path, *, params=None):
+            nonlocal moved
+            if path.endswith("/1") and not moved:
+                moved = True
+                client.rows[1].update(body="unrelated", updated_at="2026-12-01T00:00:00Z")
+                client.rows[2].update(body=LINK, updated_at="2026-12-01T00:00:00Z")
+            return await original_get(path, params=params)
+        client.get = get
+        found = await linked_issues(client, "o", "r", 12, previous=[], since="2026-11-29T00:00:00Z")
+        self.assertEqual([row["number"] for row in found], [2])
+        self.assertEqual(client.graphql_requests, 2)
 
     async def test_final_verification_discovers_old_links_without_search_or_recent_window(self):
         client = Repository(3)

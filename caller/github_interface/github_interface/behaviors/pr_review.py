@@ -6,7 +6,7 @@ from pathlib import Path
 
 import httpx
 
-from github_interface.atoms.issues import issue_comments, linked_issues, provisional_linked_issues, reconcile_linked_issues
+from github_interface.atoms.issues import issue_comments, linked_issues, provisional_linked_issues
 from github_interface.atoms.pulls import (
     get_pull,
     list_inline_comments,
@@ -108,7 +108,6 @@ async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
             if not isinstance(prior_issues, list):
                 raise ValueError("verification basis lacks linked issues")
             issues = await linked_issues(client, owner, repo, pull_number, previous=prior_issues, since=pull.get("created_at"))
-            issues = await reconcile_linked_issues(client, owner, repo, pull_number, prior_issues, issues)
         else:
             issues = await linked_issues(client, owner, repo, pull_number)
     context["linked_issues"] = issues
