@@ -172,6 +172,10 @@ export const SETTINGS: Registry = {
     },
     'set.term.close': { name: 'Close', kind: 'Action', what: 'Closes this terminal.', does: 'A sign-in still waiting for you stops, and nothing changes.' },
     'set.gh': { name: 'GitHub CLI', kind: 'Setting', what: 'The GitHub accounts gh holds. Poise reads and writes GitHub as them.', now: nowOf, source: 'gh auth status.' },
+    'set.github-webhooks': {
+      name: 'GitHub webhooks', kind: 'Setting', what: 'Choose which repositories send review updates to this workspace.',
+      does: 'The workspace owner can enable delivery with a GitHub account that administers the repository. After Poise receives a signed delivery from GitHub, the row shows Receiving updates.'
+    },
     'set.gh.row': { name: 'GitHub account', kind: 'Display', what: 'An account gh holds, and whether it is active, your GitHub account or your automation account (both named in General).', now: itemNow },
     'set.google': { name: 'Google accounts', kind: 'Setting', what: 'The Google accounts Editor publishes to Google Docs as, and reads Google’s comments as. Up to ten.', now: nowOf },
     'set.google.row': { name: 'Google account', kind: 'Display', what: 'A connected Google account.', now: itemNow, values: [['Connected', 'Editor can publish as it.'], ['Needs sign-in', 'Its sign-in expired; Reconnect.']] },
