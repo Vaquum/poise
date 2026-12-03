@@ -11,6 +11,7 @@ import type { SshKey } from '../../../../server/ssh-keys'
 import { accountsHtml, fetchAccounts } from '../../../views/connected-accounts'
 import { fetchSshKeys, sshKeysHtml } from '../../../views/ssh-keys'
 import { googleAccountsSection } from '../../../views/google-accounts'
+import { githubWebhooksSection } from '../../../views/github-webhooks'
 import { fetchGatewayAccount, type GatewayAccount } from '../../../gateway-client'
 import type { TerminalPanel } from '../../../views/terminal-panel'
 import { poiseLinkSection, type PoiseLinkSection } from './classic/poise-link'
@@ -150,6 +151,14 @@ export const ACCOUNTS: SectionDef = {
           void google.section.refresh()
         } },
     ]
+    if (ctx.service) rows.push({ key: 'github-webhooks', group: 'GitHub', label: 'GitHub webhooks', type: 'custom', wide: true,
+      gloss: 'Receive review updates directly from GitHub for each enabled repository.',
+      findText: () => 'github webhook review updates repository',
+      control: () => '<div class="set-acc" data-github-webhooks></div>',
+      mounted: (el) => {
+        const host = el.querySelector<HTMLElement>('[data-github-webhooks]')
+        if (host) void githubWebhooksSection(host).refresh()
+      } })
     if (link) {
       const section = link
       rows.push({ key: 'link.pair', ref: 'set.link-pair', group: 'Poise Link', label: 'Poise Link', type: 'custom', wide: true,

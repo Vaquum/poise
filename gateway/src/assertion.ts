@@ -1,6 +1,6 @@
 import { randomBytes, sign, type KeyObject } from 'node:crypto'
 
-export type Scope = 'browser' | 'link' | 'admin' | 'mcp'
+export type Scope = 'browser' | 'link' | 'admin' | 'mcp' | 'github-webhook'
 
 export const ASSERTION_ISSUER = 'poise-gateway'
 export const ASSERTION_LIFETIME_SECONDS = 60

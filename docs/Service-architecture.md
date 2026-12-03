@@ -247,6 +247,64 @@ the workspace.
   single-label domain such as `localhost` is refused in any mode, because
   `poise_bind` cannot span it.
 
+## GitHub webhook deliveries
+
+In an HTTPS service workspace, Settings → Accounts → GitHub webhooks enables
+individual repositories followed by that workspace. `GET /api/github-webhooks`
+returns availability and registration/delivery status without secrets;
+`POST /api/github-webhooks` takes `{ repository, enabled }` and requires the
+owner's browser authority and Origin. Local development retains its existing
+GitHub reads and cannot register a public callback.
+
+The workspace calls `github-interface --repository-webhook OWNER/REPO` with an
+explicit `--token-user`, immutable repository/hook IDs when known, and its own
+HTTPS callback URL. The modes are `inspect`, `create`, `recover`, `redeliver`
+and `delete`. Creation reads its secret from a temporary mode-0600 file, never
+command arguments or output. A durable creation intent precedes the single
+creation attempt. A lost response is reconciled by exact callback URL; another
+creation requires the owner to disable and enable that registration explicitly.
+Permission refusals and contradictory identities are visible errors.
+
+GitHub sends `pull_request`, `issues`, `issue_comment`, `pull_request_review`,
+`pull_request_review_comment` and `pull_request_review_thread` events to
+`POST /api/github-webhooks/<uuid>` on the workspace host. The gateway requires
+an allowed owner, POST, bounded framing and GitHub signature/delivery headers,
+then forwards the unchanged body with `github-webhook` scope. It strips cookies,
+Authorization and client-supplied identity. It never wakes a workspace or probes
+health for a delivery; an unreachable workspace returns 503.
+
+The workspace admits only uncompressed JSON up to 2 MiB. It verifies the
+SHA-256 HMAC over the original bytes with a constant-time comparison before
+parsing, then binds the payload's immutable repository ID and name to the
+enabled registration. A transaction retains the delivery UUID, event and body
+digest, and the affected PR/issue identifiers, before answering 202. Exact
+duplicates do not invalidate again; reused IDs with different contents are
+409. Removed links include the old issue body when projecting identifiers.
+Delivery order never supplies source authority. Raw webhook text is not retained
+or sent to a reviewer. The invalidation journal retains 14 days.
+
+Fresh deliveries wake the existing shared organization worker. Its durable
+cursor consumes only the events captured before a successful sync, preserving
+arrivals during the sync. Wakeups coalesce for ten seconds and retain the same
+account cooldown, retry backoff and process lock. Ordinary shared indexing
+remains available for repositories without registered webhooks.
+
+Caller receives `AGENT_INTERFACE_REVIEW_EVENTS_DB`, a read-only local journal
+path. Registered hooks that have delivered a valid signature and were reconciled
+within twenty minutes replace remote per-PR head timers with local invalidations.
+A new event triggers live target/input checks and forces direct reads of changed
+linked issues. Successful checks consume their captured invalidation; later
+arrivals remain pending. A missing, disabled, unverified or stale registration
+retains the conditional-head fallback. Initial and publication reads remain
+independent of webhook payloads, including after a restart or missed delivery.
+
+A shared ten-minute recovery pass inspects at most 100 delivery metadata records
+per registered repository and requests at most five missing deliveries per pass,
+prioritizing those never attempted. Durable delivery IDs make redelivery safe
+after a lost acknowledgment. Truncated history and missing hooks stay visible;
+recovery does not fabricate coverage. Registration/recovery share the configured
+account's persisted quota cooldown and honor Retry-After/reset headers.
+
 ## Gateway → workspace identity
 
 Every request the gateway forwards carries a fresh identity assertion in the
@@ -262,7 +320,7 @@ client sent.
   | `iss` | `poise-gateway` |
   | `aud` | `workspace:<handle>` |
   | `sub` | the GitHub login, in GitHub's case |
-  | `scope` | `browser`, `link`, `admin` or `mcp` |
+  | `scope` | `browser`, `link`, `admin`, `mcp` or `github-webhook` |
   | `iat`, `exp` | seconds; `exp` is `iat + 60` |
   | `jti` | random, unique per assertion |
   | `sid` | browser only: opaque hash reference to the authenticated workspace session |
@@ -280,6 +338,9 @@ client sent.
   - `browser`: the owner's browser; ordinary workspace routes.
   - `link`: a paired Poise Link device; only `/api/link/*`.
   - `admin`: the gateway itself; only `/api/service/*`.
+  - `github-webhook`: only the exact `POST /api/github-webhooks/<uuid>` delivery
+    route. It certifies routing to this workspace; the workspace separately
+    verifies GitHub's HMAC. It reaches no other API, document or WebSocket.
   - `mcp`: a consented workspace read grant; only `POST /api/mcp/read`.
     That endpoint refuses browser, Link, admin and unsigned loopback requests.
     It returns workspace identity and capabilities through `poise_describe`,

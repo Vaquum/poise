@@ -260,7 +260,8 @@ function actionOperations(overrides: Partial<NativeChainHooks> = {}, organizatio
 }
 
 it.each(['review-pr', 'approve-pr', 'implement-issue'] as const)(
-  'passes only review Calls the organization mirror as a change hint: %s', async behavior => {
+  'passes only review Calls the organization mirror and webhook journal as change hints: %s', async behavior => {
+    vi.stubEnv('POISE_MODE', 'service')
     vi.mocked(spawnDetached).mockClear()
     const organization = { login: 'example', datastorePath: '/fixture/github.sqlite' } as Organization
     const operations = actionOperations({ prepare: async () => ({ EXISTING_SETTING: 'kept' }) }, organization)
@@ -271,6 +272,9 @@ it.each(['review-pr', 'approve-pr', 'implement-issue'] as const)(
     expect(options?.env?.EXISTING_SETTING).toBe('kept')
     expect(options?.env?.AGENT_INTERFACE_REVIEW_HINT_DB)
       .toBe(behavior === 'implement-issue' ? undefined : '/fixture/github.sqlite')
+    const { db } = await import('../server/db')
+    expect(options?.env?.AGENT_INTERFACE_REVIEW_EVENTS_DB)
+      .toBe(behavior === 'implement-issue' ? undefined : resolve(db.name))
   },
 )
 

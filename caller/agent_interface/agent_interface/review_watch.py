@@ -354,6 +354,7 @@ class ReviewWatch:
         next_hint_check = monotonic() + min(SIGNAL_POLL_SECONDS, POLL_SECONDS)
         next_probe_check = monotonic()
         last_probed_hint = None
+        last_head_hint = None
         pending_probe = None
         events = ProviderStream(provider)
         limited = RateLimitAbort()
@@ -464,7 +465,16 @@ class ReviewWatch:
                         hint_due = self.input_hint is not None and now >= next_hint_check
                         if not (head_due or hint_due):
                             continue
-                        changed = self.changed_head(min(HEAD_TIMEOUT_SECONDS, remaining)) if head_due else None
+                        hint_changed = self.input_hint.changed() if hint_due else False
+                        hint_version = hashlib.sha256(json.dumps(self.input_hint.observed, sort_keys=True,
+                            separators=(",", ":")).encode()).digest() if hint_changed else None
+                        webhook_active = self.input_hint is not None and getattr(self.input_hint, "webhook_active", False)
+                        # A healthy registered webhook replaces the remote head
+                        # timer. The local timer only notices delivery arrivals.
+                        check_head = (head_due and not webhook_active) or (hint_changed and webhook_active and hint_version != last_head_hint)
+                        changed = self.changed_head(min(HEAD_TIMEOUT_SECONDS, remaining)) if check_head else None
+                        if check_head and webhook_active:
+                            last_head_hint = hint_version
                         if head_due:
                             next_head_check = deadline if self.closed_target is not None else monotonic() + head_interval()
                         # Completion wins a race with a slow head lookup.
@@ -473,11 +483,6 @@ class ReviewWatch:
                         if changed and cancel_when_idle(self.gate_path, allow_submitted=self.closed_target is not None):
                             self.check_closed()
                             raise ReviewSuperseded(changed)
-                        hint_changed = self.input_hint.changed() if hint_due else False
-                        hint_version = None
-                        if hint_changed:
-                            hint_version = hashlib.sha256(json.dumps(self.input_hint.observed, sort_keys=True,
-                                                                   separators=(",", ":")).encode()).digest()
                         if hint_due:
                             next_hint_check = monotonic() + min(SIGNAL_POLL_SECONDS, POLL_SECONDS)
                         if hint_due and (self.input_hint.unavailable or self.input_hint.stale):
@@ -490,6 +495,8 @@ class ReviewWatch:
                                 and signal_due \
                                 and restart_may_be_safe(self.gate_path):
                             from .review_input_probe import InputProbe
+                            if self.input_hint is not None and hasattr(self.input_hint, "probe_started"):
+                                self.input_hint.probe_started()
                             pending_probe = InputProbe(self.input_probe, max(0.001, deadline - monotonic()))
                             next_probe_check = monotonic() + (head_interval() if self.context_moved else POLL_SECONDS)
                             if hint_version is not None:

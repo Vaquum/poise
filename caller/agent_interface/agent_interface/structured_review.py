@@ -800,6 +800,8 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                                                           force_issues=hint.changed_issue_numbers() if hint else [])
                         moved = review_continuation.analysis_basis(json.loads(fresh), "") != \
                                 review_continuation.analysis_basis(json.loads(packet), "")
+                        if hint is not None and hasattr(hint, "verified"):
+                            hint.verified()
                         progress.review_input_monitor_recovered("GitHub input check unavailable")
                         if moved:
                             return fresh

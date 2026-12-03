@@ -9,6 +9,8 @@ import { messagePage, signOutPage, startingPage, updatingPage } from './pages.js
 import { forwardHeaders, isUnreachable, MAX_REQUEST_BODY_BYTES, proxyRequest, proxyUpgrade, rejectUpgrade, RequestTooLargeError } from './proxy.js'
 import { deviceState, hashSecret, type Session, type User } from './store.js'
 import { workspaceApi, WORKSPACE_API_PREFIX } from './workspace-api.js'
+import { isGithubWebhookPath } from './github-webhook-contract.js'
+import { githubWebhook } from './github-webhook.js'
 
 type Authentication =
   | { kind: 'ok'; scope: 'browser'; device: null; session: Session }
@@ -205,6 +207,7 @@ export async function workspaceRequest(ctx: Context, req: IncomingMessage, res: 
   }
   if (url.pathname === '/_poise' || url.pathname.startsWith('/_poise/')) return gatewayPath(ctx, req, res, url, owner)
   if (!req.url?.startsWith('/')) throw new HttpError(400, 'The request target must be a path.')
+  if (isGithubWebhookPath(req.url)) return githubWebhook(ctx, req, res, owner)
   const auth = authenticate(ctx, req, owner)
   if (auth.kind !== 'ok') return refuse(ctx, req, res, owner, auth)
   if (auth.session) ctx.holdOpen(auth.session.parentHash ?? auth.session.idHash, res)
