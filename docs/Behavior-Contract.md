@@ -355,6 +355,13 @@ the reviews it managed to prepare, and an `approve-prs` sweep still fires the
 approvals it managed to prepare; the next sweep prepares the rest. Git
 verification uses the same 30-second CLI budget as other review reads, and the
 rail names a timed-out sweep as stalled instead of repeating the timeout text.
+Review worker exits reconsider the affected PR. Approval discovery skips a PR
+while its review or approval worker is active. A changed datastore row, review
+receipt, or signed PR delivery can re-arm a parked check on the next pass.
+Unchanged checks fall back to a live read after 20 minutes. Discovery shares
+each acting account's observed REST budget across organizations and leaves up
+to 500 requests for active reviews and publication. Admission resumes when the
+observed budget recovers, and action verification still makes independent reads.
 Review and approval cycle failures retain their organization, last known phase, live
 effective deadline and observed check/launch counts in diagnostic context before
 clock cleanup, including a tick that returns on abort. Pending checks include

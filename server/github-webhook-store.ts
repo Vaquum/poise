@@ -94,6 +94,12 @@ export function closedPullWebhookPending(repository: string, pull: number, issue
     .get({ repository, pull, issue, after })
 }
 
+export function latestPullWebhookSequence(repository: string, pull: number): number {
+  const row = db.prepare(`SELECT max(seq) AS seq FROM github_webhook_hints
+    WHERE repository = ? AND pull_number = ? AND issue_number IS NULL`).get(repository.toLowerCase(), pull) as { seq: number | null }
+  return row.seq ?? 0
+}
+
 /** Parked held chains may be outside the scheduler's normal due page. */
 export function heldClosedPullWebhookIds(organization: string, after: string): string[] {
   const prefix = `${organization.toLowerCase()}/%`

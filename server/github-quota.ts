@@ -3,7 +3,7 @@ import type { EvidenceSelector } from '../gateway/src/diagnostics/query-evidence
 import { loggingWorkspace } from './logging'
 import { diagnostic, diagnosticFailure } from './logging'
 import { GH_STORED_ACCOUNTS_ENV } from './accounts/clis'
-import { quotaRiskKey as riskKey } from './quota-risk'
+import { observeApprovalDiscovery, quotaRiskKey as riskKey } from './quota-risk'
 import { openAlerts, raiseAlert, resolveAlert, updateAlertDetails } from './alerts/store'
 import { getMeta, setMeta, writeObservation } from './db'
 import { runFile } from './process'
@@ -138,14 +138,14 @@ async function readAccount(login: string, lastObserved = false): Promise<Snapsho
   try {
     const snapshot = await read
     cache.set(key, { snapshot, expiresAt: startedAt + QUOTA_INTERVAL_MS })
+    observeApprovalDiscovery(key, snapshot.checkedAt, snapshot.buckets.find((bucket) => bucket.resource === 'core'))
     return snapshot
   } finally { pending.delete(key) }
 }
 
 export const QUOTA_WARNING_RISK_PERCENT = 50
 export const QUOTA_WARNING_SUSTAIN_MS = 30_000
-/** A quota observation older than this means the monitor has stopped refreshing it. */
-export const QUOTA_OBSERVATION_STALE_MS = 5 * 60_000
+export { QUOTA_OBSERVATION_STALE_MS } from './quota-risk'
 interface RiskWindow { resetAt: string; since: number | null; lastAt: number; warned: boolean; exhaustedSince?: number | null }
 const conditionKey = (login: string, bucket: GithubQuotaBucket) => `${PREFIX}${login.toLowerCase()}:${bucket.resource}:${Date.parse(bucket.resetAt)}`
 

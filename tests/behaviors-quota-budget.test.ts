@@ -1,3 +1,4 @@
+import { createHmac, randomUUID } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
 import { mocks, pr, HEAD_SHA, loadModules, arrangeCli, recordCompletedInitialReview, fixture } from './behaviors-runtime-fixture'
 
@@ -10,7 +11,10 @@ function coreRestCalls(): number {
   let total = 0
   for (const [command, args] of mocks.runFile.mock.calls) {
     if (command !== 'github-interface') continue
-    if (args[0] === '--requested-changes-addressed') total += 2
+    if (args[0] === '--requested-changes-addressed') {
+      const requestIndex = args.indexOf('--requests-json')
+      total += 2 * (requestIndex < 0 ? 1 : JSON.parse(args[requestIndex + 1]).length)
+    }
     else if (args[0] === '--head-sha') total += 1
     else if (args[0] === '--resolve-nonblocking-conversations-if-ready') total += 3
   }
@@ -99,15 +103,15 @@ describe('approve-prs change gate', () => {
     expect(cliCalls('--requested-changes-addressed')).toHaveLength(2)
   })
 
-  it('checks again while a launch for the PR is still in flight', async () => {
+  it('uses the completed review receipt to re-arm a parked PR after skipping its in-flight checks', async () => {
     arrangeCli(false)
     const { db, runtime } = await startApproving()
 
     await runtime.runEnabledBehaviorsOnce()
     expect(cliCalls('--requested-changes-addressed')).toHaveLength(1)
     // A review launch starts after the no-op watermark. Its completion
-    // lands in the snapshot's local inputs, so the gate must not treat
-    // the in-flight launch as steady state.
+    // lands in the snapshot's local inputs, without reading GitHub while
+    // the worker still owns the review.
     const target = `${pr.repo}#${pr.number}`
     const claimId = db.claimSeenOwned('review-new-prs', target)
     expect(claimId).not.toBeNull()
@@ -126,10 +130,14 @@ describe('approve-prs change gate', () => {
     })
     expect(marked).toBe(true)
     await runtime.runEnabledBehaviorsOnce()
+    expect(cliCalls('--requested-changes-addressed')).toHaveLength(1)
+    expect(db.releaseSeenOwned('review-new-prs', target, claimId!)).toBe(true)
+    recordCompletedInitialReview(db, { completedAt: new Date().toISOString(), headSha: HEAD_SHA })
+    await runtime.runEnabledBehaviorsOnce()
     expect(cliCalls('--requested-changes-addressed')).toHaveLength(2)
   })
 
-  it('never gates a launched check or a deferred one', async () => {
+  it('keeps an active approval worker from causing repeated discovery reads', async () => {
     arrangeCli(true)
     mocks.spawnDetached.mockResolvedValue(undefined)
     const { runtime } = await startApproving()
@@ -137,12 +145,34 @@ describe('approve-prs change gate', () => {
     await runtime.runEnabledBehaviorsOnce()
     expect(cliCalls('--requested-changes-addressed')).toHaveLength(1)
     expect(mocks.spawnDetached).toHaveBeenCalledOnce()
-    // The fired target defers without recording a watermark, so the next
-    // tick checks again instead of parking the PR until the ceiling.
     await runtime.runEnabledBehaviorsOnce()
-    expect(cliCalls('--requested-changes-addressed')).toHaveLength(2)
+    expect(cliCalls('--requested-changes-addressed')).toHaveLength(1)
     expect(mocks.spawnDetached).toHaveBeenCalledOnce()
     expect(runtime.getBehaviorsRuntimeHealth().failures).toEqual([])
+  })
+
+  it('rechecks only the PR named by a signed thread webhook without a datastore update', async () => {
+    arrangeCli(false)
+    const other = pr.number + 1
+    fixture.listedPrs = [pr, { ...pr, number: other, url: `https://github.com/${pr.repo}/pull/${other}` }]
+    const { db, runtime } = await startApproving()
+    const webhooks = await import('../server/github-webhook-store')
+    const registration = webhooks.prepareWebhook(pr.repo)
+    db.db.prepare('UPDATE github_webhooks SET repository_id = 71 WHERE endpoint = ?').run(registration.endpoint)
+    await runtime.runEnabledBehaviorsOnce()
+    expect(coreRestCalls()).toBe(4)
+
+    const raw = Buffer.from(JSON.stringify({ repository: { id: 71, full_name: pr.repo }, pull_request: { number: pr.number } }))
+    const signature = 'sha256=' + createHmac('sha256', registration.secret).update(raw).digest('hex')
+    const delivery = randomUUID()
+    webhooks.receiveGithubWebhook(registration.endpoint, delivery, 'pull_request_review_thread', signature, raw)
+    await runtime.runEnabledBehaviorsOnce()
+    expect(coreRestCalls()).toBe(6)
+    const args = cliCalls('--requested-changes-addressed').at(-1)![1] as string[]
+    expect(JSON.parse(args[args.indexOf('--requests-json') + 1])).toEqual([{ repository: pr.repo, number: pr.number }])
+    webhooks.receiveGithubWebhook(registration.endpoint, delivery, 'pull_request_review_thread', signature, raw)
+    await runtime.runEnabledBehaviorsOnce()
+    expect(coreRestCalls()).toBe(6)
   })
 
   it('retries a held failure on unchanged input instead of gating it', async () => {
@@ -220,6 +250,36 @@ describe('resolve-unblocking readiness precheck', () => {
 })
 
 describe('hourly core REST budget', () => {
+  it('only reads approval discovery once across eight sweeps with 24 ongoing reviews', async () => {
+    vi.useFakeTimers()
+    const start = Date.parse('2026-07-15T12:00:00Z')
+    vi.setSystemTime(start)
+    fixture.listedPrs = Array.from({ length: 24 }, (_, index) => {
+      const number = pr.number + index
+      return { ...pr, number, url: `https://github.com/${pr.repo}/pull/${number}` }
+    })
+    arrangeCli(false)
+    const { db, runtime } = await startApproving()
+    await runtime.runEnabledBehaviorsOnce()
+    expect(coreRestCalls()).toBe(48)
+    for (const row of fixture.listedPrs) {
+      const target = `${row.repo}#${row.number}`
+      const claimId = db.claimSeenOwned('review-new-prs', target)!
+      expect(db.markBehaviorLaunchIntentOwned({
+        key: 'review-new-prs', target, claimId, launchBehavior: 'pr_review', repo: row.repo, pr: row.number,
+        requestedAt: new Date().toISOString(), expectedHead: HEAD_SHA, actor: 'review-bot',
+        source: 'poise:review-new-prs', correlationId: claimId,
+      })).toBe(true)
+    }
+
+    for (let tick = 1; tick <= 8; tick++) {
+      vi.setSystemTime(start + tick * 60_000)
+      await runtime.runEnabledBehaviorsOnce()
+    }
+    expect(coreRestCalls()).toBe(48)
+    expect(runtime.getBehaviorsRuntimeHealth().failures).toEqual([])
+  })
+
   it('keeps 20 unchanged PRs over 60 ticks under 1,000 core calls', async () => {
     vi.useFakeTimers()
     const start = new Date('2026-07-15T12:00:00.000Z').getTime()
