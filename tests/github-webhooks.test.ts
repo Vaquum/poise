@@ -89,6 +89,31 @@ it('retains removed links and out-of-order changes, and routes every PR event di
   expect(database.db.prepare('SELECT count(*) AS n FROM github_webhook_hints WHERE pull_number = 12').get()).toEqual({ n: 7 })
 })
 
+it('wakes only the bound PR or seed issue of a settled closed chain', async () => {
+  const { BehaviorChainJournal } = await import('../server/behavior-chain-store')
+  const journal = new BehaviorChainJournal(database.db)
+  const chain = journal.append('o/r#3', 'seed', 0, {
+    type: 'chain.admitted', repository: 'o/r', issue: 3, branch: 'poise/issue-3', author: 'alice', reviewer: 'bot',
+  })
+  const observed = journal.append(chain.id, 'observe', chain.sequence, {
+    type: 'chain.observed', observation: { pull: { number: 12, state: 'closed', merged: false },
+      githubWebhookSequence: store.webhookDeliverySequence() },
+  })
+  journal.append(chain.id, 'hold', observed.sequence, { type: 'chain.held', reason: 'operator hold' })
+  receive(issue(4, ''))
+  expect(store.heldClosedPullWebhookIds('o', '')).toEqual([])
+  receive(issue(3, ''))
+  expect(store.heldClosedPullWebhookIds('different', '')).toEqual([])
+  expect(store.heldClosedPullWebhookIds('o', '')).toEqual([chain.id])
+  const seen = store.webhookDeliverySequence()
+  expect(store.closedPullWebhookPending('o/r', 12, 3, seen)).toBe(false)
+  receive({ repository: { id: 7, full_name: 'o/r' }, action: 'reopened', pull_request: { number: 12 } }, 'pull_request')
+  expect(store.closedPullWebhookPending('o/r', 12, 3, seen)).toBe(true)
+  expect(store.closedPullWebhookPending('o/r', 11, 4, seen)).toBe(false)
+  database.db.prepare('UPDATE github_webhooks SET enabled = 0').run()
+  expect(store.heldClosedPullWebhookIds('o', '')).toEqual([])
+})
+
 it('never blindly repeats an uncertain hook creation and keeps the secret out of CLI arguments', async () => {
   mocks.runFile.mockImplementation(async (_command: string, args: string[]) => {
     expect(args.join(' ')).not.toContain(registration.secret)

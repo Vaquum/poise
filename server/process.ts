@@ -1,4 +1,5 @@
 import { environmentSecrets } from '../gateway/src/diagnostics/redaction.mjs'
+import { collectGithubRestUsage } from './github-rest-usage'
 import { spawn } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -500,11 +501,14 @@ export function runFile(
         process.stderr.write(JSON.stringify({ level: 'error', event: 'logging.process_observer.failed', message: failure instanceof Error ? failure.message : 'observer failure' }) + '\n')
       }
     }
+    const env = childEnvironment(command, options.env, args)
+    const measureGithubRest = process.env.POISE_MODE === 'service' && commandName(command) === 'github-interface'
+    if (measureGithubRest) env.POISE_REPORT_GITHUB_USAGE = '1'
     const child = runChild({
       file: resolveCommand(command),
       args: [...args],
       cwd: options.cwd,
-      env: childEnvironment(command, options.env, args),
+      env,
       maxBuffer,
       timeoutMs: timeout,
       killSignal,
@@ -514,7 +518,8 @@ export function runFile(
     const onAbort = () => child.abort()
     options.signal?.addEventListener('abort', onAbort, { once: true })
     if (options.signal?.aborted) onAbort()
-    void child.outcome.then(({ code, signal, stdout, stderr, termination }) => {
+    void child.outcome.then(({ code, signal, stdout, stderr: rawStderr, termination }) => {
+      const stderr = measureGithubRest ? collectGithubRestUsage(args[0] ?? '', rawStderr) : rawStderr
       options.signal?.removeEventListener('abort', onAbort)
       if (termination) {
         const terminalError = Object.assign(terminationError(termination, command, timeout, killSignal, options.signal), { stdout, stderr })

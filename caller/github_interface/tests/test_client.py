@@ -68,6 +68,18 @@ class TestClientRetrySemantics(IsolatedAsyncioTestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 await self.client.get_versioned("/repos/o/r/pulls/1", value)
 
+    async def test_counts_only_successful_core_responses_that_consume_quota(self):
+        self.client.report_core_usage = True
+        initial, unchanged, graph = _response(200), _response(304), _response(200, {"data": {}})
+        initial.headers.update({"etag": '"version"', "x-ratelimit-resource": "core"})
+        unchanged.headers["x-ratelimit-resource"] = "core"
+        graph.headers["x-ratelimit-resource"] = "graphql"
+        self.script.extend([initial, unchanged, graph])
+        _, etag = await self.client.get_versioned("/repos/o/r/pulls/1")
+        await self.client.get_versioned("/repos/o/r/pulls/1", etag)
+        await self.client.graphql("query {}", {})
+        self.assertEqual(self.client.successful_core_requests, 1)
+
     async def test_conditional_polling_leaves_modeled_quota_for_unrelated_traffic(self):
         # Twenty active reviews, a one-minute window, 54 changes and 300
         # unrelated REST calls. The 304 control consumes secondary points but

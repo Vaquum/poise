@@ -1,3 +1,6 @@
+import os
+import re
+import sys
 from importlib import import_module
 from typing import Any
 
@@ -47,7 +50,12 @@ async def run_behavior(name: str, payload: dict[str, Any]) -> Any:
         client = GitHubClient(user=token_user(payload))
     else:
         client = GitHubClient(user=account(module.IDENTITY, payload))
-    return await module.run(client, payload)
+    try:
+        return await module.run(client, payload)
+    finally:
+        if (os.environ.get("POISE_REPORT_GITHUB_USAGE") == "1" and client and client.successful_core_requests
+                and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}", client.user)):
+            print(f"POISE_REST_CORE {client.user} {client.successful_core_requests}", file=sys.stderr)
 
 
 async def pr_review(payload: dict[str, Any]) -> Any:

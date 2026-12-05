@@ -1,4 +1,5 @@
 import { noticeEvidence, behaviorEvidence } from './notification-evidence'
+import { githubRestUsage } from './github-rest-usage'
 import { addDiagnosticSecrets, diagnostic, startLogging, stopLogging } from './logging'
 import { localLogging, stopLoggingApi } from './logging-api'
 import { startBehaviorLedger, stopBehaviorLedger } from './behavior-ledger'
@@ -1358,7 +1359,8 @@ export function createPoiseMiddleware(opts: CachePluginOptions = {}): Connect.Ne
 
         if (path === '/api/github-quota' && req.method === 'GET') {
           try {
-            return json(res, 200, await readGithubQuota({ lastObserved: true }))
+            const quota = await readGithubQuota({ lastObserved: true })
+            return json(res, 200, { ...quota, callerRest: githubRestUsage() })
           } catch (error: unknown) {
             return json(res, 502, { error: error instanceof Error ? error.message : String(error) })
           }

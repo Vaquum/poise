@@ -23,6 +23,8 @@ export interface ChainRuntimeOperations {
   accounts(): { author: string, reviewer: string }
   discover(): Promise<ChainSeed[]>
   closedSeedHints?(after: ChainSeed | null): Promise<Array<ChainSeed & { updatedAt: number }>>
+  closedPullWebhookPending?(repository: string, pull: number, issue: number, after: number): boolean
+  heldClosedPullWebhookIds?(after: string): string[]
   ownsRepository(repository: string): boolean
   observe(chain: BehaviorChain, verifyConflict?: boolean): Promise<ChainObservation>
   /** Also reports terminal uncertain publications and merges without a chain hold. */
@@ -53,6 +55,9 @@ export interface ChainRuntimeOperations {
   retireClosedImplementation?(chain: BehaviorChain, invocation: ChainInvocation, call: LogEntry): Promise<boolean>
   wake(): void
 }
+
+const CLOSED_PULL_RECHECK_MS = 10 * 60_000
+const CLOSED_PULL_WEBHOOK_RETRY_MS = 2 * 60_000
 
 export function nativeBehavior(behavior: ChainInvocation['behavior']): string | null {
   return ({ 'review-issue': 'issue_review', 'review-pr': 'pr_review', 'approve-pr': 'pr_approve',
@@ -385,6 +390,7 @@ export class BehaviorChainRuntime {
   private reconciliationFirst = false
   private authenticationCursor = ''
   private closedSeedCursor: ChainSeed | null = null
+  private closedPullAttempts = new Map<string, number>()
 
   constructor(readonly journal: BehaviorChainJournal, private readonly operations: ChainRuntimeOperations) {}
 
@@ -396,6 +402,22 @@ export class BehaviorChainRuntime {
     const current = this.journal.read(chain.id)
     if (!current) throw new Error('behavior chain disappeared while its invocation was running')
     return current
+  }
+
+  private observeClosedPullDue(chain: BehaviorChain, now: number): boolean {
+    const prior = chain.observation as ChainObservation | null
+    const pull = prior?.pull
+    if (!pull || pull.state !== 'closed' || pull.merged !== false
+      || prior?.publication?.pull_number !== pull.number || prior.publication.state !== 'closed'
+      || prior.publication.merged !== false || !Number.isFinite(prior.checkedAt) || prior.checkedAt > now
+      || chain.mergeSha || chain.reviewPending || chain.invocations.some(invocation => invocation.state !== 'settled')) return true
+
+    const pending = this.operations.closedPullWebhookPending?.(chain.repository, pull.number, chain.issue, prior.githubWebhookSequence ?? 0)
+    if (!pending && now - prior.checkedAt < CLOSED_PULL_RECHECK_MS) return false
+    const lastAttempt = this.closedPullAttempts.get(chain.id)
+    if (lastAttempt !== undefined && now - lastAttempt < (pending ? CLOSED_PULL_WEBHOOK_RETRY_MS : CLOSED_PULL_RECHECK_MS)) return false
+    this.closedPullAttempts.set(chain.id, now)
+    return true
   }
 
   private recordMerge(chain: BehaviorChain, observation: ChainObservation, reviewComplete: boolean): BehaviorChain {
@@ -638,6 +660,9 @@ export class BehaviorChainRuntime {
         if (!staleDatastoreFailure(intakeError)) console.error('[behavior-chain] intake failed; admitted chains continue', intakeError)
       }
       const began = Date.now()
+      for (const [id, at] of this.closedPullAttempts) {
+        if (began - at >= CLOSED_PULL_RECHECK_MS) this.closedPullAttempts.delete(id)
+      }
       let observationError: Error | null = null
       const retryLater = new Set<string>()
       const fail = (id: string, phase: string, error: unknown) => {
@@ -684,10 +709,15 @@ export class BehaviorChainRuntime {
           if (Date.now() - began > 45_000) break
         }
         const cursorKey = deferred ? 'reconciliationCursor' : 'cursor'
-        let ids = this.journal.reconcilableIds(this[cursorKey], Date.now(), deferred)
+        const dueIds = (after: string) => {
+          const scheduled = this.journal.reconcilableIds(after, Date.now(), deferred)
+          const signaled = deferred ? this.operations.heldClosedPullWebhookIds?.(after) ?? [] : []
+          return signaled.length ? [...new Set([...scheduled, ...signaled])].sort().slice(0, 100) : scheduled
+        }
+        let ids = dueIds(this[cursorKey])
         if (!ids.length && this[cursorKey]) {
           this[cursorKey] = ''
-          ids = this.journal.reconcilableIds('', Date.now(), deferred)
+          ids = dueIds('')
         }
         if (!ids.length) { this[cursorKey] = ''; continue }
         const page = ids.flatMap(id => {
@@ -784,6 +814,7 @@ export class BehaviorChainRuntime {
                 } else continue
               }
               phase = 'observation'
+              if (!this.observeClosedPullDue(chain, Date.now())) continue
               let observation: ChainObservation
               try { observation = await this.operations.observe(chain) }
               catch (error) {
@@ -814,6 +845,7 @@ export class BehaviorChainRuntime {
                 }
               }
               chain = this.append(chain, { type: 'chain.observed', observation })
+              this.closedPullAttempts.delete(chain.id)
               if (!chain.mergeSha) chain = this.recordMerge(chain, observation, false)
               if (owned?.behavior === 'implement-issue' && call?.status === 'running' && retireEligible(call)
                 && !observation.issue.open && observation.publication.pull_number === null

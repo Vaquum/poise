@@ -23,6 +23,7 @@ import { reviewClearanceOnly } from './review-clearance'
 import { diagnosticFailure } from './logging'
 import { countReviewRounds } from './db'
 import { webhookEnvironment } from './github-webhook-env'
+import { closedPullWebhookPending, heldClosedPullWebhookIds, webhookDeliverySequence } from './github-webhook-store'
 
 type Roster = Pick<ChainObservation, 'issueReviewers' | 'prReviewers' | 'implementer' | 'repairer' | 'approver' | 'reviewCap'>
 type Invoke = Extract<ChainDecision, { kind: 'invoke' }>
@@ -266,8 +267,13 @@ export function nativeChainOperations(org: Organization, hooks: NativeChainHooks
       })
     },
     readInvocations: readNativeInvocations,
+    closedPullWebhookPending,
+    heldClosedPullWebhookIds: after => heldClosedPullWebhookIds(org.login, after),
     async observe(chain, verifyConflict): Promise<ChainObservation> {
       if (!ownsRepository(chain.repository)) throw new Error('behavior chain organization is no longer followed')
+      // Capture before the first live read so a delivery during verification
+      // stays pending. Only the successful journal observation consumes it.
+      const githubWebhookSequence = webhookDeliverySequence()
       const actor = ['--token-user', chain.author]
       const issueRef = `#${chain.issue}`
       // The chain's draws seed by its seed issue, so every observation
@@ -298,7 +304,7 @@ export function nativeChainOperations(org: Organization, hooks: NativeChainHooks
       const labels = issue.labels.map((label) => typeof label === 'string' ? label : object(label, 'issue label').name)
       if (!Array.isArray(publication.existing_pulls) || publication.existing_pulls.some((url) => typeof url !== 'string')) throw new Error('native issue-to-PR ownership evidence is incomplete')
       const issueUpdatedAt = typeof issue.updated_at === 'string' ? Date.parse(issue.updated_at) : NaN
-      const observation: ChainObservation = { checkedAt: Date.now(), existingPulls: publication.existing_pulls, issue: { open: issue.state === 'open',
+      const observation: ChainObservation = { checkedAt: Date.now(), githubWebhookSequence, existingPulls: publication.existing_pulls, issue: { open: issue.state === 'open',
         ...(Number.isFinite(issueUpdatedAt) ? { updatedAt: issueUpdatedAt } : {}),
         ...(settings.seedMode === 'label' ? { intakeLabel: settings.label } : {}),
         revision: chainBasis([issue.title, issue.body || '']), eligible: settings.seedMode === 'all' || labels.some((label) => typeof label === 'string' && label.toLowerCase() === settings.label.toLowerCase()),
