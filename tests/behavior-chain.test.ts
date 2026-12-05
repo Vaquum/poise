@@ -274,6 +274,15 @@ describe('completion-driven atomic behavior decisions', () => {
     expect(decideBehaviorChain(current, { ...obs, checkedAt: NOW + 60_000 }, NOW + 60_000)).toMatchObject({
       kind: 'invoke', behavior, checkpoint,
     })
+    const reset = NOW + 300_000
+    current.invocations.at(-2)!.evidence!.artifact = { phase: 'reviewing',
+      review_resume: link, review_checkpoint: checkpoint, review_finalization_quota_reset_at: reset }
+    expect(decideBehaviorChain(current, { ...obs, checkedAt: reset - 1 }, reset - 1)).toMatchObject({
+      kind: 'wait', reason: expect.stringContaining('GitHub REST quota'),
+    })
+    expect(decideBehaviorChain(current, { ...obs, checkedAt: reset }, reset)).toMatchObject({
+      kind: 'invoke', behavior, checkpoint,
+    })
   })
 
   it('retains receipted partial findings for repair without granting merge clearance', () => {

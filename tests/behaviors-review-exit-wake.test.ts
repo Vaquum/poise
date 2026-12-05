@@ -133,4 +133,46 @@ describe('review exit wake', () => {
       expect(launched.database.listBehaviorLaunchClaims('review-new-prs')[0].claimId).not.toBe(claim.claimId)
     } finally { vi.unstubAllEnvs() }
   })
+
+  it.each(['review-new-prs', 'approve-prs'] as const)('resumes %s finalization at the original quota reset', async (behavior) => {
+    vi.stubEnv('POISE_NATIVE_CONTROL', 'fixture')
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      const approval = behavior === 'approve-prs'
+      const launched = await (approval ? launchApprovalBeforeCrash() : launchReviewBeforeCrash())
+      const claim = launched.database.listBehaviorLaunchClaims(behavior)[0]
+      const callId = 'c'.repeat(32)
+      const ended = new Date().toISOString()
+      const reset = Date.now() + 300_000
+      const link = { root_call: callId, generation: 1, basis: '7'.repeat(64), slot: claim.launchReviewSlot }
+      const checkpoint = { root_call: callId, generation: 1, basis: link.basis, unit: 1, required_units: 1,
+        attempts: 1, spent_ms: 10_000, allowance_ms: 1_413_000, last_progress_at: Date.now(), progress_call: callId }
+      const reviewBehavior = approval ? 'pr_approve' : 'pr_review'
+      const originalArgs = mocks.spawnDetached.mock.calls[0][1]
+      const model = originalArgs[originalArgs.indexOf('--model') + 1]
+      const completed = agentLog({ id: callId, status: 'completed', behavior: reviewBehavior, action: approval ? 'approved' : 'reviewed_clean',
+        actor: launched.actor, head_sha: HEAD_SHA, model, completed_at: ended })
+      const response = (completed.artifact as { review_response: unknown }).review_response
+      fixture.agentLogs = [agentLog({ id: callId, status: 'failed', behavior: reviewBehavior, model,
+        error_code: 'review_continuation_required', error: 'GitHub 403 rate-limit: core REST exhausted', action: 'not_started',
+        outcome: 'incomplete', actor: launched.actor, source: launched.source, correlation_id: launched.correlationId,
+        expected_head: HEAD_SHA, started_at: launched.requestedAt, started_at_precise: launched.requestedAt,
+        completed_at: ended, resources_settled_at: ended, resource_ownership: { version: 1, roots: [], errors: [] },
+        artifact: { phase: 'reviewing', review_resume: link, review_checkpoint: checkpoint, review_response: response,
+          review_finalization_quota_reset_at: reset } })]
+      const exit = (mocks.spawnDetached.mock.calls[0][2] as DetachedSpawnOptions).onExit!
+      await exit({ code: 1, signal: null })
+      await vi.waitFor(() => expect(launched.behaviors.getBehaviorFailureState(behavior, claim.target)?.nextRetryAt)
+        .toBe(new Date(reset).toISOString()), { timeout: 5_000, interval: 10 })
+      vi.setSystemTime(reset - 1)
+      await launched.behaviors.runEnabledBehaviorsOnce()
+      expect(mocks.spawnDetached).toHaveBeenCalledOnce()
+
+      vi.setSystemTime(reset)
+      await launched.behaviors.runEnabledBehaviorsOnce()
+      await vi.waitFor(() => expect(mocks.spawnDetached).toHaveBeenCalledTimes(2), { timeout: 5_000, interval: 10 })
+      const args = mocks.spawnDetached.mock.calls[1][1]
+      expect(args[args.indexOf('--resume-review') + 1]).toBe(`${callId}:1`)
+    } finally { vi.unstubAllEnvs() }
+  })
 })

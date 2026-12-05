@@ -404,6 +404,7 @@ class TestReceiptRecording(TestCase):
         headers = {"x-ratelimit-resource": "core", "x-ratelimit-remaining": "0"}
         self.assertEqual(review_receipt.record_failure(f"GitHub 403 rate-limit: {headers} body=omitted"),
                          f"error: GitHub 403 rate-limit: {headers}")
+        self.assertIsNone(review_receipt.confirmed_core_quota(f"error: GitHub 403 rate-limit: {headers} body=omitted"))
         self.assertNotIn("reset", review_receipt.failure())
         self.assertIsNone(review_receipt.get())
 

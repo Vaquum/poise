@@ -17,7 +17,7 @@ import { resourceReleaseProven } from './behavior-resource-receipt'
 import { invalidateNativeCleanup, nativeCleanupSupport, nativeReviewContinuationSupported, requireNativeCleanup } from './native-cleanup-support'
 import { callReviewResponse } from './review-response'
 import { reviewClearanceConfigured, runReviewClearance } from './review-clearance'
-import { DEFAULT_PR_REVIEW_CAP, reviewRoundArgs, reviewContinuationArgs, reviewContinuationCode, reviewContinuationNoWrite, yieldedFinalization, yieldedReview, type ReviewCheckpoint } from './review-continuation'
+import { DEFAULT_PR_REVIEW_CAP, reviewRoundArgs, reviewContinuationArgs, reviewContinuationCode, reviewContinuationNoWrite, reviewFinalizationQuotaReset, yieldedFinalization, yieldedReview, type ReviewCheckpoint } from './review-continuation'
 import { requestHeldReviewInput } from './held-review-probe'
 import { chainBasis, type ChainBehavior } from './behavior-chain-store'
 import { addReviewBasis } from './behavior-chain-review-basis'
@@ -551,8 +551,8 @@ export function getBehaviorFailureState(key: BehaviorKey, target: string): Behav
 }
 
 function recordBehaviorFailure(key: BehaviorKey, kind: 'worker', cause: unknown, target: string, options?: DiagnosticOptions & { callId?: string }): void
-function recordBehaviorFailure(key: BehaviorKey, kind: 'operation', cause?: unknown, target?: string, options?: DiagnosticOptions & { callId?: string, hold?: boolean, noBackoff?: boolean, actingAccount?: string }): void
-function recordBehaviorFailure(key: BehaviorKey, kind: BehaviorFailureKind, cause?: unknown, target?: string, options: DiagnosticOptions & { callId?: string, hold?: boolean, noBackoff?: boolean, actingAccount?: string } = {}): void {
+function recordBehaviorFailure(key: BehaviorKey, kind: 'operation', cause?: unknown, target?: string, options?: DiagnosticOptions & { callId?: string, hold?: boolean, noBackoff?: boolean, actingAccount?: string, retryAtMs?: number }): void
+function recordBehaviorFailure(key: BehaviorKey, kind: BehaviorFailureKind, cause?: unknown, target?: string, options: DiagnosticOptions & { callId?: string, hold?: boolean, noBackoff?: boolean, actingAccount?: string, retryAtMs?: number } = {}): void {
   if (!isEnabled(key)) return
   const stale = staleDatastoreFailure(cause)
   if (stale) recordStaleMirrorBlock(stale, key)
@@ -588,9 +588,9 @@ function recordBehaviorFailure(key: BehaviorKey, kind: BehaviorFailureKind, caus
   // quota sits available. The reset only moves the retry inside today's
   // 1-minute to 1-hour range, never outside it.
   const statedRetryAtMs = rateLimitRetryAtMs(behaviorFailureEvidence(cause), now)
-  const nextRetryAtMs = options.noBackoff ? now
+  const nextRetryAtMs = options.retryAtMs ?? (options.noBackoff ? now
     : statedRetryAtMs === null ? now + delayMs
-    : Math.min(Math.max(statedRetryAtMs, now + BEHAVIOR_RETRY_BASE_MS), now + BEHAVIOR_RETRY_MAX_MS)
+      : Math.min(Math.max(statedRetryAtMs, now + BEHAVIOR_RETRY_BASE_MS), now + BEHAVIOR_RETRY_MAX_MS))
   setMeta(failureKey(key, target), JSON.stringify({
     kind,
     consecutiveFailures,
@@ -2429,17 +2429,26 @@ async function reconcileBehaviorLaunchClaims(
         quarantineClaim(claim, 'invalid_result', 'review checkpoint belongs to a different launch slot', call.id, false)
         continue
       }
+      const quotaReset = reviewFinalizationQuotaReset(call.artifact)
+      const waitingForQuota = quotaReset !== null && quotaReset > Date.now()
       const released = db.transaction(() => {
         if (!releaseSeenOwned(behavior, claim.target, claim.claimId)) return false
-        waitForLegacyReviewSlot(behavior, claim.target)
+        if (waitingForQuota) {
+          recordBehaviorFailure(behavior, 'operation', call.error, claim.target,
+            { errorCode: 'rate_limit', callId: call.id, actingAccount: claim.launchActor, retryAtMs: quotaReset })
+        } else {
+          waitForLegacyReviewSlot(behavior, claim.target)
+        }
         return true
       })()
       if (released) {
         dropActiveClaim(claim.claimId)
         captureBehaviorOutcome({ nativeId: claim.launchCorrelationId, callId: call.id,
           state: 'pending', activity: 'settled', stateSource: 'native', outcome: 'waiting', completedAt: call.completed_at })
-        checkSlotRetryPending = true
-        onCheckSlotReleased()
+        if (!waitingForQuota) {
+          checkSlotRetryPending = true
+          onCheckSlotReleased()
+        }
       }
       continue
     }

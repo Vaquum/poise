@@ -45,6 +45,14 @@ class ReviewVerdictError(AgentPreflightError):
     """A structured verdict failed its correction before any submission."""
 
 
+class PacketQuotaError(AgentPreflightError):
+    """A read-only packet command proved that GitHub REST quota was exhausted."""
+
+    def __init__(self, message: str, reset_at_ms: int):
+        super().__init__(message)
+        self.reset_at_ms = reset_at_ms
+
+
 # A provider that refused the work or an account it cannot use: running the
 # same input again cannot succeed until a person acts.
 PROVIDER_BLOCKS = (
@@ -221,6 +229,9 @@ def packet(
     from . import review_continuation, review_stages
     if sum(value is not None for value in (provisional_packet, verified_issues, publication_basis)) > 1:
         raise ValueError("cannot combine review input modes")
+    if manifest is None and review_continuation.enabled():
+        from .ordinary_review_evidence import select_finalization_resume
+        select_finalization_resume()
     if manifest is None and review_continuation.select_automatically():
         complete = None
         try:
@@ -309,6 +320,9 @@ def packet(
                     break
         if done.returncode:
             error = (done.stderr or done.stdout).strip() or f"github-interface exited {done.returncode}"
+            quota = review_receipt.confirmed_core_quota(error)
+            if quota is not None:
+                raise PacketQuotaError(*quota)
             code = ("review_packet_too_large" if error.startswith("error: review_packet_too_large:")
                     else "review_since_head_unknown" if error.startswith("error: review_since_head_unknown:")
                     else None)

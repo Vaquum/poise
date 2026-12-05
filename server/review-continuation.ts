@@ -85,6 +85,12 @@ export function yieldedFinalization(call: LogEntry): ReviewCheckpoint | null {
   return parseReviewCheckpoint(call.artifact)
 }
 
+export function reviewFinalizationQuotaReset(artifact: Record<string, unknown> | null | undefined, now = Date.now()): number | null {
+  const reset = artifact?.review_finalization_quota_reset_at
+  return typeof reset === 'number' && Number.isSafeInteger(reset)
+    && reset > 0 && reset <= now + 86_400_000 ? reset : null
+}
+
 export function resumeReviewArgument(checkpoint: ReviewCheckpoint): string {
   return `${checkpoint.root_call}:${checkpoint.generation}`
 }
