@@ -299,15 +299,16 @@ retains the conditional-head fallback. Initial and publication reads remain
 independent of webhook payloads, including after a restart or missed delivery.
 
 The managed behavior scheduler also checks the local journal for the bound PR
-and its seed issue. Once a live observation verifies a closed, unmerged PR and
-its invocations are settled, an active chain waits ten minutes between full
-GitHub observations. Held chains keep any longer existing interval.
+and its seed issue. Once a live observation verifies a closed, unmerged PR,
+an active chain with settled invocations or an uncertain native merge waits
+ten minutes between full GitHub observations. Held chains keep any longer
+existing interval. Local receipt checks continue on their regular schedule.
 A matching signed delivery makes the chain eligible on the next
 scheduler pass, including when a held chain would otherwise wait longer.
 A live observation captures the journal sequence before reading GitHub and
 commits it with the result, so deliveries during or after a failed read stay
 eligible. Failed event-driven checks back off for two minutes. Open PRs and
-unsettled invocations keep their existing reconciliation and action checks.
+other unsettled invocations keep their existing reconciliation and action checks.
 
 The workspace quota response includes ten minutes of successful core REST
 requests from workspace-launched `github-interface` commands, grouped by

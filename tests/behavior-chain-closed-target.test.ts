@@ -117,6 +117,29 @@ it('keeps an unseen webhook pending when the live verification fails', async () 
   expect(operations.observe).toHaveBeenCalledTimes(2)
 })
 
+it('paces live reads of a closed PR with an uncertain merge while still reading its original receipt', async () => {
+  const { journal, chain, operations, forbidden } = setup(null)
+  let latest = record(journal, chain, { type: 'chain.observed', observation: { ...observed('closed'), githubWebhookSequence: 4 } })
+  latest = record(journal, latest, { type: 'invocation.admitted', invocation: { id: 'merge', behavior: 'merge-pr',
+    actor: 'reviewer', model: null, slot: null, basis: 'tested', admittedAt: NOW - 60_000,
+    request: { command: 'github-interface', cwd: '/isolated', argv: ['--merge-if-ready', '#17', '--expected-head', HEAD] } } })
+  latest = record(journal, latest, { type: 'invocation.started', invocationId: 'merge' })
+  record(journal, latest, { type: 'invocation.uncertain', invocationId: 'merge', reason: 'original response lost' })
+  let sequence = 4
+  operations.closedPullWebhookPending = (_repository, _pull, _issue, after) => sequence > after
+  operations.observe = vi.fn(async () => ({ ...observed('closed'), githubWebhookSequence: sequence }))
+  const runtime = new BehaviorChainRuntime(journal, operations)
+  await runtime.run()
+  await runtime.run()
+  expect(operations.readInvocations).toHaveBeenCalledWith(['merge'])
+  expect(operations.observe).not.toHaveBeenCalled()
+  sequence++
+  await runtime.run()
+  expect(operations.observe).toHaveBeenCalledTimes(1)
+  expect(journal.read(chain.id)?.invocations[0]).toMatchObject({ state: 'uncertain', outcome: 'original response lost' })
+  expect(forbidden).not.toHaveBeenCalled()
+})
+
 it('accepts only unattempted managed issue reviews superseded by closure without a PR head', () => {
   const closed = { ...completedReviewCall('aaa/repo', 7, HEAD, 'reviewer'), behavior: 'issue_review', head_sha: null,
     expected_head: null, status: 'superseded', outcome: 'superseded', error_code: 'review_target_closed',

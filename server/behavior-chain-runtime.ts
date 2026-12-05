@@ -410,7 +410,13 @@ export class BehaviorChainRuntime {
     if (!pull || pull.state !== 'closed' || pull.merged !== false
       || prior?.publication?.pull_number !== pull.number || prior.publication.state !== 'closed'
       || prior.publication.merged !== false || !Number.isFinite(prior.checkedAt) || prior.checkedAt > now
-      || chain.mergeSha || chain.reviewPending || chain.invocations.some(invocation => invocation.state !== 'settled')) return true
+      || chain.mergeSha || chain.reviewPending) return true
+    // The local reconciliation above still reads the original receipt every
+    // pass. An uncertain native merge cannot be replayed and only needs fresh
+    // remote evidence when the verified closed target may have changed.
+    if (chain.invocations.some(invocation => invocation.state !== 'settled'
+      && !(invocation.state === 'uncertain' && invocation.behavior === 'merge-pr' && attributedNativeAction(invocation)
+        && !matchingNativeActionReceipt(chain, invocation)))) return true
 
     const pending = this.operations.closedPullWebhookPending?.(chain.repository, pull.number, chain.issue, prior.githubWebhookSequence ?? 0)
     if (!pending && now - prior.checkedAt < CLOSED_PULL_RECHECK_MS) return false
