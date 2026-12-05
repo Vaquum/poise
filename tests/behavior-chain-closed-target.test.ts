@@ -64,6 +64,82 @@ function setup(behavior: ChainBehavior | null = 'repair-pr', started = false) {
   return { db, journal, chain, calls, operations, forbidden, fenceClosedTarget }
 }
 
+it('parks a verified closed PR, observes new webhook sequences once, and checks for missed deliveries after ten minutes', async () => {
+  const { journal, chain, operations, forbidden } = setup(null)
+  let sequence = 1
+  let arrivalDuringRead = false
+  operations.recoverReport = async () => 'waiting for a closure follow-up'
+  operations.closedPullWebhookPending = vi.fn((_repo, _pull, _issue, after) => sequence > after)
+  operations.observe = vi.fn(async () => {
+    const snapshot = { ...observed('closed'), githubWebhookSequence: sequence }
+    if (arrivalDuringRead) sequence++
+    return snapshot
+  })
+  const runtime = new BehaviorChainRuntime(journal, operations)
+  await runtime.run()
+  await runtime.run()
+  expect(operations.observe).toHaveBeenCalledTimes(1)
+
+  sequence++
+  arrivalDuringRead = true
+  await runtime.run()
+  expect(journal.read(chain.id)?.observation?.githubWebhookSequence).toBe(2)
+  arrivalDuringRead = false
+  await runtime.run()
+  await runtime.run()
+  expect(journal.read(chain.id)?.observation?.githubWebhookSequence).toBe(3)
+  expect(operations.observe).toHaveBeenCalledTimes(3)
+
+  vi.setSystemTime(NOW + 599_999)
+  await new BehaviorChainRuntime(journal, operations).run()
+  expect(operations.observe).toHaveBeenCalledTimes(3)
+  vi.setSystemTime(NOW + 600_000)
+  await runtime.run()
+  expect(operations.observe).toHaveBeenCalledTimes(4)
+  expect(forbidden).not.toHaveBeenCalled()
+})
+
+it('keeps an unseen webhook pending when the live verification fails', async () => {
+  const { journal, chain, operations } = setup(null)
+  record(journal, chain, { type: 'chain.observed', observation: { ...observed('closed'), githubWebhookSequence: 4 } })
+  operations.enabled = () => false
+  operations.closedPullWebhookPending = (_repo, _pull, _issue, after) => after < 5
+  operations.observe = vi.fn(async () => ({ ...observed('open'), githubWebhookSequence: 5 }))
+    .mockRejectedValueOnce(new Error('GitHub unavailable'))
+  const runtime = new BehaviorChainRuntime(journal, operations)
+  await expect(runtime.run()).rejects.toThrow('GitHub unavailable')
+  expect(journal.read(chain.id)?.observation?.githubWebhookSequence).toBe(4)
+  await runtime.run()
+  expect(operations.observe).toHaveBeenCalledTimes(1)
+  vi.setSystemTime(NOW + 120_000)
+  await runtime.run()
+  expect(journal.read(chain.id)?.observation?.pull).toMatchObject({ state: 'open' })
+  expect(operations.observe).toHaveBeenCalledTimes(2)
+})
+
+it('paces live reads of a closed PR with an uncertain merge while still reading its original receipt', async () => {
+  const { journal, chain, operations, forbidden } = setup(null)
+  let latest = record(journal, chain, { type: 'chain.observed', observation: { ...observed('closed'), githubWebhookSequence: 4 } })
+  latest = record(journal, latest, { type: 'invocation.admitted', invocation: { id: 'merge', behavior: 'merge-pr',
+    actor: 'reviewer', model: null, slot: null, basis: 'tested', admittedAt: NOW - 60_000,
+    request: { command: 'github-interface', cwd: '/isolated', argv: ['--merge-if-ready', '#17', '--expected-head', HEAD] } } })
+  latest = record(journal, latest, { type: 'invocation.started', invocationId: 'merge' })
+  record(journal, latest, { type: 'invocation.uncertain', invocationId: 'merge', reason: 'original response lost' })
+  let sequence = 4
+  operations.closedPullWebhookPending = (_repository, _pull, _issue, after) => sequence > after
+  operations.observe = vi.fn(async () => ({ ...observed('closed'), githubWebhookSequence: sequence }))
+  const runtime = new BehaviorChainRuntime(journal, operations)
+  await runtime.run()
+  await runtime.run()
+  expect(operations.readInvocations).toHaveBeenCalledWith(['merge'])
+  expect(operations.observe).not.toHaveBeenCalled()
+  sequence++
+  await runtime.run()
+  expect(operations.observe).toHaveBeenCalledTimes(1)
+  expect(journal.read(chain.id)?.invocations[0]).toMatchObject({ state: 'uncertain', outcome: 'original response lost' })
+  expect(forbidden).not.toHaveBeenCalled()
+})
+
 it('accepts only unattempted managed issue reviews superseded by closure without a PR head', () => {
   const closed = { ...completedReviewCall('aaa/repo', 7, HEAD, 'reviewer'), behavior: 'issue_review', head_sha: null,
     expected_head: null, status: 'superseded', outcome: 'superseded', error_code: 'review_target_closed',

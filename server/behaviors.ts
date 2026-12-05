@@ -1,4 +1,5 @@
 import { webhookEnvironment } from './github-webhook-env'
+import { closedPullWebhookPending, heldClosedPullWebhookIds, webhookDeliverySequence } from './github-webhook-store'
 import { diagnosticIdentity, withNoticeDiagnosticIdentity } from './logging-context'
 import { diagnostic, diagnosticFailure, loggingWorkspace } from './logging'
 import { callerDiagnostic } from '../gateway/src/diagnostics/sources'
@@ -8869,6 +8870,11 @@ async function runBehaviorChains(): Promise<void> {
         approver: { slot: approval.slot, model: approval.model, recovery: approval.recovery }, reviewCap: getReviewCap() ?? DEFAULT_PR_REVIEW_CAP }
     }
     const operations = nativeChainOperations(org, {
+      webhooks: {
+        sequence: webhookDeliverySequence,
+        closedPullWebhookPending,
+        heldClosedPullWebhookIds: after => heldClosedPullWebhookIds(org.login, after),
+      },
       roster,
       async resolve(decision, chainKey, chain, observation) {
         if (decision.checkpoint && decision.reviewer) {

@@ -1,4 +1,5 @@
 import asyncio
+import os
 from typing import Any, NoReturn
 
 import httpx
@@ -53,9 +54,14 @@ def _raise_for_response(response: httpx.Response, error: httpx.HTTPStatusError,
 
 
 class GitHubClient:
+    report_core_usage = False
+
     def __init__(self, user: str, base_url: str = "https://api.github.com") -> None:
         self.token = get_token(user)
         self.base_url = base_url.rstrip("/")
+        self.user = user
+        self.successful_core_requests = 0
+        self.report_core_usage = os.environ.get("POISE_REPORT_GITHUB_USAGE") == "1"
 
     async def _request(
         self,
@@ -76,6 +82,12 @@ class GitHubClient:
             for attempt in range(attempts):
                 try:
                     response = await client.request(method, path, **kwargs)
+                    if self.report_core_usage:
+                        self.successful_core_requests += sum(
+                            reply.headers.get("x-ratelimit-resource") == "core"
+                            and 200 <= reply.status_code < 400 and reply.status_code != 304
+                            for reply in (*response.history, response)
+                        )
                     if response.status_code not in _TRANSIENT_STATUS_CODES:
                         return response
                 except httpx.TransportError as error:

@@ -46,6 +46,13 @@ db.exec(`
     PRIMARY KEY(seq, pull_number)
   );
   CREATE INDEX IF NOT EXISTS github_webhook_hint_target ON github_webhook_hints(repository, pull_number, seq);
+  CREATE TABLE IF NOT EXISTS github_webhook_seed_hints (
+    repository TEXT NOT NULL COLLATE NOCASE,
+    issue_number INTEGER NOT NULL,
+    seq INTEGER NOT NULL REFERENCES github_webhook_deliveries(seq) ON DELETE CASCADE,
+    PRIMARY KEY (repository, issue_number, seq)
+  );
+  CREATE INDEX IF NOT EXISTS github_webhook_seed_delivery ON github_webhook_seed_hints(seq);
   CREATE INDEX IF NOT EXISTS github_webhook_delivery_age ON github_webhook_deliveries(received_at);
   CREATE INDEX IF NOT EXISTS github_webhook_delivery_endpoint ON github_webhook_deliveries(endpoint, seq);
   CREATE TABLE IF NOT EXISTS github_webhook_redeliveries (
@@ -69,6 +76,37 @@ export function webhookSyncSequence(login: string): number {
   const row = db.prepare(`SELECT max(d.seq) AS seq FROM github_webhook_deliveries d JOIN github_webhooks h ON h.endpoint = d.endpoint
     WHERE h.enabled = 1 AND h.repository LIKE ? AND d.event <> 'ping'`).get(`${login}/%`) as { seq: number | null }
   return row.seq ?? 0
+}
+
+export function webhookDeliverySequence(): number {
+  return (db.prepare('SELECT coalesce(max(seq), 0) AS seq FROM github_webhook_deliveries').get() as { seq: number }).seq
+}
+
+const pendingPull = (repository: string, pull: string, issue: string, after: string) => `
+  EXISTS (SELECT 1 FROM github_webhooks WHERE enabled = 1 AND repository = ${repository})
+  AND (EXISTS (SELECT 1 FROM github_webhook_hints
+    WHERE repository = ${repository} AND pull_number = ${pull} AND seq > ${after})
+  OR EXISTS (SELECT 1 FROM github_webhook_seed_hints
+    WHERE repository = ${repository} AND issue_number = ${issue} AND seq > ${after}))`
+
+export function closedPullWebhookPending(repository: string, pull: number, issue: number, after: number): boolean {
+  return !!db.prepare(`SELECT 1 WHERE ${pendingPull('@repository', '@pull', '@issue', '@after')}`)
+    .get({ repository, pull, issue, after })
+}
+
+/** Parked held chains may be outside the scheduler's normal due page. */
+export function heldClosedPullWebhookIds(organization: string, after: string): string[] {
+  const prefix = `${organization.toLowerCase()}/%`
+  if (!db.prepare('SELECT 1 FROM github_webhooks WHERE enabled = 1 AND repository LIKE ? LIMIT 1').get(prefix)) return []
+  const pending = pendingPull("json_extract(state, '$.repository')", "json_extract(state, '$.observation.pull.number')",
+    "json_extract(state, '$.issue')", "coalesce(json_extract(state, '$.observation.githubWebhookSequence'), 0)")
+  const rows = db.prepare(`SELECT chain_id FROM behavior_chain_current WHERE merged = 0 AND chain_id > ?
+    AND chain_id LIKE ? AND json_extract(state, '$.held') IS NOT NULL
+    AND json_extract(state, '$.supersession') IS NULL
+    AND json_extract(state, '$.observation.pull.state') = 'closed'
+    AND json_extract(state, '$.observation.pull.merged') = 0
+    AND ${pending} ORDER BY chain_id LIMIT 100`).all(after, prefix) as Array<{ chain_id: string }>
+  return rows.map(row => row.chain_id)
 }
 
 export function webhookSyncPending(login: string): boolean {
@@ -120,7 +158,7 @@ function projectHints(repository: string, event: string, payload: Record<string,
 }
 
 const persistDelivery = db.transaction((registration: GithubWebhook, delivery: string, digest: string, event: string,
-  hints: Array<{ pull: number, issue: number | null }>, now: number): boolean => {
+  hints: Array<{ pull: number, issue: number | null }>, seedIssue: number | null, now: number): boolean => {
   const previous = db.prepare('SELECT digest, event FROM github_webhook_deliveries WHERE endpoint = ? AND delivery = ?')
     .get(registration.endpoint, delivery) as { digest: string, event: string } | undefined
   if (previous) {
@@ -131,6 +169,8 @@ const persistDelivery = db.transaction((registration: GithubWebhook, delivery: s
     .run(registration.endpoint, delivery, digest, event, now)
   const insert = db.prepare('INSERT INTO github_webhook_hints(seq, repository, pull_number, issue_number) VALUES (?, ?, ?, ?)')
   for (const hint of hints) insert.run(result.lastInsertRowid, registration.repository, hint.pull, hint.issue)
+  if (seedIssue !== null) db.prepare('INSERT INTO github_webhook_seed_hints(repository, issue_number, seq) VALUES (?, ?, ?)')
+    .run(registration.repository, seedIssue, result.lastInsertRowid)
   db.prepare('UPDATE github_webhooks SET verified_at = ?, error = NULL WHERE endpoint = ? AND enabled = 1').run(now, registration.endpoint)
   return true
 })
@@ -150,6 +190,8 @@ export function receiveGithubWebhook(endpoint: string, delivery: string, event: 
     || repository.full_name.toLowerCase() !== registration.repository.toLowerCase()) throw new HttpError(403, 'webhook belongs to another repository')
   if (event !== 'ping' && !GITHUB_WEBHOOK_EVENTS.some(name => name === event)) throw new HttpError(400, 'unsupported GitHub event')
   const hints = event === 'ping' ? [] : projectHints(registration.repository, event, payload)
-  return { fresh: persistDelivery.immediate(registration, delivery, createHash('sha256').update(raw).digest('hex'), event, hints, Date.now()),
+  const issue = record(payload.issue)
+  const seedIssue = (event === 'issues' || event === 'issue_comment') && !issue.pull_request && positive(issue.number) ? issue.number as number : null
+  return { fresh: persistDelivery.immediate(registration, delivery, createHash('sha256').update(raw).digest('hex'), event, hints, seedIssue, Date.now()),
     repository: registration.repository }
 }
