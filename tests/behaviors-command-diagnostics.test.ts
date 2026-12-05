@@ -497,7 +497,8 @@ setInterval(() => {}, 1000)
 }
 
 it.each([
-  ['preparation', 'requested-changes-addressed', null],
+  ['preparation', 'head-sha', null],
+  ['preparation', 'requested-changes-addressed', HEAD_SHA],
   ['revalidation', 'head-sha', HEAD_SHA],
 ])('identifies delayed %s %s checks and retries the current head once per admitted slot', async (phase, primitive, expectedHead) => {
   const { database, behaviors, state, checks, checkTarget } = await startReviewCheck(phase!, primitive!)
@@ -543,17 +544,15 @@ it.each([
 })
 
 it.each(['preparation', 'revalidation'])('retains a confirmed %s child timeout through cancellation', async (phase) => {
-  const primitive = phase === 'preparation' ? 'requested-changes-addressed' : 'head-sha'
-  const { behaviors, state } = await startReviewCheck(phase, primitive, 'primary')
+  const { behaviors, state } = await startReviewCheck(phase, 'head-sha', 'primary')
   let stopping: Promise<void> | undefined
   state.onFailure = () => { stopping = behaviors.stopBehaviorsRuntime() }
   await behaviors.runEnabledBehaviorsOnce()
   await stopping
   const recorded = events()
-  const operation = `github-interface.${primitive}`
-  expect(recorded.filter((event) => event.operation === operation)).toEqual([expect.objectContaining({ severity: 'error', phase,
+  expect(recorded.filter((event) => event.operation === 'github-interface.head-sha')).toEqual([expect.objectContaining({ severity: 'error', phase,
     signal: 'SIGKILL', stderr: expect.stringContaining('delayed review check'), context: expect.objectContaining({ retry: null }) })])
-  for (const event of recorded.filter((event) => event.operation !== operation)) {
+  for (const event of recorded.filter((event) => event.operation !== 'github-interface.head-sha')) {
     expect(event.context.exceptionName).toBe('AbortError')
   }
   expect(mocks.spawnDetached).not.toHaveBeenCalled()

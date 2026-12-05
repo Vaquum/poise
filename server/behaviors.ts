@@ -3589,21 +3589,16 @@ async function prepareReviewTarget(
         captureBehaviorOutcome({ nativeId: operationId, state: 'failed', activity: 'settled', stateSource: 'native', outcome: 'preflight_failed' })
         throw new Error(`review PR operation ownership was lost for ${pr.repo}#${pr.number}`)
       }
-      if (!prAccountsMatch(accounts) || !stillEligible('review-new-prs', pr, actor)) return null
-      let changes = reviewer && !incomplete
-        ? await withNoticeDiagnosticIdentity({ ...identity, progress: { slot, primitive: 'requested-changes-addressed', expectedHead: null } },
-          () => checkChangesAddressed(pr.repo, pr.number, reviewer, false))
-        : null
-      const expectedHead = changes?.headSha
-        ?? await withNoticeDiagnosticIdentity({ ...identity, progress: { slot, primitive: 'head-sha', expectedHead: null } },
-          () => currentHeadSha(pr.repo, pr.number, actor, false))
+      const expectedHead = await withNoticeDiagnosticIdentity({ ...identity, progress: { slot, primitive: 'head-sha', expectedHead: null } },
+        () => currentHeadSha(pr.repo, pr.number, actor, false))
       if (incomplete) {
         const activity = await checkReviewActivity(pr.repo, pr.number, actor, incomplete.completedAt)
         if (incompleteReviewHeld(activity, expectedHead)) return null
       }
       if (countReviewRounds(pr.repo, pr.number, expectedHead) >= (getReviewCap() ?? DEFAULT_PR_REVIEW_CAP)) return null
       if (!isEnabled('review-new-prs') || behaviorAborted() || !prAccountsMatch(accounts) || !stillEligible('review-new-prs', pr, actor)) return null
-      if (reviewer && !changes) {
+      let changes: ChangesAddressedResult | null = null
+      if (reviewer) {
         changes = await withNoticeDiagnosticIdentity({ ...identity, progress: { slot, primitive: 'requested-changes-addressed', expectedHead } },
           () => checkChangesAddressed(pr.repo, pr.number, reviewer, false))
         if (!isEnabled('review-new-prs') || behaviorAborted()) return null
