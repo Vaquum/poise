@@ -85,6 +85,22 @@ describe('estimated exhaustion risk', () => {
 })
 
 describe('identity-scoped reads', () => {
+  it('shares the approval reserve per account between quota observations and releases it after reset', async () => {
+    database.setMeta('me', 'Octocat')
+    database.setMeta('agentAccount', 'octo-agent')
+    mocks.runFile.mockImplementation(async (_command: string, args: string[], options: { env: NodeJS.ProcessEnv }) => ({
+      stdout: args[0] === 'auth' ? args.at(-1) : JSON.stringify(payload(options.env.GH_TOKEN === 'Octocat' ? 4485 : 100)),
+    }))
+    await quota.readGithubQuota()
+    const { reserveApprovalDiscovery } = await import('../server/quota-risk')
+    expect(reserveApprovalDiscovery('octocat', 2)).toBe(2)
+    expect(reserveApprovalDiscovery('Octocat', 10)).toBe(1)
+    expect(reserveApprovalDiscovery('Octocat', 1)).toBe(0)
+    expect(reserveApprovalDiscovery('octo-agent', 10)).toBe(10)
+    expect(reserveApprovalDiscovery('Octocat', 10, reset * 1000)).toBe(10)
+    expect(mocks.runFile).toHaveBeenCalledTimes(4)
+  })
+
   it('pins each request to its stored credential and shares concurrent/cache reads', async () => {
     database.setMeta('me', 'Octocat')
     database.setMeta('agentAccount', 'octo-agent')

@@ -1,5 +1,6 @@
 import { webhookEnvironment } from './github-webhook-env'
-import { closedPullWebhookPending, heldClosedPullWebhookIds, webhookDeliverySequence } from './github-webhook-store'
+import { closedPullWebhookPending, heldClosedPullWebhookIds, latestPullWebhookSequence, webhookDeliverySequence } from './github-webhook-store'
+import { reserveApprovalDiscovery } from './quota-risk'
 import { diagnosticIdentity, withNoticeDiagnosticIdentity } from './logging-context'
 import { diagnostic, diagnosticFailure, loggingWorkspace } from './logging'
 import { callerDiagnostic } from '../gateway/src/diagnostics/sources'
@@ -3412,8 +3413,8 @@ function settleClaimAfterExit(
   }
   return async (result) => {
     try { await settle(result) } finally {
-      if (claim && (behavior === 'review-new-prs' || behavior === 'approve-prs')) {
-        requestReviewExitSweep(behavior, org)
+      if (claim?.launchRepo && claim.launchPr && (behavior === 'review-new-prs' || behavior === 'approve-prs')) {
+        requestReviewExitSweep(behavior, org, `${claim.launchRepo}#${claim.launchPr}`)
       }
     }
   }
@@ -3908,7 +3909,7 @@ async function retainPrSweepProgress(
   }
 }
 
-async function tickReviewNewPrs(fresh = false): Promise<void> {
+async function tickReviewNewPrs(fresh = false, targets?: ReadonlySet<string>): Promise<void> {
   if (!isEnabled('review-new-prs')) return
   const author = getMeta('me') || ''
   if (!author) return
@@ -3956,7 +3957,8 @@ async function tickReviewNewPrs(fresh = false): Promise<void> {
     progress.eligiblePrs = prs.length
     await recoverSnapshotReviews(prs)
     let failure: unknown
-    const ordered = orderByCursor(prs, 'behavior_review_new_prs_prepare_cursor')
+    const ordered = targets ? prs.filter((pr) => targets.has(`${pr.repo}#${pr.number}`))
+      : orderByCursor(prs, 'behavior_review_new_prs_prepare_cursor')
     // Each PR draws its own seeded panel, so a Random target keeps exactly
     // its N reviewers across ticks while different PRs spread across slots.
     const panels = new Map<string, { intended: ReviewerSlot[], runnable: ReviewerSlot[] }>()
@@ -4000,7 +4002,7 @@ async function tickReviewNewPrs(fresh = false): Promise<void> {
       const target = reviewSlotTarget(key, slot)
       const checkTarget = `${target}:check`
       const reviewer = configuredReviewer(pr.author)
-      setMeta('behavior_review_new_prs_prepare_cursor', key)
+      if (!targets) setMeta('behavior_review_new_prs_prepare_cursor', key)
       try {
         const bundle = await prepareReviewTarget(pr, key, slot)
         if (bundle) { prepared.push(bundle); progress.prepared++ }
@@ -5537,6 +5539,7 @@ interface ApproveCheckSnapshot {
   basis: string | null
   dismissed: string | null
   packet: string | null
+  webhook: number
 }
 
 function approveCheckSnapshot(repo: string, number: number, reviewer: string): ApproveCheckSnapshot {
@@ -5545,6 +5548,7 @@ function approveCheckSnapshot(repo: string, number: number, reviewer: string): A
     basis: latestApprovalBasisLaunch(repo, number, reviewer)?.callId ?? null,
     dismissed: latestCompletedChangeRequestLaunch(repo, number, reviewer)?.callId ?? null,
     packet: getMeta(packetBlockKey('approve-prs', repo, number)) || null,
+    webhook: latestPullWebhookSequence(repo, number),
   }
 }
 
@@ -5564,6 +5568,7 @@ function approveCheckFresh(pr: DatastorePr, snapshot: ApproveCheckSnapshot): boo
       && (watermark.basis ?? null) === snapshot.basis
       && (watermark.dismissed ?? null) === snapshot.dismissed
       && (watermark.packet ?? null) === snapshot.packet
+      && (watermark.webhook ?? 0) === snapshot.webhook
   } catch {
     return false
   }
@@ -5594,7 +5599,7 @@ function clearApproveSkip(pr: DatastorePr): void {
   setMeta(approveSkipKey(pr), '')
 }
 
-async function tickApprovePrs(): Promise<void> {
+async function tickApprovePrs(targets?: ReadonlySet<string>): Promise<void> {
   if (!isEnabled('approve-prs')) return
   const author = getMeta('me') || ''
   // Each PR uses the configured account opposite its author.
@@ -5618,7 +5623,9 @@ async function tickApprovePrs(): Promise<void> {
     // blocked batch. Every filter logs its reason once (#559), so a
     // dismissed approval that never gets re-selected is visible.
     const candidates: DatastorePr[] = []
-    for (const pr of orderByCursor(prs, 'behavior_approve_prs_cursor')) {
+    const ordered = targets ? prs.filter((pr) => targets.has(`${pr.repo}#${pr.number}`))
+      : orderByCursor(prs, 'behavior_approve_prs_cursor')
+    for (const pr of ordered) {
       const hold = invalidPrResultHoldDetail(pr.repo, pr.number)
       if (hold) {
         const call = hold.callId ? ` launch ${hold.callId.slice(0, 8)}` : ''
@@ -5642,16 +5649,17 @@ async function tickApprovePrs(): Promise<void> {
       `${pr.repo}#${pr.number}`,
       approveCheckSnapshot(pr.repo, pr.number, configuredReviewer(pr.author)),
     ] as const))
-    // A held failure retries on its own clock even when nothing changed,
-    // and an in-flight launch settles into the snapshot's local inputs:
-    // only skip once nothing for the PR is still in flight, so a
-    // completing review can never be gated out by a snapshot taken a
-    // moment early.
+    // Nothing here can launch an approval while the PR has a live review
+    // claim. Its exit reconciles the claim and wakes this PR; the periodic
+    // sweep also checks for a changed local receipt.
     const stage1: DatastorePr[] = []
     for (const pr of candidates) {
       const key: `${string}#${number}` = `${pr.repo}#${pr.number}`
+      if (hasActiveAgentLaunchForPr(pr.repo, pr.number)) {
+        logApproveSkip(pr, 'review or approval launch in flight')
+        continue
+      }
       if (readBehaviorFailure('approve-prs', `${key}:check`) !== null
-        || hasActiveAgentLaunchForPr(pr.repo, pr.number)
         || !approveCheckFresh(pr, snapshots.get(key)!)) {
         clearApproveSkip(pr)
         stage1.push(pr)
@@ -5673,10 +5681,14 @@ async function tickApprovePrs(): Promise<void> {
       logApproveSkip(pr, `parked: ${reason}`)
     }
     progress.checksPending = stage1.length
-    for (const { reviewer, batch } of reviewBatches(stage1, PR_READ_BATCH_SIZE)) {
+    for (const { reviewer, batch: queued } of reviewBatches(stage1, PR_READ_BATCH_SIZE)) {
       if (!isEnabled('approve-prs') || behaviorAborted()) return
+      const admitted = reserveApprovalDiscovery(reviewer, queued.length)
+      const batch = queued.slice(0, admitted)
+      for (const pr of queued.slice(admitted)) logApproveSkip(pr, 'waiting for GitHub REST budget for approval discovery')
+      if (!batch.length) continue
       const last = batch[batch.length - 1]!
-      setMeta('behavior_approve_prs_cursor', `${last.repo}#${last.number}`)
+      if (!targets) setMeta('behavior_approve_prs_cursor', `${last.repo}#${last.number}`)
       let records: BatchRead<ChangesAddressedResult>[]
       try {
         if (context) context.phase = 'changes-addressed'
@@ -5707,7 +5719,7 @@ async function tickApprovePrs(): Promise<void> {
       const checks: ApproveActivityCheck[] = []
       for (const { pr, result, error } of records) {
         const checkTarget = `${pr.repo}#${pr.number}:check`
-        setMeta('behavior_approve_prs_cursor', `${pr.repo}#${pr.number}`)
+        if (!targets) setMeta('behavior_approve_prs_cursor', `${pr.repo}#${pr.number}`)
         if (error !== null) {
           console.error(`[behaviors] approve-prs check/fire failed for ${pr.repo}#${pr.number}:`, error)
           recordBehaviorFailure('approve-prs', 'operation', error, checkTarget, { actingAccount: reviewer })
@@ -5906,7 +5918,7 @@ async function tickApprovePrs(): Promise<void> {
         const prTarget = `${pr.repo}#${pr.number}`
         // Pool starts are ordered; resume after the last attempted launch,
         // even when its claim or preparation consumes the sweep deadline.
-        setMeta('behavior_approve_prs_cursor', prTarget)
+        if (!targets) setMeta('behavior_approve_prs_cursor', prTarget)
         const checkTarget = `${prTarget}:check`
         let operationId: string | null = null
         let launched = false
@@ -9150,15 +9162,16 @@ async function runBehaviorCycle(
 
 // A Caller exit is a wake-up, not proof that its resources or publication
 // settled. Run the same reconciliation and admission gates as the tick, with
-// a fresh Caller snapshot, and coalesce exits from the same account/behavior.
-const pendingReviewExitSweeps = new Map<string, { generation: number, dirty: boolean }>()
-function requestReviewExitSweep(behavior: 'review-new-prs' | 'approve-prs', org: Organization | null): void {
+// a fresh Caller snapshot. Only the PRs that exited need immediate admission;
+// the normal tick retains discovery and fairness for the rest of the org.
+const pendingReviewExitSweeps = new Map<string, { generation: number, targets: Set<string> }>()
+function requestReviewExitSweep(behavior: 'review-new-prs' | 'approve-prs', org: Organization | null, target: string): void {
   const key = `${org?.login.toLowerCase() ?? 'legacy'}:${behavior}`
   if (!tickerStarted) return
   const generation = runtimeGeneration
   const pending = pendingReviewExitSweeps.get(key)
-  if (pending?.generation === generation) { pending.dirty = true; return }
-  const request = { generation, dirty: true }
+  if (pending?.generation === generation) { pending.targets.add(target); return }
+  const request = { generation, targets: new Set([target]) }
   pendingReviewExitSweeps.set(key, request)
   setImmediate(() => {
     behaviorOrganization.run(org, () => behaviorOperationSignal.exit(() => sharedPrListing.exit(() => {
@@ -9166,19 +9179,20 @@ function requestReviewExitSweep(behavior: 'review-new-prs' | 'approve-prs', org:
         && !releaseBackgroundPaused() && !releaseSwitchPending() && !behaviorAdmissionDraining() && isEnabled(behavior)
       const drain = async () => {
         try {
-          while (request.dirty && allowed()) {
-            request.dirty = false
+          while (request.targets.size && allowed()) {
+            const targets = new Set(request.targets)
+            request.targets.clear()
             await runBehaviorCycle(behavior, async () => {
               // The sweep may have waited behind another operation or a shutdown.
               if (!allowed()) return false
               if (behavior === 'review-new-prs') {
-                await tickReviewNewPrs(true)
+                await tickReviewNewPrs(true, targets)
                 return listBehaviorLaunchClaims(behavior).length === 0
               }
               return await withBehaviorProcessLock('approve-prs', async () => {
                 await reconcileBehaviorLaunchClaims('approve-prs', true)
                 if (claudeAuth.snapshot().status !== 'authenticated' && !await approvalSlot()) return false
-                await tickApprovePrs()
+                await tickApprovePrs(targets)
                 return listBehaviorLaunchClaims(behavior).length === 0
               })
             })

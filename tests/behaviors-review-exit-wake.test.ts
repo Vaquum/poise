@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { DetachedSpawnOptions } from '../server/process'
-import { agentLog, arrangeCli, fixture, HEAD_SHA, NEXT_HEAD_SHA, launchApprovalBeforeCrash, launchReviewBeforeCrash, mocks } from './behaviors-runtime-fixture'
+import { agentLog, arrangeCli, fixture, HEAD_SHA, NEXT_HEAD_SHA, launchApprovalBeforeCrash, launchReviewBeforeCrash, mocks, pr } from './behaviors-runtime-fixture'
 
 describe('review exit wake', () => {
   it.each(['review-new-prs', 'approve-prs'] as const)('immediately rechecks %s after its Caller is superseded', async (behavior) => {
@@ -12,7 +12,10 @@ describe('review exit wake', () => {
       started_at: launched.requestedAt, started_at_precise: launched.requestedAt, completed_at: new Date().toISOString(),
     })
     fixture.agentLogs = [old]
+    const other = pr.number + 1
+    fixture.listedPrs = [pr, { ...pr, number: other, url: `https://github.com/${pr.repo}/pull/${other}` }]
     arrangeCli(behavior === 'approve-prs', false, { headSha: NEXT_HEAD_SHA })
+    mocks.runFile.mockClear()
     const exit = (mocks.spawnDetached.mock.calls[0][2] as DetachedSpawnOptions).onExit!
     await exit({ code: 0, signal: null })
     // No clock advance or scheduler tick: this also exercises the fresh-log
@@ -20,6 +23,13 @@ describe('review exit wake', () => {
     await vi.waitFor(() => expect(mocks.spawnDetached).toHaveBeenCalledTimes(2), { timeout: 5_000, interval: 10 })
     const args = mocks.spawnDetached.mock.calls[1][1]
     expect(args[args.indexOf('--expected-head') + 1]).toBe(NEXT_HEAD_SHA)
+    const checks = mocks.runFile.mock.calls.filter(([, command]) => command[0] === '--requested-changes-addressed')
+    expect(checks.length).toBeGreaterThan(0)
+    for (const [, command] of checks) {
+      const batch = command.indexOf('--requests-json')
+      if (batch < 0) expect(command[1]).toBe(`#${pr.number}`)
+      else expect(JSON.parse(command[batch + 1])).toEqual([{ repository: pr.repo, number: pr.number }])
+    }
     expect(launched.database.listBehaviorDeadLetters()).toEqual([])
   })
 
