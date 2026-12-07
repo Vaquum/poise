@@ -1499,9 +1499,11 @@ fails the whole read; there is no partial envelope and no cached evidence, so
 freshness, validation and uncertain-action recovery are unchanged. The output
 cap is the sum of the three previous per-read caps. Reviewer readiness, CI,
 grey-CI recovery and the review-datastore path still read separately and keep
-their existing budgets. The saving is interpreter startup and auth setup, not
-API reads: the batch issues the same HTTP requests as the three separate
-reads did.
+their existing budgets. When a closed issue has no owned pull request, or its
+owned pull request was closed without merging, the first publication query also
+reads the closed-inclusive closing references. This replaces the separate
+external-merge query. The ordinary closing-reference list, its pagination,
+and the checks that validate an external merge stay in place.
 
 ## Acceptance boundary
 

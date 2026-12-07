@@ -5,7 +5,8 @@ import sys
 from types import SimpleNamespace
 
 # The application suite needs neither HTTP dependencies nor account credentials.
-sys.modules["httpx"] = SimpleNamespace(Timeout=lambda *args, **kwargs: None)
+sys.modules["httpx"] = SimpleNamespace(Timeout=lambda *args, **kwargs: None,
+                                      HTTPError=OSError, RequestError=OSError, HTTPStatusError=OSError)
 sys.modules["github_interface.client"] = SimpleNamespace(GitHubClient=object)
 from github_interface.behaviors import chain_seed, pull_action_state
 
@@ -28,6 +29,9 @@ binding = {**pull, "number": 1259, "merged": False, "merged_at": None, "merge_co
 
 
 class Client:
+    token = "fixture-token"
+    graphql_reads = 0
+
     async def get(self, path):
         if path == f"/repos/{TARGET}":
             return {"full_name": TARGET, "default_branch": "main"}
@@ -51,14 +55,10 @@ class Client:
         raise AssertionError(f"unexpected list {path}")
 
     async def graphql(self, query, variables):
-        if "includeClosedPrs:true" not in query:
-            assert variables == {"owner": "example", "repo": "repo", "ref": f"refs/heads/{BRANCH}", "number": ISSUE, "cursor": None}
-            linked = [{"number": CLOSING, "url": f"https://github.com/{TARGET}/pull/{CLOSING}",
-                       "repository": {"nameWithOwner": TARGET}, "headRefName": "emergency-repair"}] if bound else []
-            return {"repository": {"ref": {"target": {"oid": HEAD}} if bound else None,
-                    "defaultBranchRef": {"target": {"oid": "b" * 40}},
-                    "issue": {"closedByPullRequestsReferences": {"nodes": linked, "pageInfo": {"hasNextPage": False}}}}}
-        assert variables == {"owner": "example", "repo": "repo", "number": ISSUE}
+        self.graphql_reads += 1
+        assert variables == {"owner": "example", "repo": "repo", "ref": f"refs/heads/{BRANCH}",
+                             "number": ISSUE, "cursor": None, "external": True}
+        assert "external:closedByPullRequestsReferences(first:100,includeClosedPrs:true)" in query
         assert "baseRepository{nameWithOwner}" in query and "baseRefName" in query and "mergeCommit{oid}" in query
         if mode == "unavailable":
             raise RuntimeError("closing references unavailable")
@@ -73,17 +73,23 @@ class Client:
         nodes = [] if mode == "unmatched" else [reference]
         if mode == "ambiguous":
             nodes.append({**reference, "number": 22})
-        return {"repository": {"nameWithOwner": TARGET, "defaultBranchRef": {"name": "main"},
+        linked = [{"number": CLOSING, "url": f"https://github.com/{TARGET}/pull/{CLOSING}",
+                   "repository": {"nameWithOwner": TARGET}, "headRefName": "emergency-repair"}] if bound else []
+        return {"repository": {"nameWithOwner": TARGET, "ref": {"target": {"oid": HEAD}} if bound else None,
+                "defaultBranchRef": {"name": "main", "target": {"oid": "b" * 40}},
                 "issue": {"state": "CLOSED", "closedByPullRequestsReferences": {
+                    "nodes": linked, "pageInfo": {"hasNextPage": False}}, "external": {
                     "nodes": nodes, "pageInfo": {"hasNextPage": mode == "incomplete"}}}}}
 
 
 payload = {"repository": TARGET, "token_user": argv[argv.index("--token-user") + 1]}
+client = Client()
 if argv[0] == "--chain-seed":
     assert payload["token_user"] == "author"
-    result = chain_seed.run(Client(), {**payload, "issue": argv[1], "branch": argv[argv.index("--branch") + 1]})
+    result = asyncio.run(chain_seed.run(client, {**payload, "issue": argv[1], "branch": argv[argv.index("--branch") + 1]}))
+    assert client.graphql_reads == 1
 else:
     assert argv[0] == "--pull-action-state" and int(argv[1]) in {CLOSING, 1259} and "--queue-evidence" in argv
     assert payload["token_user"] == "reviewer"
-    result = pull_action_state.run(Client(), {**payload, "pr": argv[1], "queue_evidence": True})
-print(json.dumps(asyncio.run(result)))
+    result = asyncio.run(pull_action_state.run(client, {**payload, "pr": argv[1], "queue_evidence": True}))
+print(json.dumps(result))
