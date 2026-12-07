@@ -9,6 +9,7 @@ import json
 import os
 import re
 import tempfile
+from collections.abc import Awaitable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -230,9 +231,9 @@ def failure_diagnostic(error: Exception, mode: str, token: str | None = None) ->
     }
 
 
-async def run(client: GitHubClient, payload: dict) -> dict:
+async def run(client: GitHubClient, payload: dict, *, seed_issue: Awaitable[dict] | None = None) -> dict:
     try:
-        return await _issue_work(client, payload)
+        return await _issue_work(client, payload, seed_issue=seed_issue)
     except (RuntimeError, ValueError, httpx.HTTPError, KeyError, TypeError) as error:
         if getattr(error, "diagnostic", None):
             raise
@@ -242,7 +243,34 @@ async def run(client: GitHubClient, payload: dict) -> dict:
         raise failure from error
 
 
-async def _issue_work(client: GitHubClient, payload: dict) -> dict:
+def _external_merge(source: dict, target: str) -> dict | None:
+    if source["nameWithOwner"].lower() != target.lower() or not source["defaultBranchRef"]["name"]:
+        raise ValueError("external merge repository or base branch evidence is incomplete")
+    issue = source["issue"]
+    if issue["state"] != "CLOSED":
+        return None
+    references = issue["external"]
+    if references["pageInfo"]["hasNextPage"] is not False or not isinstance(references["nodes"], list):
+        raise ValueError("external merge closing PR evidence is incomplete")
+    merged = []
+    for pull in references["nodes"]:
+        if type(pull["merged"]) is not bool:
+            raise ValueError("external merge closing PR state is incomplete")
+        if not pull["merged"]:
+            continue
+        if not isinstance(pull["baseRefName"], str) or not pull["baseRefName"]:
+            raise ValueError("external merge base branch evidence is incomplete")
+        if pull["baseRepository"]["nameWithOwner"].lower() != target.lower() \
+                or pull["baseRefName"] != source["defaultBranchRef"]["name"]:
+            continue
+        if type(pull["number"]) is not int or pull["number"] < 1 \
+                or not SHA.fullmatch(pull["mergeCommit"]["oid"]):
+            raise ValueError("external merge closing PR identity is incomplete")
+        merged.append({"pull_number": pull["number"], "merge_sha": pull["mergeCommit"]["oid"].lower()})
+    return merged[0] if len(merged) == 1 else None
+
+
+async def _issue_work(client: GitHubClient, payload: dict, *, seed_issue: Awaitable[dict] | None = None) -> dict:
     owner, repo = repository(payload)
     number = str(payload.get("issue", "")).lstrip("#")
     branch = str(payload.get("branch") or "")
@@ -278,18 +306,32 @@ async def _issue_work(client: GitHubClient, payload: dict) -> dict:
             raise ValueError("behavior chain cannot publish to another repository")
     cursor = None
     references = []
+    # Keep the repository and seed issue reads concurrent. Only the optional
+    # closing-reference facet depends on the issue state.
+    inspect_external = (mode == "inspect" and seed_issue is not None
+                        and (pull is None or pull.get("state") == "closed" and not pull.get("merged_at"))
+                        and (await seed_issue)["issue"].get("state") == "closed")
+    external_merge = None
     while True:
-        graph = await client.graphql("""query($owner:String!,$repo:String!,$ref:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$repo){
+        graph = await client.graphql("""query($owner:String!,$repo:String!,$ref:String!,$number:Int!,$cursor:String,$external:Boolean!){repository(owner:$owner,name:$repo){
+          nameWithOwner @include(if:$external)
           ref(qualifiedName:$ref){target{oid ... on Commit{message}}} defaultBranchRef{name target{oid}}
-          issue(number:$number){blockedBy(first:100){totalCount pageInfo{hasNextPage}
+          issue(number:$number){state @include(if:$external)
+            external:closedByPullRequestsReferences(first:100,includeClosedPrs:true) @include(if:$external){pageInfo{hasNextPage}
+              nodes{number merged baseRepository{nameWithOwner} baseRefName mergeCommit{oid}}
+            }
+            blockedBy(first:100){totalCount pageInfo{hasNextPage}
             nodes{number repository{nameWithOwner}}
           } closedByPullRequestsReferences(first:100,after:$cursor){pageInfo{hasNextPage endCursor}
             nodes{number url repository{nameWithOwner} headRefName}
           }}
-        }}""", {"owner": owner, "repo": repo, "ref": f"refs/heads/{branch}", "number": issue_number, "cursor": cursor})
+        }}""", {"owner": owner, "repo": repo, "ref": f"refs/heads/{branch}", "number": issue_number,
+                 "cursor": cursor, "external": inspect_external and cursor is None})
         source = graph["repository"]
         if source.get("issue") is None:
             raise ValueError("behavior chain seed does not identify an issue")
+        if inspect_external and cursor is None:
+            external_merge = _external_merge(source, target)
         connection = source["issue"]["closedByPullRequestsReferences"]
         references.extend(connection["nodes"])
         if not connection["pageInfo"]["hasNextPage"]:
@@ -346,6 +388,8 @@ async def _issue_work(client: GitHubClient, payload: dict) -> dict:
     if not isinstance(replies, list):
         raise ValueError("review replies must be an array")
     if mode == "inspect":
+        if inspect_external:
+            result["external_merge"] = external_merge
         if payload.get("verify_conflict") and pull and pull.get("state") == "open" and not result["merged"] \
                 and not result["existing_pulls"] and pull["base"]["ref"] == default_branch \
                 and pull["base"]["repo"]["full_name"].lower() == target.lower() \

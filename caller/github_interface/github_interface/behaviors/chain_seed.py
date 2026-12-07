@@ -31,10 +31,10 @@ async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
     if not issue_work.BRANCH.fullmatch(branch) or ".." in branch or "//" in branch:
         raise ValueError("chain-seed requires a poise/ branch")
     target = f"{owner}/{repo}"
+    seed = asyncio.create_task(read_issue.run(client, payload))
     read, comments, publication = await asyncio.gather(
-        read_issue.run(client, payload),
-        issue_comments.run(client, payload),
-        issue_work.run(client, {**payload, "mode": "inspect"}),
+        seed, issue_comments.run(client, payload),
+        issue_work.run(client, {**payload, "mode": "inspect"}, seed_issue=seed),
     )
     result = {
         "action": "chain_seed",
@@ -48,9 +48,8 @@ async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
     }
     if payload.get("test_dependency_json") is not None:
         result["test_dependency"] = await test_dependency.inspect(client, target, json.loads(payload["test_dependency_json"]), publication["base_sha"])
-    if read["issue"].get("state") == "closed" and (publication["pull_number"] is None
-            or publication["state"] == "closed" and publication["merged"] is False):
-        result["external_merge"] = await _external_merge(client, owner, repo, number)
+    if "external_merge" in publication:
+        result["external_merge"] = publication.pop("external_merge")
     if read["issue"].get("state") == "closed" and read["issue"].get("title") == full_suite_repair.TITLE:
         pull = await get_pull(client, owner, repo, publication["pull_number"]) if publication["pull_number"] else None
         result["full_suite"] = await full_suite_repair.inspect(client, target, read["issue"], comments["comments"], pull)
@@ -58,38 +57,3 @@ async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
         pull = await get_pull(client, owner, repo, publication["pull_number"])
         result["remediation"] = await issue_work.remediation_coverage(client, target, read["issue"], pull, publication["base_sha"])
     return result
-
-
-async def _external_merge(client: GitHubClient, owner: str, repo: str, number: int) -> dict | None:
-    target = f"{owner}/{repo}"
-    graph = await client.graphql("""query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){
-      nameWithOwner defaultBranchRef{name}
-      issue(number:$number){state closedByPullRequestsReferences(first:100,includeClosedPrs:true){pageInfo{hasNextPage}
-        nodes{number merged baseRepository{nameWithOwner} baseRefName mergeCommit{oid}}
-      }}
-    }}""", {"owner": owner, "repo": repo, "number": number})
-    source = graph["repository"]
-    if source["nameWithOwner"].lower() != target.lower() or not source["defaultBranchRef"]["name"]:
-        raise ValueError("external merge repository or base branch evidence is incomplete")
-    issue = source["issue"]
-    if issue["state"] != "CLOSED":
-        return None
-    references = issue["closedByPullRequestsReferences"]
-    if references["pageInfo"]["hasNextPage"] is not False or not isinstance(references["nodes"], list):
-        raise ValueError("external merge closing PR evidence is incomplete")
-    merged = []
-    for pull in references["nodes"]:
-        if type(pull["merged"]) is not bool:
-            raise ValueError("external merge closing PR state is incomplete")
-        if not pull["merged"]:
-            continue
-        if not isinstance(pull["baseRefName"], str) or not pull["baseRefName"]:
-            raise ValueError("external merge base branch evidence is incomplete")
-        if pull["baseRepository"]["nameWithOwner"].lower() != target.lower() \
-                or pull["baseRefName"] != source["defaultBranchRef"]["name"]:
-            continue
-        if type(pull["number"]) is not int or pull["number"] < 1 \
-                or not issue_work.SHA.fullmatch(pull["mergeCommit"]["oid"]):
-            raise ValueError("external merge closing PR identity is incomplete")
-        merged.append({"pull_number": pull["number"], "merge_sha": pull["mergeCommit"]["oid"].lower()})
-    return merged[0] if len(merged) == 1 else None

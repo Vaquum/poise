@@ -1,6 +1,7 @@
 """Single-chain seed batch. These isolated API stand-ins are not cycle proof."""
+import asyncio
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, patch
 
 from github_interface.behaviors import chain_seed, issue_comments, issue_work, read_issue
 
@@ -95,9 +96,68 @@ class ChainSeed(IsolatedAsyncioTestCase):
             seed = await chain_seed.run(mock, dict(PAYLOAD))
         read.run.assert_awaited_once_with(mock, PAYLOAD)
         comments.run.assert_awaited_once_with(mock, PAYLOAD)
-        work.run.assert_awaited_once_with(mock, {**PAYLOAD, "mode": "inspect"})
+        work.run.assert_awaited_once_with(mock, {**PAYLOAD, "mode": "inspect"}, seed_issue=ANY)
         self.assertEqual((seed["issue"], seed["comments"], seed["publication"]),
                          ({"number": 7}, [], {"pull_number": None}))
+
+    async def test_seed_issue_and_publication_rest_reads_can_overlap(self):
+        mock = client()
+        get = mock.get.side_effect
+        repository_read = asyncio.Event()
+
+        async def overlapping_get(path, **kwargs):
+            if path == "/repos/example/repo/issues/7":
+                await asyncio.wait_for(repository_read.wait(), timeout=1)
+            if path == "/repos/example/repo":
+                repository_read.set()
+            return await get(path, **kwargs)
+
+        mock.get.side_effect = overlapping_get
+        seed = await chain_seed.run(mock, dict(PAYLOAD))
+        self.assertNotIn("external_merge", seed)
+        self.assertFalse(mock.graphql.await_args.args[1]["external"])
+
+    async def test_closed_seed_proves_external_merge_in_one_graphql_read(self):
+        mock = client()
+        get = mock.get.side_effect
+
+        async def closed_issue(path, **kwargs):
+            if path == "/repos/example/repo/issues/7":
+                return {**ISSUE, "state": "closed"}
+            return await get(path, **kwargs)
+
+        mock.get.side_effect = closed_issue
+        repository = mock.graphql.return_value["repository"]
+        repository.update(nameWithOwner="example/repo")
+        repository["defaultBranchRef"]["name"] = "main"
+        merge = {"number": 8, "merged": True, "baseRepository": {"nameWithOwner": "example/repo"},
+                 "baseRefName": "main", "mergeCommit": {"oid": "b" * 40}}
+        external = {"nodes": [{"number": 9, "merged": False}, merge], "pageInfo": {"hasNextPage": False}}
+        issue = repository["issue"]
+        issue.update(state="CLOSED", external=external, closedByPullRequestsReferences={
+            "nodes": [{"number": 9, "url": "https://github.com/example/repo/pull/9",
+                       "repository": {"nameWithOwner": "example/repo"}, "headRefName": "other"}],
+            "pageInfo": {"hasNextPage": False},
+        })
+
+        seed = await chain_seed.run(mock, dict(PAYLOAD))
+        self.assertEqual(seed["external_merge"], {"pull_number": 8, "merge_sha": "b" * 40})
+        self.assertEqual(seed["publication"]["existing_pulls"], ["https://github.com/example/repo/pull/9"])
+        self.assertNotIn("external_merge", seed["publication"])
+        mock.graphql.assert_awaited_once()
+        query, variables = mock.graphql.await_args.args
+        self.assertIn("external:closedByPullRequestsReferences(first:100,includeClosedPrs:true)", query)
+        self.assertTrue(variables["external"])
+        mock.post.assert_not_awaited()
+
+        issue["state"] = "OPEN"
+        reopened = await chain_seed.run(mock, dict(PAYLOAD))
+        self.assertIsNone(reopened["external_merge"])
+        issue["state"] = "CLOSED"
+        external["pageInfo"]["hasNextPage"] = True
+        with self.assertRaisesRegex(ValueError, "external merge closing PR evidence is incomplete"):
+            await chain_seed.run(mock, dict(PAYLOAD))
+        self.assertEqual(mock.graphql.await_count, 3)
 
     async def test_one_facet_failure_fails_the_read_without_a_partial_envelope(self):
         mock = client()
