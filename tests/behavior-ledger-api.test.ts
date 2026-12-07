@@ -335,11 +335,11 @@ it('requires the original correlation even after a Caller call ID is known', asy
     time_elapsed: '0', status: 'completed', outcome: 'clean', head_sha: head, expected_head: head, source: 'poise:review-new-prs',
     correlation_id: nativeId, action: 'reviewed_clean', response: null, error: '' }
   for (const correlation of ['foreign-correlation', null]) {
-    ledger.observeAgentSnapshot({ entries: [{ ...entry, correlation_id: correlation }], quarantined: [] })
+    ledger.observeAgentSnapshot({ entries: [{ ...entry, correlation_id: correlation }], quarantined: [] }, 'selected')
     await flushCaptures()
     expect((await call(`${PREFIX}/${record.id}`)).body.record).toMatchObject({ state: 'unknown', activity: 'unknown' })
   }
-  ledger.observeAgentSnapshot({ entries: [entry], quarantined: [] })
+  ledger.observeAgentSnapshot({ entries: [entry], quarantined: [] }, 'selected')
   await flushCaptures()
   expect((await call(`${PREFIX}/${record.id}`)).body.record).toMatchObject({ state: 'completed', activity: 'settled', outcome: 'clean' })
 })
@@ -348,7 +348,7 @@ it('keeps direct work out of Caller snapshots before the admission is acknowledg
   const nativeId = randomUUID()
   ledger.captureBehaviorAdmission({ admissionKey: nativeId, nativeId, behavior: 'merge-prs', source: 'poise:merge-prs',
     owner: 'octocat', actor: 'octobot', repository: 'example/project', number: 11, head: 'd'.repeat(40), startedAt: new Date().toISOString() })
-  ledger.observeAgentSnapshot({ entries: [], quarantined: [] })
+  ledger.observeAgentSnapshot({ entries: [], quarantined: [] }, 'complete')
   await flushCaptures()
   const records = (await call(`${PREFIX}?limit=100`)).body.records!
   const record = records.find((row) => row.kind === 'firing' && row.behavior === 'merge-prs' && row.target.number === 11)!

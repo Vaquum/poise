@@ -163,12 +163,12 @@ export class BehaviorLedgerObserver {
     })
   }
 
-  capture(observation: LedgerObservation): void {
+  capture(observation: LedgerObservation): boolean {
     try {
-      if (this.closed || this.stopping) return
+      if (this.closed || this.stopping) return false
       const serialized = JSON.stringify(observation)
       const bytes = Buffer.byteLength(serialized)
-      if (bytes > 4_096 || this.failed) { this.lose(1, this.failed ? 'worker_failed' : 'capture_oversized'); return }
+      if (bytes > 4_096 || this.failed) { this.lose(1, this.failed ? 'worker_failed' : 'capture_oversized'); return false }
       const captured = JSON.parse(serialized) as LedgerObservation
       // Startup shares the drain grace: readiness alone does not prove a stall.
       // Spill overflow only once captures sit undrained past the stall budget.
@@ -176,7 +176,7 @@ export class BehaviorLedgerObserver {
         || this.captureBytes + bytes > (this.options.captureBytes ?? 2 * 1024 * 1024))
         && this.stalled()) {
         this.lose(1, 'queue_saturated')
-        return
+        return false
       }
       this.captures++
       this.captureBytes += bytes
@@ -185,7 +185,8 @@ export class BehaviorLedgerObserver {
       }
       this.queue.push({ id: ++this.sequence, operation: 'capture', observation: captured, bytes, enqueuedAt: Date.now() })
       this.pump()
-    } catch { this.lose(1, 'invalid_capture') }
+      return true
+    } catch { this.lose(1, 'invalid_capture'); return false }
   }
 
   private oldestCaptureAt(): number {
@@ -320,7 +321,7 @@ export class BehaviorLedgerObserver {
     this.health = message.body.health
     this.setPending(message.pending)
     if (job.operation === 'capture') {
-      if (job.batch && message.status >= 400 && !this.stopTimedOut) {
+      if (job.batch && message.status >= 400 && (message.status < 500 || !this.stopTimedOut)) {
         // The whole transaction rolled back. Retry 4xx individually so one poison
         // observation cannot shed its valid neighbors or be counted twice.
         if (message.status < 500) for (const capture of job.batch) capture.single = true
@@ -448,11 +449,10 @@ export class BehaviorLedgerObserver {
     // decay instead of re-emitting on a timer.
     const projection = JSON.stringify(observation)
     if (this.callerProjections.get(nativeId) === projection) return
-    this.callerProjections.set(nativeId, projection)
-    this.capture(observation)
+    if (this.capture(observation)) this.callerProjections.set(nativeId, projection)
   }
 
-  observe(snapshot: AgentLogSnapshot): void {
+  observe(snapshot: AgentLogSnapshot, coverage: 'complete' | 'selected'): void {
     try {
       const pending = new Map([...this.pending, ...this.admitted])
       if (!pending.size) return
@@ -497,6 +497,9 @@ export class BehaviorLedgerObserver {
         }
         this.captureCaller(nativeId, observation)
       }
+      // Pages and exact searches can prove presence, but only the complete
+      // history can prove that an unrelated pending Call is missing.
+      if (coverage === 'selected') return
       for (const [nativeId, callId] of pending) {
         if (related.has(nativeId)) continue
         this.captureCaller(nativeId, { type: 'caller', nativeId, callId, repository: null, number: null, actor: null,
@@ -541,24 +544,11 @@ export class BehaviorLedgerObserver {
     clearTimeout(this.retryTimer)
     this.retryTimer = undefined
     this.retryAt = 0
-    const queued = this.queue
-    this.queue = queued.filter((job) => job.operation === 'close')
-    for (const job of queued) {
-      if (job.operation === 'capture') {
-        this.captures--
-        this.captureBytes -= job.bytes
-        if (job.observation?.type !== 'loss') this.lose(1, 'shutdown_timeout')
-        else if (job.observation.since !== undefined) {
-          // The marker's count stays unreported; its span must stay with it,
-          // or a later marker would attribute those losses from this stop.
-          const discarded = Date.parse(job.observation.since)
-          if (Number.isFinite(discarded) && (this.unreportedLossSince === null || discarded < this.unreportedLossSince)) {
-            this.unreportedLossSince = discarded
-          }
-        }
-        if (job.observation?.type === 'admit') this.admitted.delete(job.observation.nativeId)
-      }
-      if (job.operation !== 'read') continue
+    // Close stays after accepted captures. The stop deadline bounds the
+    // caller's wait, and only the worker's acknowledgements settle the drain.
+    const reads = this.queue.filter((job) => job.operation === 'read')
+    this.queue = this.queue.filter((job) => job.operation !== 'read')
+    for (const job of reads) {
       this.reads--
       clearTimeout(job.timer)
       job.resolve?.(this.unavailable(job.request ?? { operation: 'health' }))
@@ -588,8 +578,8 @@ export function captureBehaviorAdmission(input: Omit<LedgerAdmission, 'type'>): 
 export function captureBehaviorOutcome(input: Omit<LedgerResult, 'type'>): void {
   observer?.capture({ ...input, type: 'result' })
 }
-export function observeAgentSnapshot(snapshot: AgentLogSnapshot): void {
-  observer?.observe(snapshot)
+export function observeAgentSnapshot(snapshot: AgentLogSnapshot, coverage: 'complete' | 'selected'): void {
+  observer?.observe(snapshot, coverage)
   rememberDetachedReviewRounds(snapshot.entries)
   recordCallerCompletions(snapshot)
 }

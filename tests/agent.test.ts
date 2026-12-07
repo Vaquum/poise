@@ -114,7 +114,7 @@ describe('agent log compatibility', () => {
   it('projects an existing validated snapshot without another Caller read', async () => {
     mocks.runFile.mockResolvedValue({ stdout: JSON.stringify([logRow()]), stderr: '' })
     const snapshot = await fetchAgentLogSnapshot()
-    expect(mocks.observeSnapshot).toHaveBeenCalledExactlyOnceWith(snapshot)
+    expect(mocks.observeSnapshot).toHaveBeenCalledExactlyOnceWith(snapshot, 'complete')
     expect(mocks.runFile).toHaveBeenCalledTimes(1)
     expect(mocks.runFile.mock.calls[0][1]).toEqual(['--logs', '--without-progress', '--changed-after', '0', '--limit', '2000'])
     expect(mocks.captureAdmission).not.toHaveBeenCalled()
@@ -1669,7 +1669,7 @@ describe('off-thread agent-log parse', () => {
       expect(snapshot.entries[0]!.id).toBe((5999).toString(16).padStart(32, '0'))
       expect(Object.isFrozen(snapshot)).toBe(true)
       expect(Object.isFrozen(snapshot.entries[0])).toBe(true)
-      expect(mocks.observeSnapshot).toHaveBeenCalledExactlyOnceWith(snapshot)
+      expect(mocks.observeSnapshot).toHaveBeenCalledExactlyOnceWith(snapshot, 'complete')
     } finally {
       clearInterval(timer)
     }

@@ -287,9 +287,9 @@ describe('bounded behavior ledger transport', () => {
       port.postMessage({ready:true,health,pending});
       port.on('message',request=>port.postMessage({id:request.id,status:200,body:{version:1,health},pending}));`)
     const snapshot = { entries: [], quarantined: [] }
-    observer.observe(snapshot)
-    observer.observe(snapshot)
-    observer.observe(snapshot)
+    observer.observe(snapshot, 'complete')
+    observer.observe(snapshot, 'complete')
+    observer.observe(snapshot, 'complete')
     expect((await observer.read({ operation: 'health' })).body.health.pending).toBe(0)
   })
 
@@ -314,26 +314,38 @@ describe('bounded behavior ledger transport', () => {
       correlation_id: 'busy', action: null, response: null, error: '' }
     const absent = { entries: [], quarantined: [] }
     const running = { entries: [row], quarantined: [] }
-    observer.observe(absent)
+    observer.observe(absent, 'complete')
     await flush()
     expect(await captures()).toBe(2)
-    observer.observe(absent)
+    observer.observe(absent, 'complete')
     await flush()
     expect(await captures()).toBe(2)
-    observer.observe(running)
+    observer.observe(running, 'complete')
     await flush()
     expect(await captures()).toBe(3)
-    observer.observe(running)
+    // History pages and exact reads are interleaved with full history in
+    // production. Their omissions must not alternate a running Call with
+    // synthetic uncertainty and fill the capture queue.
+    for (let index = 0; index < 600; index++) {
+      observer.observe(absent, 'selected')
+      observer.observe(running, 'complete')
+    }
+    expect(observer.snapshot().pending).toBe(0)
+    expect(await captures()).toBe(3)
+    observer.observe(running, 'complete')
     await flush()
     expect(await captures()).toBe(3)
     await new Promise<void>((resolve) => setTimeout(resolve, 50))
-    observer.observe(running)
+    observer.observe(running, 'complete')
     await flush()
     expect(await captures()).toBe(3)
     await new Promise<void>((resolve) => setTimeout(resolve, 50))
-    observer.observe(absent)
+    observer.observe(absent, 'complete')
     await flush()
     expect(await captures()).toBe(4)
+    observer.observe(running, 'selected')
+    await flush()
+    expect(await captures()).toBe(5)
   })
 
   it('forgets Caller projections that leave the pending set', async () => {
@@ -349,12 +361,12 @@ describe('bounded behavior ledger transport', () => {
       });`)
     const captures = async (): Promise<number> => (await readFile(join(directories.at(-1)!, 'captures'), 'utf8')).trim().split('\n').length
     const snapshot = { entries: [], quarantined: [] }
-    observer.observe(snapshot)
+    observer.observe(snapshot, 'complete')
     await vi.waitFor(async () => {
       expect((await observer.read({ operation: 'health' })).body.health.pending).toBe(0)
     }, { timeout: 1500, interval: 25 })
     expect(await captures()).toBe(1)
-    observer.observe(snapshot)
+    observer.observe(snapshot, 'complete')
     await vi.waitFor(async () => {
       expect((await observer.read({ operation: 'health' })).body.health.pending).toBe(0)
     }, { timeout: 1500, interval: 25 })
@@ -399,10 +411,7 @@ describe('bounded behavior ledger transport', () => {
     expect(after.pending).toBeLessThan(held.pending)
   })
 
-  it('closes on the worker when a stop outlasts the drain budget', async () => {
-    // Ten captures at 400ms each can never drain inside the stop budget, so
-    // close must be shed forward and dispatched instead of the worker being
-    // terminated with the queue still full.
+  it('drains every accepted capture before closing even after the caller stop deadline', async () => {
     shortCallerBudgets()
     const observer = await fixture(`
       import { appendFileSync } from 'node:fs';
@@ -411,43 +420,18 @@ describe('bounded behavior ledger transport', () => {
       port.on('message',request=>{
         appendFileSync(order,(request.operation==='capture'?'capture':request.operation)+'\\n');
         const reply=()=>port.postMessage({id:request.id,status:200,body:{version:1,health},pending:[]});
-        if(request.operation==='capture') setTimeout(reply,400);
+        if(request.operation==='capture') setTimeout(reply,60);
         else reply();
       });`)
     for (let index = 0; index < 10; index++) {
       observer.capture({ ...admission, admissionKey: `slow-${index}`, nativeId: `slow-${index}` })
     }
     await observer.stop()
-    // The stop budget bounds the caller, not the worker: close still lands
-    // on the worker after the active capture settles.
-    await vi.waitFor(async () => {
-      const order = (await readFile(join(directories.at(-1)!, 'order'), 'utf8')).trim().split('\n')
-      expect(order.at(-1)).toBe('close')
-    }, { timeout: 5000, interval: 50 })
-  })
-
-  it('emits shutdown-timeout loss synchronously before logging stops', async () => {
-    // Slow captures outlast the stop budget, so queued arrivals are shed as
-    // shutdown_timeout. stopPoiseRuntime stops logging without yielding to
-    // the event loop when no query pool or Caller pass is outstanding, which
-    // would discard a deferred diagnostic before DiagnosticRuntime.ingest.
-    shortCallerBudgets()
-    const diagnostic = vi.spyOn(logging, 'diagnostic')
-    diagnostic.mockClear()
-    const observer = await fixture(`
-      port.postMessage({ready:true,health,pending:[]});
-      port.on('message',request=>{
-        const reply=()=>port.postMessage({id:request.id,status:200,body:{version:1,health},pending:[]});
-        if(request.operation==='capture') setTimeout(reply,400);
-        else reply();
-      });`)
-    for (let index = 0; index < 10; index++) {
-      observer.capture({ ...admission, admissionKey: `shutdown-${index}`, nativeId: `shutdown-${index}` })
-    }
-    await observer.stop()
-    // No waitFor: a setImmediate-deferred emit would still be queued here.
-    expect(diagnostic).toHaveBeenCalledWith(expect.objectContaining({ operation: 'behavior-ledger.capture_loss',
-      context: expect.objectContaining({ reason: 'shutdown_timeout' }) }))
+    expect(observer.snapshot().pending).toBeGreaterThan(0)
+    await observer.waitForExit()
+    const order = (await readFile(join(directories.at(-1)!, 'order'), 'utf8')).trim().split('\n')
+    expect(order).toEqual([...Array(10).fill('capture'), 'close'])
+    expect(observer.snapshot().health).toMatchObject({ pending: 0, dropped: 0 })
   })
 
   it('diagnoses a single in-flight failure when stop waits for worker exit', async () => {
@@ -573,14 +557,16 @@ describe('bounded behavior ledger transport', () => {
 
   it('queues overflow while the worker drains and spills only once the queue stalls', async () => {
     const observer = await fixture(`
-      import { existsSync, watch } from 'node:fs';
+      import { appendFileSync, existsSync, watch } from 'node:fs';
       let blocked=false;
-      port.postMessage({ready:true,health,pending:[]});
+      const pending=[{nativeId:'native',callId:null}];
+      port.postMessage({ready:true,health,pending});
       port.on('message',request=>{
         const reply=()=>{
           if(request.observation?.type==='loss') health.dropped+=request.observation.count;
+          if(request.observation?.type==='caller') appendFileSync(new URL('./caller',import.meta.url),request.observation.status);
           if(health.dropped) health.status='incomplete';
-          port.postMessage({id:request.id,status:200,body:{version:1,health},pending:[]});
+          port.postMessage({id:request.id,status:200,body:{version:1,health},pending});
         };
         if(request.operation!=='capture'||blocked) { reply(); return; }
         blocked=true;
@@ -596,16 +582,26 @@ describe('bounded behavior ledger transport', () => {
     const release = join(directories.at(-1)!, 'release')
     observer.capture(admission)
     observer.capture({ ...admission, nativeId: 'second' })
+    const row: LogEntry = { id: 'b'.repeat(32), pr_id: '1', repo: 'owner/repo', actor: 'agent', model: 'fixture',
+      behavior: 'pr_review', correlation_id: 'native', session_id: null, prompt: '', started_at: new Date().toISOString(),
+      time_elapsed: '1s', status: 'completed', outcome: 'clean', head_sha: admission.head, expected_head: admission.head,
+      source: 'poise:review-new-prs', action: 'reviewed_clean', response: null, error: '' }
+    const caller = { entries: [row], quarantined: [] }
     try {
       expect((await observer.read({ operation: 'health' })).body.health).toMatchObject({ pending: 2, dropped: 0 })
       await new Promise((resolve) => setTimeout(resolve, 150))
-      observer.capture({ ...admission, nativeId: 'third' })
+      observer.observe(caller, 'selected')
       const stalled = (await observer.read({ operation: 'health' })).body.health
       expect(stalled.dropped).toBe(1)
       expect(stalled.pending).toBeGreaterThanOrEqual(2)
       await writeFile(release, '')
       await vi.waitFor(async () => {
         expect((await observer.read({ operation: 'health' })).body.health).toMatchObject({ pending: 0, dropped: 1, status: 'incomplete' })
+      }, { timeout: 1500, interval: 25 })
+      observer.observe(caller, 'selected')
+      observer.observe(caller, 'selected')
+      await vi.waitFor(async () => {
+        expect(await readFile(join(directories.at(-1)!, 'caller'), 'utf8')).toBe('completed')
       }, { timeout: 1500, interval: 25 })
     } finally { await writeFile(release, '') }
   })
