@@ -308,7 +308,10 @@ starts fresh with an `unavailable` gap: its history is not trusted.
 
 A separate worker owns `behavior-ledger.db` beside `POISE_DB` (by default
 `~/.poise`); it never migrates the behavior cache. `POISE_DB=:memory:` also makes
-the ledger ephemeral. Files use private permissions and SQLite rollback
+the ledger ephemeral. Caller pages and exact selections contribute the Calls
+they contain. Only a complete Caller history can report that a pending Call
+is missing. Repeated pages therefore preserve the last observed state for
+pending Calls outside the selection. Files use private permissions and SQLite rollback
 journaling. Capture queues arrivals past 1,000 queued observations or 2 MiB
 while the worker drains, and spills new arrivals explicitly with loss markers
 only once the oldest queued capture outwaits the ten-second stall budget or
@@ -339,17 +342,18 @@ ordinary FIFO resumes. Reads can return a committed prefix with pending
 captures reported in health. Startup yields after two seconds while the same
 worker may still initialize; reads remain unavailable until valid readiness
 arrives, then queued capture resumes. Actual worker failures remain unavailable.
-Shutdown returns to its caller within two seconds. Captures still queued at
-that deadline are discarded with durable loss accounting; an active capture
-finishes before the worker closes SQLite and exits naturally. The observer
+Shutdown returns to its caller within two seconds. At that deadline it stops
+waiting for queued reads, and the worker continues draining accepted captures
+before it closes SQLite and exits naturally. Storage failures after the
+deadline are recorded as capture loss instead of retrying indefinitely. The observer
 keeps that worker and its generated asset until its actual exit. A deadline
 never force-terminates an isolate that may be executing native SQLite work.
 `stop()` resolving means admission has stopped, not that the worker has exited.
 Code that removes ledger files must then await `observer.waitForExit()`; that
 promise also covers initialization still in progress. If native work never
 returns, the worker remains tracked and that promise remains pending. Health
-reports `stopped` with the outstanding capture in `pending` and discarded work
-in `dropped`; it does not claim the capture committed or that files are safe to
+reports `stopped` with outstanding captures in `pending` and failed work in
+`dropped`; it does not claim the capture committed or that files are safe to
 remove. A protocol-failed worker can be terminated only after readiness and
 with no request in flight; active or uncertain native work closes cooperatively.
 The deterministic native-stop fixture extends SQLite's lock wait only in the

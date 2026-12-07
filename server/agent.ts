@@ -496,7 +496,7 @@ async function readHistoryAgentLogSnapshot(signal: AbortSignal): Promise<AgentLo
       context: { ...historyReadFailure, recoveredAt: new Date().toISOString() } })
     historyReadFailure = null
   }
-  observeAgentSnapshot(snapshot)
+  observeAgentSnapshot(snapshot, 'complete')
   if (stdout) warnAgentLogCap(stdout, snapshot.entries.length + snapshot.quarantined.length)
   return snapshot
 }
@@ -681,7 +681,7 @@ export async function fetchAgentLogById(
 ): Promise<AgentLogSnapshot> {
   if (!/^[0-9a-fA-F]{32}$/.test(id)) throw new Error('agent call id must be 32 hex characters')
   const snapshot = await selectedAgentLogSnapshot(['--logs', '--id', id.toLowerCase()], options)
-  observeAgentSnapshot(snapshot)
+  observeAgentSnapshot(snapshot, 'selected')
   return snapshot
 }
 
@@ -723,7 +723,7 @@ export async function fetchAgentLogPage(
     const page = parseAgentLogPage(stdout, source)
     // Swarm history previously arrived as whole-log snapshots; paged reads
     // still feed Caller-completion recording and pending projections.
-    observeAgentSnapshot(page)
+    observeAgentSnapshot(page, 'selected')
     return freezeAgentLogSnapshot(page)
   })
   return snapshot as AgentLogPage
@@ -850,7 +850,7 @@ function completedPrReviewRounds(repo: string, number: number): number {
 
 function observeDetachedReview(correlationId: string): void {
   void fetchSelectedAgentLogSnapshot({ latest: [], ids: [], correlations: [correlationId] }, { fresh: true })
-    .then(observeAgentSnapshot)
+    .then(snapshot => observeAgentSnapshot(snapshot, 'selected'))
     .catch(error => diagnosticFailure('agent-interface.review-receipt', error, { correlationId }, { level: 'warning' }))
 }
 
