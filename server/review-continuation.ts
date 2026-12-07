@@ -48,6 +48,59 @@ export function parseReviewCheckpoint(artifact: Record<string, unknown> | null |
   return value
 }
 
+type LegacyReviewResult = Pick<LogEntry, 'id' | 'source' | 'behavior' | 'status' | 'error'
+  | 'error_code' | 'expected_head' | 'head_sha' | 'artifact' | 'diagnostic'>
+  & { action: string | null, outcome: string | null, review_id?: unknown, review_comments?: unknown, receipts?: unknown }
+
+function record(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null
+}
+
+function legacyReviewBeforePublication(call: LegacyReviewResult): boolean {
+  return (call.behavior === 'pr_review' && call.source === 'poise:review-new-prs'
+      || call.behavior === 'pr_approve' && call.source === 'poise:approve-prs')
+    && call.status === 'failed' && call.action === 'not_started' && (call.outcome === 'incomplete' || call.outcome === 'preflight_failed')
+    && call.head_sha == null && call.review_id == null && call.review_comments == null && call.receipts == null
+    && call.artifact?.phase === 'reviewing' && call.artifact.github_failure == null && call.artifact.review_reconciliation == null
+}
+
+function savedLegacyFinalization(call: LegacyReviewResult, phase: 'finalizing' | 'held'): ReviewCheckpoint | null {
+  if (!legacyReviewBeforePublication(call)) return null
+  const checkpoint = parseReviewCheckpoint(call.artifact)
+  const link = record(call.artifact?.review_resume)
+  const progress = record(call.artifact?.review_progress)
+  const finalization = record(progress?.finalization)
+  const verdict = record(call.artifact?.review_response)
+  if (checkpoint?.root_call !== call.id || progress?.phase !== phase || progress.last_call !== call.id
+    || progress.generation !== checkpoint.generation || progress.basis !== checkpoint.basis
+    || progress.publisher || !finalization || (finalization.step !== 'remap' && finalization.step !== 'ready')
+    || finalization.call !== call.id || typeof link?.slot !== 'string' || finalization.slot !== link.slot
+    || finalization.followup || !verdict || verdict.head_sha !== call.expected_head) return null
+  return checkpoint
+}
+
+/** Older Caller versions saved a ready approval but emitted an untyped packet
+ * exception. The original slot and verdict are still verified by Caller. */
+export function legacyPacketFinalization(call: LogEntry): ReviewCheckpoint | null {
+  if (call.error_code != null || call.outcome !== 'preflight_failed'
+    || call.diagnostic?.operation !== 'agent_interface.atoms.packet' || call.diagnostic.phase !== 'preparing_packet') return null
+  return savedLegacyFinalization(call, 'finalizing')
+}
+
+/** Old packet quota holds can be retired on a different live head. The
+ * original result only proves the old run never reached publication. */
+export function legacyQuotaHoldNoWrite(call: LegacyReviewResult): boolean {
+  if (call.error_code !== 'review_continuation_held' || call.outcome !== 'incomplete' || !legacyReviewBeforePublication(call)
+    || call.diagnostic?.operation !== 'provider.review' || call.diagnostic.phase !== 'preparing_packet'
+    || call.diagnostic.outcome !== 'held' || call.diagnostic.context.submission === 'uncertain') return false
+  const rest = /^error: GitHub 403 rate-limit: \{[^\n]*['"]x-ratelimit-resource['"]:\s*['"]core['"][^\n]*['"]x-ratelimit-remaining['"]:\s*['"]0['"]/.test(call.error)
+  const graphql = /^error: \[\{['"]type['"]:\s*['"]RATE_LIMIT['"][^\n]*['"]code['"]:\s*['"]graphql_rate_limit['"]/.test(call.error)
+  if (!rest && !graphql) return false
+  if (call.artifact?.review_response != null) return savedLegacyFinalization(call, 'held') !== null
+  const progress = record(call.artifact?.review_progress)
+  return !progress?.finalization && !progress?.publisher
+}
+
 export function reviewContinuationCode(code: string | null | undefined): boolean {
   return code === 'review_continuation_required' || code === 'review_continuation_held'
 }

@@ -46,10 +46,10 @@ class ReviewVerdictError(AgentPreflightError):
 
 
 class PacketQuotaError(AgentPreflightError):
-    """A read-only packet command proved that GitHub REST quota was exhausted."""
+    """A read-only packet command proved that a primary GitHub quota was exhausted."""
 
     def __init__(self, message: str, reset_at_ms: int):
-        super().__init__(message)
+        super().__init__(message, "rate_limit")
         self.reset_at_ms = reset_at_ms
 
 
@@ -320,7 +320,7 @@ def packet(
                     break
         if done.returncode:
             error = (done.stderr or done.stdout).strip() or f"github-interface exited {done.returncode}"
-            quota = review_receipt.confirmed_core_quota(error)
+            quota = review_receipt.confirmed_packet_quota(error)
             if quota is not None:
                 raise PacketQuotaError(*quota)
             code = ("review_packet_too_large" if error.startswith("error: review_packet_too_large:")

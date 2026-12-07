@@ -2720,7 +2720,10 @@ class TestReviewContinuation(TestCase):
     def test_core_quota_resume_reanalyzes_changed_ordinary_inputs(self):
         self._replay_ordinary_quota(True)
 
-    def _replay_ordinary_quota(self, changed_input):
+    def test_graphql_quota_pauses_ordinary_finalization_and_reuses_the_verdict_once(self):
+        self._replay_ordinary_quota(False, "graphql")
+
+    def _replay_ordinary_quota(self, changed_input, resource="core"):
         from agent_interface import ordinary_review_evidence
         node = packet()
         pr = "https://github.com/o/r/pull/12"
@@ -2734,8 +2737,9 @@ class TestReviewContinuation(TestCase):
 
         def command(args, **kwargs):
             if blocked and "--pr-review" in args:
-                headers = {"x-ratelimit-resource": "core", "x-ratelimit-remaining": "0", "x-ratelimit-reset": str(reset)}
-                return SimpleNamespace(returncode=1, stdout="", stderr=f"error: GitHub 403 rate-limit: {headers} body=redacted")
+                headers = {"x-ratelimit-resource": resource, "x-ratelimit-remaining": "0", "x-ratelimit-reset": str(reset)}
+                prefix = "GitHub GraphQL" if resource == "graphql" else "GitHub 403"
+                return SimpleNamespace(returncode=1, stdout="", stderr=f"error: {prefix} rate-limit: {headers}")
             return self.submit(args, **kwargs)
 
         def prepare():

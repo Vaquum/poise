@@ -8,7 +8,7 @@ import { parseProgress, type ModelProgress } from '../src/agent-progress'
 import { parseProcessDiagnostic, type ProcessDiagnostic } from './process-diagnostic'
 import { parseResourceOwnership, resourceReleaseContradicted, resourceReleaseProven, type ResourceOwnershipReceipt } from './behavior-resource-receipt'
 import { parseExecutionResourceGuard } from './behavior-resources'
-import { parseReviewCheckpoint, reviewContinuationCode, reviewContinuationNoWrite } from './review-continuation'
+import { legacyQuotaHoldNoWrite, parseReviewCheckpoint, reviewContinuationCode, reviewContinuationNoWrite } from './review-continuation'
 
 export interface LogEntry {
   id: string
@@ -276,6 +276,7 @@ function validateLogEntry(value: unknown, index: number): LogEntry {
   const action = optionalString('action')
   const error = optionalString('error') || ''
   const errorCode = optionalString('error_code')
+  const diagnostic = parseProcessDiagnostic(row.diagnostic)
   const resourcesSettledAt = optionalString('resources_settled_at')
   const resourceOwnership = row.resource_ownership == null ? null : parseResourceOwnership(row.resource_ownership)
   const resourceGuard = parseExecutionResourceGuard(row.resource_guard)
@@ -315,7 +316,8 @@ function validateLogEntry(value: unknown, index: number): LogEntry {
     && !!finalizationResponse && typeof finalizationResponse === 'object' && !Array.isArray(finalizationResponse)
   const reviewContinuation = reviewContinuationCode(errorCode) && (reviewContinuationNoWrite({ behavior, status, action, outcome,
     head_sha: headSha, review_id: row.review_id, review_comments: row.review_comments, receipts: row.receipts, artifact: reviewArtifact })
-    || finalizationContinuation)
+    || finalizationContinuation || legacyQuotaHoldNoWrite({ id, source, behavior, status, action, outcome, error, diagnostic, error_code: errorCode, expected_head: expectedHead,
+      head_sha: headSha, review_id: row.review_id, review_comments: row.review_comments, receipts: row.receipts, artifact: reviewArtifact }))
   if (reviewContinuationCode(errorCode) && (!reviewContinuation || errorCode === 'review_continuation_required' && !checkpoint)) {
     const managedLegacyReview = behavior === 'pr_review' && source === 'poise:review-new-prs'
       || behavior === 'pr_approve' && source === 'poise:approve-prs'
@@ -471,7 +473,7 @@ function validateLogEntry(value: unknown, index: number): LogEntry {
     response: optionalString('response'),
     error,
     error_code: errorCode,
-    diagnostic: parseProcessDiagnostic(row.diagnostic),
+    diagnostic,
     review_policy: optionalString('review_policy'),
     recovery_model: optionalString('recovery_model'),
     review_id: Number.isSafeInteger(row.review_id) && Number(row.review_id) > 0 ? Number(row.review_id) : null,

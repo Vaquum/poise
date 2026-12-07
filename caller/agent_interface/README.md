@@ -816,8 +816,9 @@ response body. An uncapped review can resume its retained verdict after a
 transient read failure only if its original receipt proves no submission began.
 It admits at most one such recovery for the retained verdict, and records the
 failure as a diagnostic even when that recovery is admitted.
-A read-only publication packet that proves GitHub REST exhaustion parks the
-complete verdict until GitHub's stated reset. The original Call must prove
+A read-only publication packet that proves primary GitHub REST or GraphQL
+exhaustion parks the complete verdict until GitHub's stated reset. For
+GraphQL, an exhausted quota header and an explicit rate-limit error must agree. The original Call must prove
 resource release and unsubmitted publication. A managed ordinary review can
 then finalize once within its remaining budget. It reuses the saved verdict
 when the complete fresh basis matches and runs new analysis on changed inputs.
