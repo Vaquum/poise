@@ -9,6 +9,7 @@ import json
 import os
 import re
 import tempfile
+from collections.abc import Awaitable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -230,9 +231,9 @@ def failure_diagnostic(error: Exception, mode: str, token: str | None = None) ->
     }
 
 
-async def run(client: GitHubClient, payload: dict, *, closed_seed: bool = False) -> dict:
+async def run(client: GitHubClient, payload: dict, *, seed_issue: Awaitable[dict] | None = None) -> dict:
     try:
-        return await _issue_work(client, payload, closed_seed=closed_seed)
+        return await _issue_work(client, payload, seed_issue=seed_issue)
     except (RuntimeError, ValueError, httpx.HTTPError, KeyError, TypeError) as error:
         if getattr(error, "diagnostic", None):
             raise
@@ -269,7 +270,7 @@ def _external_merge(source: dict, target: str) -> dict | None:
     return merged[0] if len(merged) == 1 else None
 
 
-async def _issue_work(client: GitHubClient, payload: dict, *, closed_seed: bool = False) -> dict:
+async def _issue_work(client: GitHubClient, payload: dict, *, seed_issue: Awaitable[dict] | None = None) -> dict:
     owner, repo = repository(payload)
     number = str(payload.get("issue", "")).lstrip("#")
     branch = str(payload.get("branch") or "")
@@ -305,8 +306,11 @@ async def _issue_work(client: GitHubClient, payload: dict, *, closed_seed: bool 
             raise ValueError("behavior chain cannot publish to another repository")
     cursor = None
     references = []
-    inspect_external = mode == "inspect" and closed_seed and (
-        pull is None or pull.get("state") == "closed" and not pull.get("merged_at"))
+    # Keep the repository and seed issue reads concurrent. Only the optional
+    # closing-reference facet depends on the issue state.
+    inspect_external = (mode == "inspect" and seed_issue is not None
+                        and (pull is None or pull.get("state") == "closed" and not pull.get("merged_at"))
+                        and (await seed_issue)["issue"].get("state") == "closed")
     external_merge = None
     while True:
         graph = await client.graphql("""query($owner:String!,$repo:String!,$ref:String!,$number:Int!,$cursor:String,$external:Boolean!){repository(owner:$owner,name:$repo){

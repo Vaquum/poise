@@ -31,13 +31,11 @@ async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
     if not issue_work.BRANCH.fullmatch(branch) or ".." in branch or "//" in branch:
         raise ValueError("chain-seed requires a poise/ branch")
     target = f"{owner}/{repo}"
-    async def read_publication() -> tuple[dict[str, Any], dict[str, Any]]:
-        read = await read_issue.run(client, payload)
-        publication = await issue_work.run(client, {**payload, "mode": "inspect"},
-                                           closed_seed=read["issue"].get("state") == "closed")
-        return read, publication
-
-    (read, publication), comments = await asyncio.gather(read_publication(), issue_comments.run(client, payload))
+    seed = asyncio.create_task(read_issue.run(client, payload))
+    read, comments, publication = await asyncio.gather(
+        seed, issue_comments.run(client, payload),
+        issue_work.run(client, {**payload, "mode": "inspect"}, seed_issue=seed),
+    )
     result = {
         "action": "chain_seed",
         "repository": target,

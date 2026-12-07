@@ -1,6 +1,7 @@
 """Single-chain seed batch. These isolated API stand-ins are not cycle proof."""
+import asyncio
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, patch
 
 from github_interface.behaviors import chain_seed, issue_comments, issue_work, read_issue
 
@@ -95,9 +96,26 @@ class ChainSeed(IsolatedAsyncioTestCase):
             seed = await chain_seed.run(mock, dict(PAYLOAD))
         read.run.assert_awaited_once_with(mock, PAYLOAD)
         comments.run.assert_awaited_once_with(mock, PAYLOAD)
-        work.run.assert_awaited_once_with(mock, {**PAYLOAD, "mode": "inspect"}, closed_seed=False)
+        work.run.assert_awaited_once_with(mock, {**PAYLOAD, "mode": "inspect"}, seed_issue=ANY)
         self.assertEqual((seed["issue"], seed["comments"], seed["publication"]),
                          ({"number": 7}, [], {"pull_number": None}))
+
+    async def test_seed_issue_and_publication_rest_reads_can_overlap(self):
+        mock = client()
+        get = mock.get.side_effect
+        repository_read = asyncio.Event()
+
+        async def overlapping_get(path, **kwargs):
+            if path == "/repos/example/repo/issues/7":
+                await asyncio.wait_for(repository_read.wait(), timeout=1)
+            if path == "/repos/example/repo":
+                repository_read.set()
+            return await get(path, **kwargs)
+
+        mock.get.side_effect = overlapping_get
+        seed = await chain_seed.run(mock, dict(PAYLOAD))
+        self.assertNotIn("external_merge", seed)
+        self.assertFalse(mock.graphql.await_args.args[1]["external"])
 
     async def test_closed_seed_proves_external_merge_in_one_graphql_read(self):
         mock = client()
