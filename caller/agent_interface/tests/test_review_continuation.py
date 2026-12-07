@@ -2796,6 +2796,29 @@ class TestReviewContinuation(TestCase):
             self.run_review(node, lambda *_: self.fail("duplicated staged analysis"))
         self.assertEqual(len(self.posts), 1)
 
+    def test_staged_quota_records_one_failure_before_remap_or_followup_publication(self):
+        node = packet()
+        reset = int(time()) * 1000
+        denied = atoms.PacketQuotaError("GraphQL quota exhausted during a read-only packet refresh", reset)
+        finding = {"path": "src/f000.py", "line": 2, "side": "RIGHT", "body": "[p1] Optional caller uses the wrong contract."}
+        for phase in ("remap", "followup"):
+            remap_error = atoms.AgentPreflightError("Could not remap review position") if phase == "remap" else None
+            options = {"capped": True, "review_round": 3, "review_cap": 3} if phase == "followup" else {}
+            with self.subTest(phase=phase), self.call(node, slot=phase) as root, \
+                    patch.object(structured_review, "_validate_since_positions", side_effect=remap_error), \
+                    patch.object(atoms, "publication_review_packet", side_effect=denied), \
+                    patch.object(structured_review, "_file_capped_followup") as file_ticket, \
+                    patch.object(continuation.Session, "finalization_failure", autospec=True,
+                                 side_effect=continuation.Session.finalization_failure) as failure:
+                with self.assertRaises(continuation.Continuation) as paused:
+                    self.run_review(node, lambda *args: verdict(args[3], [finding]), **options)
+                self.assertEqual(paused.exception.code, "review_continuation_required")
+                self.assertEqual(self.artifact(root)["review_finalization_quota_reset_at"], reset)
+                self.assertEqual(failure.call_count, 1)
+                self.assertIs(failure.call_args.args[1], denied)
+                file_ticket.assert_not_called()
+        self.assertFalse(self.posts)
+
     def test_unsubmitted_finalization_restarts_on_changed_inputs(self):
         node = packet()
 

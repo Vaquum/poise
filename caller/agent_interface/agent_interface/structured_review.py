@@ -922,6 +922,8 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                             try:
                                 fresh = atoms.publication_review_packet(pwd, pr, actor_name, head, previous, staged=True,
                                                                        reserve=VERIFICATION_RESERVE_SECONDS)
+                            except atoms.PacketQuotaError:
+                                raise
                             except (review_budget.ReviewLimitError, AgentPreflightError, OSError, ValueError):
                                 raise error
                             if review_continuation.analysis_basis(_without_own_followup(fresh, previous, None), "") != \
@@ -933,6 +935,8 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                         elif ordinary_evidence is not None:
                             try:
                                 fresh = atoms.publication_review_packet(pwd, pr, actor_name, head, packet)
+                            except atoms.PacketQuotaError:
+                                raise
                             except (review_budget.ReviewLimitError, AgentPreflightError, OSError, ValueError):
                                 raise error
                             if review_continuation.analysis_basis(json.loads(fresh), "") != \
@@ -953,11 +957,7 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                     checkpoint.retain_finalization(verdict, head, "ready")
                 if ordinary_evidence is not None and (capped or inspection_finished):
                     from .review_gate import cancel_for_restart
-                    try:
-                        fresh = atoms.publication_review_packet(pwd, pr, actor_name, head, packet)
-                    except atoms.PacketQuotaError as error:
-                        wait_for_quota(error)
-                        raise
+                    fresh = atoms.publication_review_packet(pwd, pr, actor_name, head, packet)
                     if review_continuation.analysis_basis(json.loads(fresh), "") != \
                             review_continuation.analysis_basis(json.loads(packet), ""):
                         if review_continuation.ordinary_restart_allowed(atoms.repo_name(pr, pwd), atoms.pr_number(pr),
@@ -976,12 +976,8 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                             with submission_gate(watch.gate_path) as gate:
                                 previous = checkpoint.live_packet
                                 current = json.loads(previous)
-                                try:
-                                    fresh = atoms.publication_review_packet(pwd, pr, actor_name, head, previous, staged=True,
-                                                                           reserve=VERIFICATION_RESERVE_SECONDS)
-                                except atoms.PacketQuotaError as error:
-                                    wait_for_quota(error)
-                                    raise
+                                fresh = atoms.publication_review_packet(pwd, pr, actor_name, head, previous, staged=True,
+                                                                       reserve=VERIFICATION_RESERVE_SECONDS)
                                 if review_continuation.analysis_basis(_without_own_followup(fresh, previous, None), "") != \
                                         review_continuation.analysis_basis(current, ""):
                                     gate.cancel()
@@ -994,6 +990,9 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                     action = ("request_changes" if breaking else "approve" if behavior == "pr_approve" and coverage == "complete"
                               else "reviewed_clean")
                     verdict = {**verdict, "action": action, "comments": breaking}
+            except atoms.PacketQuotaError as error:
+                wait_for_quota(error)
+                raise
             except (review_budget.ReviewLimitError, AgentPreflightError, OSError, ValueError) as error:
                 if isinstance(error, review_continuation.Continuation):
                     raise
