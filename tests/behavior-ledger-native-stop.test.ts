@@ -9,7 +9,7 @@ import { expect, it } from 'vitest'
 
 const execute = promisify(execFile)
 
-it('keeps a real SQLite capture alive past the stop budget and closes with durable loss accounting', async () => {
+it('drains queued captures past the stop budget and durably accounts for a failed SQLite write', async () => {
   const root = await mkdtemp(join(tmpdir(), 'ledger-native-stop-'))
   const sqliteModule = createRequire(import.meta.url).resolve('better-sqlite3')
   const observerBundle = join(root, 'observer.cjs')
@@ -25,7 +25,7 @@ it('keeps a real SQLite capture alive past the stop budget and closes with durab
     // becomes this assertion instead of killing the Vitest process itself.
     const result = await execute(process.execPath, [resolve('tests/fixtures/behavior-ledger-native-stop.mjs'),
       JSON.stringify({ root, observerBundle, workerBundle, sqliteModule })], { timeout: 15_000, maxBuffer: 1024 * 1024 })
-    expect(JSON.parse(result.stdout)).toMatchObject({ naturalExit: true, trackedUntilExit: true, dropped: 2 })
+    expect(JSON.parse(result.stdout)).toMatchObject({ naturalExit: true, trackedUntilExit: true, dropped: 1 })
     expect(result.stderr).toBe('')
   } finally { await rm(root, { recursive: true, force: true }) }
 }, 20_000)

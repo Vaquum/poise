@@ -55,18 +55,21 @@ let releaseTimer
 try {
   const admission = { type: 'admit', admissionKey: 'active', nativeId: 'active', behavior: 'review-new-prs',
     source: 'poise:review-new-prs', owner: 'owner', actor: 'agent', repository: 'owner/repo', number: 1,
-    head: 'a'.repeat(40), slot: 'primary', plannedSlots: ['primary'] }
-  observer.capture(admission)
+    head: 'a'.repeat(40), slot: 'primary', plannedSlots: ['primary'], startedAt: null }
+  assert.equal(observer.capture(admission), true)
   const deadline = Date.now() + 5000
   while (!existsSync(entered)) {
     assert.ok(Date.now() < deadline, 'native capture was not entered')
     await new Promise(resolve => setTimeout(resolve, 10))
   }
-  observer.capture({ ...admission, admissionKey: 'queued', nativeId: 'queued' })
+  assert.equal(observer.capture({ ...admission, admissionKey: 'queued', nativeId: 'queued' }), true)
   const worker = observer.worker
   assert.ok(worker)
   const exited = observer.waitForExit()
-  // Keep the lock through SQLite's error path, then allow health/close to finish.
+  // Keep the lock through SQLite's busy timeout, then allow the worker to
+  // build the failed write's reply and persist the remaining evidence.
+  let activeStatus
+  worker.once('message', message => { activeStatus = message.status })
   releaseTimer = setTimeout(unlock, 6500)
   const started = performance.now()
   await observer.stop()
@@ -77,15 +80,21 @@ try {
   assert.notEqual(worker.threadId, -1, 'the native request must remain alive')
   assert.equal(existsSync(instrumentedWorker), true)
   const pending = (await observer.read({ operation: 'health' })).body.health
-  assert.equal(pending.pending, 1)
-  assert.equal(pending.dropped, 1, 'only undispatched capture is lost at the deadline')
+  assert.equal(pending.pending, 2, 'both accepted captures remain pending at the caller deadline')
+  assert.equal(pending.dropped, 0, 'the caller deadline alone does not lose evidence')
   await exited
   assert.equal(terminateCalls, 0, 'native work must settle without forced termination')
   assert.equal(observer.worker, null, 'worker is released only on actual exit')
+  assert.equal(activeStatus, 503, 'the locked SQLite write must fail before release')
   const journal = JSON.parse(readFileSync(databasePath + '.coverage.json', 'utf8'))
   assert.equal(journal.closed, true)
-  assert.equal(journal.health.dropped, 2, 'queued capture and failed native capture must both be accounted')
+  assert.equal(journal.health.dropped, 1, 'only the failed native write is counted as lost')
   assert.ok(journal.health.gaps.some(gap => gap.reason === 'capture_loss'))
+  const persisted = new Database(databasePath, { readonly: true })
+  try {
+    assert.deepEqual(persisted.prepare('SELECT native_id FROM ledger_instances WHERE native_id IS NOT NULL').all(),
+      [{ native_id: 'queued' }], 'the queued capture committed to SQLite during shutdown')
+  } finally { persisted.close() }
   console.log(JSON.stringify({ callerMs, naturalExit: true, trackedUntilExit: true, dropped: journal.health.dropped }))
 } finally {
   clearTimeout(releaseTimer)
