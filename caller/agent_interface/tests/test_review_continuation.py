@@ -12,6 +12,7 @@ from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, 
 from hashlib import sha256
 from pathlib import Path
 from threading import Barrier
+from time import time
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -2712,6 +2713,111 @@ class TestReviewContinuation(TestCase):
             with self.assertRaisesRegex(continuation.Continuation, "digest or length differs"):
                 self.run_review(node, lambda *_: self.fail("altered retained verdict launched analysis"))
         self.assertEqual(self.posts, [])
+
+    def test_core_quota_pauses_ordinary_finalization_and_reuses_the_verdict_once(self):
+        self._replay_ordinary_quota(False)
+
+    def test_core_quota_resume_reanalyzes_changed_ordinary_inputs(self):
+        self._replay_ordinary_quota(True)
+
+    def test_graphql_quota_pauses_ordinary_finalization_and_reuses_the_verdict_once(self):
+        self._replay_ordinary_quota(False, "graphql")
+
+    def _replay_ordinary_quota(self, changed_input, resource="core"):
+        from agent_interface import ordinary_review_evidence
+        node = packet()
+        pr = "https://github.com/o/r/pull/12"
+        reset = int(time()) + 900
+        blocked = False
+
+        def ask(*_args):
+            nonlocal blocked
+            blocked = True
+            return json.dumps({"action": "reviewed_clean", "comments": [], "assessment": ASSESSMENT, "requests": []})
+
+        def command(args, **kwargs):
+            if blocked and "--pr-review" in args:
+                headers = {"x-ratelimit-resource": resource, "x-ratelimit-remaining": "0", "x-ratelimit-reset": str(reset)}
+                prefix = "GitHub GraphQL" if resource == "graphql" else "GitHub 403"
+                return SimpleNamespace(returncode=1, stdout="", stderr=f"error: {prefix} rate-limit: {headers}")
+            return self.submit(args, **kwargs)
+
+        def prepare():
+            raw = atoms.packet(self.directory.name, pr, "reviewer", HEAD)
+            self.assertFalse(continuation.enabled())
+            review_receipt.prepare_response(raw, MODEL.identity, policy="policy")
+
+        with patch.object(structured_review.subprocess, "run", side_effect=command):
+            with self.call(node, units_per_call=6) as root:
+                prepare()
+                with self.assertRaises(continuation.Continuation) as paused:
+                    self.run_review(node, ask)
+                self.assertEqual(paused.exception.code, "review_continuation_required")
+                self.assertFalse(paused.exception.result["publication_started"])
+                self.assertEqual(self.artifact(root)["review_finalization_quota_reset_at"], reset * 1000)
+                api.finish(root, "failed", error=str(paused.exception), error_code=paused.exception.code,
+                           action="not_started", outcome="incomplete")
+            self.assertFalse(self.posts)
+            blocked = False
+            with self.call(node, f"{root}:1", units_per_call=6):
+                prepare()
+                with self.assertRaisesRegex(review_budget.ReviewLimitError, "lacks its settled"):
+                    self.run_review(node, lambda *_: self.fail("attempted analysis before quota reset"))
+            self.assertFalse(self.posts)
+            with patch.object(ordinary_review_evidence, "time", return_value=reset + 1):
+                if changed_input:
+                    node["pull"]["body"] = "New material input after the original review"
+                refreshed = Mock(return_value=json.dumps({"action": "reviewed_clean", "comments": [],
+                    "assessment": ASSESSMENT, "requests": []}))
+                with self.call(node, f"{root}:1", units_per_call=6) as retry:
+                    prepare()
+                    result = self.run_review(node, refreshed)
+                    self.assertIn('"review_id": 91', result)
+                    self.assertEqual(self.artifact(retry)["finalization_origin"], root)
+                self.assertEqual(refreshed.call_count, int(changed_input))
+                with self.call(node, f"{root}:1", units_per_call=6):
+                    prepare()
+                    with self.assertRaisesRegex(review_budget.ReviewLimitError, "lacks its settled"):
+                        self.run_review(node, lambda *_: self.fail("the checkpoint admitted a second worker"))
+        self.assertEqual(len(self.posts), 1)
+
+    def test_core_quota_pauses_staged_finalization_without_spending_the_whole_publication_grant(self):
+        node = packet()
+        reset = int(time()) * 1000
+        denied = atoms.PacketQuotaError("core quota exhausted during a read-only packet refresh", reset)
+        with self.call(node) as root, patch.object(atoms, "publication_review_packet", side_effect=denied):
+            with self.assertRaises(continuation.Continuation) as paused:
+                self.run_review(node, lambda *args: verdict(args[3]))
+            self.assertEqual(paused.exception.code, "review_continuation_required")
+            self.assertEqual(self.artifact(root)["review_finalization_quota_reset_at"], reset)
+            self.assertGreater(paused.exception.result["remaining_ms"], structured_review.VERIFICATION_RESERVE_SECONDS * 1000)
+        self.assertFalse(self.posts)
+        with self.call(node, self.resume(root)):
+            self.run_review(node, lambda *_: self.fail("duplicated staged analysis"))
+        self.assertEqual(len(self.posts), 1)
+
+    def test_staged_quota_records_one_failure_before_remap_or_followup_publication(self):
+        node = packet()
+        reset = int(time()) * 1000
+        denied = atoms.PacketQuotaError("GraphQL quota exhausted during a read-only packet refresh", reset)
+        finding = {"path": "src/f000.py", "line": 2, "side": "RIGHT", "body": "[p1] Optional caller uses the wrong contract."}
+        for phase in ("remap", "followup"):
+            remap_error = atoms.AgentPreflightError("Could not remap review position") if phase == "remap" else None
+            options = {"capped": True, "review_round": 3, "review_cap": 3} if phase == "followup" else {}
+            with self.subTest(phase=phase), self.call(node, slot=phase) as root, \
+                    patch.object(structured_review, "_validate_since_positions", side_effect=remap_error), \
+                    patch.object(atoms, "publication_review_packet", side_effect=denied), \
+                    patch.object(structured_review, "_file_capped_followup") as file_ticket, \
+                    patch.object(continuation.Session, "finalization_failure", autospec=True,
+                                 side_effect=continuation.Session.finalization_failure) as failure:
+                with self.assertRaises(continuation.Continuation) as paused:
+                    self.run_review(node, lambda *args: verdict(args[3], [finding]), **options)
+                self.assertEqual(paused.exception.code, "review_continuation_required")
+                self.assertEqual(self.artifact(root)["review_finalization_quota_reset_at"], reset)
+                self.assertEqual(failure.call_count, 1)
+                self.assertIs(failure.call_args.args[1], denied)
+                file_ticket.assert_not_called()
+        self.assertFalse(self.posts)
 
     def test_unsubmitted_finalization_restarts_on_changed_inputs(self):
         node = packet()

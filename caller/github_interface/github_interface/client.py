@@ -53,6 +53,15 @@ def _raise_for_response(response: httpx.Response, error: httpx.HTTPStatusError,
                              method, path, response.status_code, read_only) from error
 
 
+def _graphql_primary_limit(error: object) -> bool:
+    if not isinstance(error, dict) or error.get("type") != "RATE_LIMIT":
+        return False
+    extensions = error.get("extensions")
+    code = error.get("code") if "code" in error else (
+        extensions.get("code") if isinstance(extensions, dict) else None)
+    return code == "graphql_rate_limit"
+
+
 class GitHubClient:
     report_core_usage = False
 
@@ -123,9 +132,20 @@ class GitHubClient:
             response.raise_for_status()
         except httpx.HTTPStatusError as error:
             _raise_for_response(response, error, method, path, retry_transient)
-        if response.content:
-            return response.json()
-        return None
+        if not response.content:
+            return None
+        payload = response.json()
+        if path == "/graphql" and retry_transient and isinstance(payload, dict):
+            errors = payload.get("errors")
+            quota = {
+                name: response.headers[name] for name in _RATE_LIMIT_HEADERS if name in response.headers
+            }
+            if (quota.get("x-ratelimit-resource") == "graphql"
+                    and quota.get("x-ratelimit-remaining") == "0"
+                    and isinstance(errors, list) and errors
+                    and all(_graphql_primary_limit(item) for item in errors)):
+                raise RuntimeError(f"GitHub GraphQL rate-limit: {quota}")
+        return payload
 
     async def request_text(self, method: str, path: str, accept: str, *, follow_redirects: bool = False, **kwargs: Any) -> str:
         headers = kwargs.pop("headers", {})

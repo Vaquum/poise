@@ -1,6 +1,6 @@
 import { canCloseMergedReviewHold, chainBasis, ciRefreshBasis, reviewCanPassRepairHold, type BehaviorChain, type ChainBehavior, type ChainInvocation, type CiRefreshProof, type MergeReviewDecision } from './behavior-chain-store'
 import { resumeLink, validReviewResponse, type ReviewResponse } from './review-response'
-import { DEFAULT_PR_REVIEW_CAP, parseReviewCheckpoint, reviewContinuationNoWrite, type HeldReviewInputProbe, type ReviewCheckpoint } from './review-continuation'
+import { DEFAULT_PR_REVIEW_CAP, parseReviewCheckpoint, reviewContinuationNoWrite, reviewFinalizationQuotaReset, type HeldReviewInputProbe, type ReviewCheckpoint } from './review-continuation'
 import { nativeResourcesPending, resourceReleaseProven } from './behavior-resource-receipt'
 import { matchingNativeActionReceipt } from './behavior-chain-action'
 import type { ProcessDiagnostic } from './process-diagnostic'
@@ -469,8 +469,13 @@ function propose(chain: BehaviorChain, behavior: ChainBehavior, basis: string, a
   }
   if (latestReview?.outcome === 'review_continuation_required' && resourceReleaseProven(latestReview.evidence ?? {}, true)
     && reviewer && latestReview.model) {
-    const checkpoint = parseReviewCheckpoint(latestReview.evidence?.artifact as Record<string, unknown> | null)
+    const artifact = latestReview.evidence?.artifact as Record<string, unknown> | null
+    const checkpoint = parseReviewCheckpoint(artifact)
     if (!checkpoint) throw new Error('settled review continuation lacks its saved checkpoint')
+    const quotaReset = reviewFinalizationQuotaReset(artifact, now)
+    if (quotaReset !== null && now < quotaReset) {
+      return { kind: 'wait', reason: 'GitHub REST quota is exhausted; the completed review will retry publication after reset' }
+    }
     const index = latestReview.request.argv.indexOf('--recovery-model')
     const recovery = index >= 0 ? latestReview.request.argv[index + 1] : latestReview.model
     return { kind: 'invoke', behavior, basis, actor, reviewer: { ...reviewer, model: latestReview.model, recovery }, reason, checkpoint }

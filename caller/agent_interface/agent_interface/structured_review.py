@@ -823,6 +823,13 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
             inspection_state: dict[str, int] = {}
             assessment: dict | None = None
             expected_group_seconds = None
+            resumed_finalization = None
+            if ordinary_evidence is not None:
+                from .ordinary_review_evidence import claim_finalization
+                resumed_finalization = claim_finalization(packet, continuation_policy, review_scope, model.identity,
+                                                          behavior, review_round, review_cap)
+                if resumed_finalization is not None:
+                    verdict, _ = resumed_finalization
             if review_continuation.enabled():
                 verdict, packet, checkpoint = review_continuation.analyze(pwd, system, text, model, behavior, pr, actor_name,
                     head, timeout_s, repository, packet, root, watch, ask, warnings,
@@ -830,7 +837,8 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                 if checkpoint.finalization and checkpoint.finalization["step"] == "submitting":
                     return checkpoint.reconcile_review(pwd, pr, actor_name)
                 staged = False
-            for index, stage_text in enumerate(() if review_continuation.enabled() else _stage_texts(text, packet)):
+            for index, stage_text in enumerate(() if review_continuation.enabled() or resumed_finalization
+                                                else _stage_texts(text, packet)):
                 _admit(stage_text)
                 if staged:
                     progress.stage("reviewing", f"Reviewing file group {index + 1} of {total}")
@@ -873,7 +881,9 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                 if verdict["action"] == "approve":
                     verdict = {**verdict, "action": "reviewed_clean"}
             inspection_finished = (checkpoint.state if checkpoint is not None else inspection_state).get("inspection_rounds") == MAX_INSPECTION_ROUNDS
-            if warnings and (checkpoint is None or checkpoint.finalization is None):
+            if resumed_finalization is not None:
+                _, inspection_finished = resumed_finalization
+            if warnings and resumed_finalization is None and (checkpoint is None or checkpoint.finalization is None):
                 limitations = verdict["assessment"]["limitations"]
                 reported = [INSPECTION_LIMIT_WARNING, *[warning for warning in warnings if warning != INSPECTION_LIMIT_WARNING]] \
                     if inspection_finished else warnings
@@ -881,6 +891,13 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                 note = note[:2500]
                 verdict["assessment"]["limitations"] = limitations[:4000 - len(note)] + note
             watch.check_closed()
+            def wait_for_quota(error):
+                if checkpoint is not None:
+                    checkpoint.finalization_failure(error)
+                if ordinary_evidence is not None and own_followup is None:
+                    ordinary_evidence.wait_for_quota(error, packet, continuation_policy, review_scope, actor_name,
+                                                     head, behavior, review_round, review_cap, inspection_finished)
+
             try:
                 if checkpoint is not None:
                     if checkpoint.finalization is None:
@@ -905,6 +922,8 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                             try:
                                 fresh = atoms.publication_review_packet(pwd, pr, actor_name, head, previous, staged=True,
                                                                        reserve=VERIFICATION_RESERVE_SECONDS)
+                            except atoms.PacketQuotaError:
+                                raise
                             except (review_budget.ReviewLimitError, AgentPreflightError, OSError, ValueError):
                                 raise error
                             if review_continuation.analysis_basis(_without_own_followup(fresh, previous, None), "") != \
@@ -916,6 +935,8 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                         elif ordinary_evidence is not None:
                             try:
                                 fresh = atoms.publication_review_packet(pwd, pr, actor_name, head, packet)
+                            except atoms.PacketQuotaError:
+                                raise
                             except (review_budget.ReviewLimitError, AgentPreflightError, OSError, ValueError):
                                 raise error
                             if review_continuation.analysis_basis(json.loads(fresh), "") != \
@@ -928,7 +949,8 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                         raise
 
                 if checkpoint is None:
-                    validate_positions()
+                    if resumed_finalization is None:
+                        validate_positions()
                     review_receipt.retain_verdict(verdict, head)
                 elif checkpoint.finalization["step"] == "remap":
                     checkpoint.remap(validate_positions)
@@ -968,6 +990,9 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                     action = ("request_changes" if breaking else "approve" if behavior == "pr_approve" and coverage == "complete"
                               else "reviewed_clean")
                     verdict = {**verdict, "action": action, "comments": breaking}
+            except atoms.PacketQuotaError as error:
+                wait_for_quota(error)
+                raise
             except (review_budget.ReviewLimitError, AgentPreflightError, OSError, ValueError) as error:
                 if isinstance(error, review_continuation.Continuation):
                     raise
@@ -1128,6 +1153,9 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                 progress.stage("submitting", "Submitting GitHub review", timeout=grant)
                 return subprocess.run([*args, *fixed], cwd=pwd, text=True, capture_output=True, timeout=grant)
             done = checkpoint.funded(execute, limit, reserve=VERIFICATION_RESERVE_SECONDS) if checkpoint is not None else execute(limit)
+        except atoms.PacketQuotaError as error:
+            wait_for_quota(error)
+            raise
         except subprocess.TimeoutExpired as error:
             # The POST may have gone out before the timeout killed the child.
             raise review_receipt.SubmissionError(

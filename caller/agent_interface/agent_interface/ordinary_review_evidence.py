@@ -5,10 +5,78 @@ import json
 import re
 import sys
 from hashlib import sha256
+from pathlib import Path
 from time import time
 from uuid import uuid4
 
 from . import caller_store, progress, resource_ownership, review_evidence, review_receipt
+
+
+def select_finalization_resume() -> None:
+    from . import review_continuation
+    requested = review_continuation._request.get()
+    bound = review_receipt._call.get()
+    if not requested or not requested[1] or bound is None:
+        return
+    root = requested[1].split(":")[0]
+    with caller_store.connect(bound[0]) as conn:
+        row = conn.execute("select json_extract(artifact,'$.ordinary_finalization') from calls where id=?", (root,)).fetchone()
+    if row and row[0] is not None:
+        review_continuation.ordinary_review()
+
+
+def _retained_verdict(path: str, call: str) -> bytes:
+    from . import RESPONSES
+    if path != caller_store.response_name(RESPONSES / f"{call}.txt"):
+        raise RuntimeError("retained verdict differs from its original Call")
+    with caller_store.response(Path(path), RESPONSES).open("rb") as stream:
+        data = stream.read(3_000_001)
+    if not 0 < len(data) <= 3_000_000:
+        raise RuntimeError("retained verdict is empty or oversized")
+    return data
+
+
+def claim_finalization(packet: str, policy: str, scope: str, model: str, behavior: str,
+                       round_number: int | None, cap: int | None) -> tuple[dict, bool] | None:
+    """Claim the earlier verdict in the same transaction that checks its original no-write receipt."""
+    from . import review_budget, review_continuation
+    requested = review_continuation._ordinary.get()
+    if not requested or not requested[1]:
+        return None
+    root, generation = requested[1].split(":")
+    database, call = review_receipt._call.get()
+    with caller_store.connect(database) as conn:
+        conn.execute("begin immediate")
+        previous = conn.execute("select artifact,status,error_code,action,outcome,resources_settled_at,resource_ownership,"
+                                "response_path,review_id,receipts,review_comments,head_sha,actor,behavior,repo,pr_id,"
+                                "expected_head,source,model from calls where id=?", (root,)).fetchone()
+        current = conn.execute("select actor,behavior,repo,pr_id,expected_head,source,model,status,error_code,artifact "
+                               "from calls where id=?", (call,)).fetchone()
+        prior = json.loads(previous[0] or "{}") if previous else {}
+        saved = prior.get("ordinary_finalization") or {}
+        link = prior.get("review_resume") or {}
+        if (not previous or not current or previous[1:5] != ("failed", "review_continuation_required", "not_started", "incomplete")
+                or generation != "1" or (link.get("root_call"), link.get("generation"), link.get("slot")) != (root, 1, requested[0])
+                or saved.get("claimed_by") not in (None, call) or type(saved.get("retry_at")) is not int
+                or saved["retry_at"] > time() * 1000 or saved.get("round") != round_number or saved.get("cap") != cap
+                or previous[12:] != current[:7] or current[1] != behavior or current[6] != model
+                or current[7:9] != ("running", None) or prior.get("phase") != "reviewing"
+                or json.loads(current[9] or "{}").get("phase") != "reviewing"
+                or any(value is not None for value in previous[8:12])
+                or not resource_ownership.publication_released(previous[5], previous[6], prior)):
+            raise review_budget.ReviewLimitError("Retained review lacks its settled, unsubmitted original Call",
+                                                "review_contract_violation")
+        value = _retained_verdict(previous[7], root)
+        if saved.get("verdict_sha") != sha256(value).hexdigest():
+            raise review_budget.ReviewLimitError("The original review verdict has changed", "review_contract_violation")
+        saved["claimed_by"] = call
+        conn.execute("update calls set artifact=? where id=?", (json.dumps(prior), root))
+        conn.execute("update calls set artifact=json_set(artifact,'$.finalization_origin',?) where id=?", (root, call))
+        if saved.get("basis") != review_continuation.analysis_basis(json.loads(packet), policy + "\n" + scope):
+            return None
+        checkpoint = prior["review_checkpoint"]
+        review_budget.limit_remaining((checkpoint["allowance_ms"] - checkpoint["spent_ms"]) / 1000)
+        return json.loads(value), saved["inspection_finished"]
 
 
 class OrdinaryEvidence:
@@ -58,6 +126,43 @@ class OrdinaryEvidence:
         packed = review_evidence.prepare(value)
         review_evidence.admit_storage(caller_store.directory(self.database.parent), len(packed[0]))
         review_evidence.record(conn, self.root, 0, sequence, basis=self.basis, value=value, packed=packed)
+
+    def wait_for_quota(self, error, packet: str, policy: str, scope: str, actor: str, head: str, behavior: str,
+                       round_number: int | None, cap: int | None, inspection_finished: bool) -> None:
+        from . import review_budget, review_continuation
+        requested = review_continuation._ordinary.get()
+        value = json.loads(packet)
+        if not requested or requested[1] or review_receipt.get() is not None or not review_continuation.ordinary_restart_allowed(
+                value["repository"], str(value["pull_number"]), actor, head, behavior):
+            return
+        usage = review_budget.usage()
+        basis = review_continuation.analysis_basis(value, policy + "\n" + scope)
+        with caller_store.connect(self.database) as conn:
+            conn.execute("begin immediate")
+            row = conn.execute("select response_path,artifact,model from calls where id=? and status='running' and error_code is null "
+                               "and review_id is null and receipts is null and head_sha is null "
+                               "and json_extract(artifact,'$.phase')='reviewing'", (self.call,)).fetchone()
+            if not row:
+                return
+            artifact = json.loads(row[1])
+            if artifact.get("review_response", {}).get("model") != row[2] or artifact.get("ordinary_finalization"):
+                return
+            verdict = _retained_verdict(row[0], self.call)
+            link = {"root_call": self.call, "generation": 1, "basis": basis, "slot": requested[0]}
+            spent = int(usage["used_seconds"] * 1000)
+            allowance = int(usage["total_seconds"] * 1000)
+            artifact.update(review_resume=link,
+                            review_checkpoint={**{key: link[key] for key in ("root_call", "generation", "basis")},
+                                "unit": 1, "required_units": 1, "attempts": 1, "spent_ms": spent,
+                                "allowance_ms": allowance, "last_progress_at": int(time() * 1000), "progress_call": self.call},
+                            review_finalization_quota_reset_at=error.reset_at_ms,
+                            ordinary_finalization={"basis": basis, "verdict_sha": sha256(verdict).hexdigest(),
+                                "retry_at": error.reset_at_ms, "round": round_number, "cap": cap,
+                                "inspection_finished": inspection_finished})
+            conn.execute("update calls set artifact=? where id=?", (json.dumps(artifact), self.call))
+        raise review_continuation.Continuation(str(error), {"outcome": "continuation_required", "root_call": self.call,
+            "generation": 1, "unit": 1, "remaining_ms": max(0, allowance - spent), "attempts": 1,
+            "publication_started": False})
 
     @classmethod
     def active(cls, packet: str):

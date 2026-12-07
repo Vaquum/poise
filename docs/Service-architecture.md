@@ -1840,9 +1840,13 @@ review basis and reserves one finalization after full source and integration
 coverage. The original receipt proves worker release before re-admission and
 preserves the publisher's Call after a lost acknowledgement. A complete verdict
 resumes only its unfinished remapping or publication step after resource
-settlement, without further provider analysis. Review and capped follow-up
-attempts retain their original identity and require reconciliation of uncertain
-effects before any further write. Existing PR status and chain summary reads
+settlement, without further provider analysis. A proved REST or GraphQL quota
+reset is carried in the original Caller checkpoint so Poise can defer this
+step. Reconciliation can also release a legacy quota hold on a changed head
+or resume an unsubmitted legacy approval at the original checkpoint. It checks
+the exact settled Call and live GitHub review inventory before either action.
+Review and capped follow-up attempts retain their original identity and require
+reconciliation of uncertain effects before any further write. Existing PR status and chain summary reads
 expose the compact checkpoint and cumulative spend. This uses the existing
 native cleanup capability, release barrier and review receipt interfaces. See
 [Caller's protocol](../caller/agent_interface/README.md#explicit-review-continuation)

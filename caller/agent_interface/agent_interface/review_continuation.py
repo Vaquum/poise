@@ -799,6 +799,7 @@ class Session:
         self.stop(reason, resumable=resumable, submission_failure=True)
 
     def finalization_failure(self, error: BaseException) -> None:
+        from .atoms import PacketQuotaError
         diagnostic = getattr(error, "diagnostic", None) or {}
         transient = getattr(error, "code", None) == "review_budget_exhausted" \
             or diagnostic.get("outcome") == "timed_out"
@@ -806,9 +807,17 @@ class Session:
             conn.execute("begin immediate")
             original, saved = self.owned(conn)
             saved["spent_ms"] += math.ceil((monotonic() - self.meter) * 1000)
-            resumable = transient and saved.get("finalization") is not None \
+            finalization = saved.get("finalization") or {}
+            quota = isinstance(error, PacketQuotaError) and finalization.get("step") in {"remap", "ready"} \
+                and not finalization.get("followup") and not saved.get("publisher")
+            resumable = (transient or quota) and bool(finalization) \
                 and saved["allowance_ms"] > saved["spent_ms"]
             saved.update(phase="finalizing" if resumable else "held", reason=str(error))
+            if resumable and quota:
+                current = original if self.call == self.root else _artifact(conn, self.call)
+                current["review_finalization_quota_reset_at"] = error.reset_at_ms
+                if self.call != self.root:
+                    _write(conn, self.call, current)
             _write(conn, self.root, original)
         self.stop(str(error), resumable=resumable)
 
@@ -1196,6 +1205,7 @@ class Session:
         self.require_basis(packet)
 
     def funded(self, function, seconds: float, *, reserve: float = 0):
+        from .atoms import PacketQuotaError
         with caller_store.connect(self.database) as conn:
             conn.execute("begin immediate")
             original, saved = self.owned(conn)
@@ -1213,8 +1223,15 @@ class Session:
             _write(conn, self.root, original)
             self.retain_progress(conn, saved, _artifact(conn, self.call))
         started = monotonic()
+        quota_error = None
         try:
             result = function(grant)
+        except PacketQuotaError as error:
+            if not self.finalization or self.finalization.get("followup") \
+                    or self.finalization["step"] not in {"remap", "ready"}:
+                self.meter = monotonic()
+                raise
+            quota_error = error
         except BaseException:
             # A failed/killed attempt keeps its whole precharged allowance.
             self.meter = monotonic()
@@ -1230,6 +1247,8 @@ class Session:
             self.retain_progress(conn, saved, _artifact(conn, self.call))
         if elapsed > grant:
             raise review_budget.ReviewLimitError("review execution exceeded its cumulative allowance", "review_budget_exhausted")
+        if quota_error is not None:
+            raise quota_error
         return result
 
     def pause(self, reason: str, *, terminal: bool = False) -> None:

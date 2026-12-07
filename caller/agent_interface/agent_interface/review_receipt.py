@@ -461,7 +461,7 @@ class SubmissionError(RuntimeError):
     """An observed transient GitHub command failure, not a verdict defect."""
 
 
-def _quota_failure(tail: str) -> str | None:
+def _quota_headers(tail: str, resource: str = "core") -> dict[str, str] | None:
     match = re.match(r" (\{[^\n{}]{1,2048}\})(?: body=|\Z)", tail)
     if not match:
         return None
@@ -478,13 +478,30 @@ def _quota_failure(tail: str) -> str | None:
             return None
         if key.value not in _QUOTA_HEADERS or key.value in headers:
             return None
-        pattern = r"core" if key.value == "x-ratelimit-resource" else r"[0-9]{1,20}"
+        pattern = resource if key.value == "x-ratelimit-resource" else r"[0-9]{1,20}"
         if not re.fullmatch(pattern, value.value):
             return None
         headers[key.value] = value.value
-    if headers.get("x-ratelimit-resource") != "core" or headers.get("x-ratelimit-remaining") != "0":
+    if headers.get("x-ratelimit-resource") != resource or headers.get("x-ratelimit-remaining") != "0":
         return None
-    return f"error: GitHub 403 rate-limit: {headers}"
+    return headers
+
+
+def confirmed_packet_quota(text: str) -> tuple[str, int] | None:
+    """The first CLI error line must prove primary quota exhaustion and a usable reset."""
+    first = text.partition("\n")[0]
+    prefixes = {"error: GitHub 403 rate-limit:": "core", "error: GitHub GraphQL rate-limit:": "graphql"}
+    prefix = next((value for value in prefixes if first.startswith(value)), None)
+    if prefix is None:
+        return None
+    headers = _quota_headers(first[len(prefix):], prefixes[prefix])
+    if headers is None:
+        return None
+    reset = int(headers.get("x-ratelimit-reset", "0")) * 1000
+    now = int(time.time() * 1000)
+    if not now - 60_000 < reset <= now + 86_400_000:
+        return None
+    return f"{prefix} {headers}", reset
 
 
 def record_failure(text: str) -> str | None:
@@ -495,7 +512,8 @@ def record_failure(text: str) -> str | None:
         return record_transport_failure(text)
     status = observed[1]
     if status == "403":
-        message = _quota_failure(text[observed.end():].rstrip()) if observed[2] else None
+        headers = _quota_headers(text[observed.end():].rstrip()) if observed[2] else None
+        message = f"error: GitHub 403 rate-limit: {headers}" if headers else None
     elif status in {"408", "429"} or status.startswith("5"):
         message = text[observed.start():].strip()[:4096]
     else:

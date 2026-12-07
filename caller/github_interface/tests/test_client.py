@@ -215,6 +215,25 @@ class TestClientRetrySemantics(IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 2)
         self.assertEqual(self.calls[0][2]["json"], self.calls[1][2]["json"])
 
+    async def test_graphql_primary_limit_preserves_reset_only_for_an_exhausted_query(self) -> None:
+        rate_error = {"type": "RATE_LIMIT", "extensions": {"code": "graphql_rate_limit"}}
+        cases = [
+            ("query", [rate_error], "0", "GitHub GraphQL rate-limit:.*1796480000"),
+            ("query", [rate_error, {"type": "NOT_FOUND"}], "0", "NOT_FOUND"),
+            ("query", [rate_error], "1", "^\\["),
+            ("mutation", [rate_error], "0", "^\\["),
+        ]
+        for kind, errors, remaining, detail in cases:
+            with self.subTest(kind=kind, errors=errors, remaining=remaining):
+                self.calls.clear()
+                response = _response(200, {"errors": errors})
+                response.headers.update({"x-ratelimit-resource": "graphql", "x-ratelimit-remaining": remaining,
+                                         "x-ratelimit-reset": "1796480000"})
+                self.script[:] = [response]
+                with self.assertRaisesRegex(RuntimeError, detail):
+                    await self.client.graphql(f"{kind} {{ x }}", {})
+                self.assertEqual(len(self.calls), 1)
+
     async def test_graphql_mutation_is_single_attempt(self) -> None:
         self.script.extend([httpx.ConnectError("boom"), _response(200, {"data": {}})])
 

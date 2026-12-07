@@ -18,7 +18,7 @@ import { resourceReleaseProven } from './behavior-resource-receipt'
 import { invalidateNativeCleanup, nativeCleanupSupport, nativeReviewContinuationSupported, requireNativeCleanup } from './native-cleanup-support'
 import { callReviewResponse } from './review-response'
 import { reviewClearanceConfigured, runReviewClearance } from './review-clearance'
-import { DEFAULT_PR_REVIEW_CAP, reviewRoundArgs, reviewContinuationArgs, reviewContinuationCode, reviewContinuationNoWrite, yieldedFinalization, yieldedReview, type ReviewCheckpoint } from './review-continuation'
+import { DEFAULT_PR_REVIEW_CAP, legacyPacketFinalization, legacyQuotaHoldNoWrite, reviewRoundArgs, reviewContinuationArgs, reviewContinuationCode, reviewContinuationNoWrite, reviewFinalizationQuotaReset, yieldedFinalization, yieldedReview, type ReviewCheckpoint } from './review-continuation'
 import { requestHeldReviewInput } from './held-review-probe'
 import { chainBasis, type ChainBehavior } from './behavior-chain-store'
 import { addReviewBasis } from './behavior-chain-review-basis'
@@ -552,8 +552,8 @@ export function getBehaviorFailureState(key: BehaviorKey, target: string): Behav
 }
 
 function recordBehaviorFailure(key: BehaviorKey, kind: 'worker', cause: unknown, target: string, options?: DiagnosticOptions & { callId?: string }): void
-function recordBehaviorFailure(key: BehaviorKey, kind: 'operation', cause?: unknown, target?: string, options?: DiagnosticOptions & { callId?: string, hold?: boolean, noBackoff?: boolean, actingAccount?: string }): void
-function recordBehaviorFailure(key: BehaviorKey, kind: BehaviorFailureKind, cause?: unknown, target?: string, options: DiagnosticOptions & { callId?: string, hold?: boolean, noBackoff?: boolean, actingAccount?: string } = {}): void {
+function recordBehaviorFailure(key: BehaviorKey, kind: 'operation', cause?: unknown, target?: string, options?: DiagnosticOptions & { callId?: string, hold?: boolean, noBackoff?: boolean, actingAccount?: string, retryAtMs?: number }): void
+function recordBehaviorFailure(key: BehaviorKey, kind: BehaviorFailureKind, cause?: unknown, target?: string, options: DiagnosticOptions & { callId?: string, hold?: boolean, noBackoff?: boolean, actingAccount?: string, retryAtMs?: number } = {}): void {
   if (!isEnabled(key)) return
   const stale = staleDatastoreFailure(cause)
   if (stale) recordStaleMirrorBlock(stale, key)
@@ -589,9 +589,9 @@ function recordBehaviorFailure(key: BehaviorKey, kind: BehaviorFailureKind, caus
   // quota sits available. The reset only moves the retry inside today's
   // 1-minute to 1-hour range, never outside it.
   const statedRetryAtMs = rateLimitRetryAtMs(behaviorFailureEvidence(cause), now)
-  const nextRetryAtMs = options.noBackoff ? now
+  const nextRetryAtMs = options.retryAtMs ?? (options.noBackoff ? now
     : statedRetryAtMs === null ? now + delayMs
-    : Math.min(Math.max(statedRetryAtMs, now + BEHAVIOR_RETRY_BASE_MS), now + BEHAVIOR_RETRY_MAX_MS)
+      : Math.min(Math.max(statedRetryAtMs, now + BEHAVIOR_RETRY_BASE_MS), now + BEHAVIOR_RETRY_MAX_MS))
   setMeta(failureKey(key, target), JSON.stringify({
     kind,
     consecutiveFailures,
@@ -2216,10 +2216,12 @@ async function reconcileBehaviorLaunchClaims(
   fresh = false,
 ): Promise<void> {
   const heldSlots: BehaviorLaunchClaim[] = []
+  const quotaHolds: BehaviorLaunchClaim[] = []
   const claims = listBehaviorLaunchClaims(behavior).filter((claim) => {
     if (claim.launchQuarantine !== 'invalid_result') return true
     retainClaimSafely(claim, claim.launchError || 'invalid agent result remains held')
     if (claim.launchReviewSlot) heldSlots.push(claim)
+    if (claim.launchError?.includes('lacks its authoritative review continuation evidence')) quotaHolds.push(claim)
     return false
   })
   const deadLetters = listBehaviorDeadLetters(500).filter(
@@ -2227,7 +2229,7 @@ async function reconcileBehaviorLaunchClaims(
       && !quarantineBlocksLogCorrection(letter.behavior, letter.target),
   )
   const failedClaims = failedBehaviorLaunches(behavior).filter((claim) => claim.launchQuarantine !== 'invalid_result')
-  if (claims.length === 0 && heldSlots.length === 0 && deadLetters.length === 0 && failedClaims.length === 0) return
+  if (claims.length === 0 && heldSlots.length === 0 && quotaHolds.length === 0 && deadLetters.length === 0 && failedClaims.length === 0) return
 
   let snapshot: AgentLogSnapshot
   try {
@@ -2239,6 +2241,12 @@ async function reconcileBehaviorLaunchClaims(
     throw error
   }
   for (const claim of heldSlots) reconcileQuarantinedReviewSlot(claim, snapshot)
+  for (const claim of quotaHolds) {
+    const call = snapshot.entries.find(row => row.id === claim.launchCallId)
+    if (call && await recoverChangedQuotaHold(behavior, claim, call, snapshot)) {
+      settleRecoveredReview(behavior, claim, call, true)
+    }
+  }
   if (claims.length === 0 && deadLetters.length === 0 && failedClaims.length === 0) return
   const logs = snapshot.entries
   for (const failed of failedClaims) {
@@ -2430,17 +2438,26 @@ async function reconcileBehaviorLaunchClaims(
         quarantineClaim(claim, 'invalid_result', 'review checkpoint belongs to a different launch slot', call.id, false)
         continue
       }
+      const quotaReset = reviewFinalizationQuotaReset(call.artifact)
+      const waitingForQuota = quotaReset !== null && quotaReset > Date.now()
       const released = db.transaction(() => {
         if (!releaseSeenOwned(behavior, claim.target, claim.claimId)) return false
-        waitForLegacyReviewSlot(behavior, claim.target)
+        if (waitingForQuota) {
+          recordBehaviorFailure(behavior, 'operation', call.error, claim.target,
+            { errorCode: 'rate_limit', callId: call.id, actingAccount: claim.launchActor, retryAtMs: quotaReset })
+        } else {
+          waitForLegacyReviewSlot(behavior, claim.target)
+        }
         return true
       })()
       if (released) {
         dropActiveClaim(claim.claimId)
         captureBehaviorOutcome({ nativeId: claim.launchCorrelationId, callId: call.id,
           state: 'pending', activity: 'settled', stateSource: 'native', outcome: 'waiting', completedAt: call.completed_at })
-        checkSlotRetryPending = true
-        onCheckSlotReleased()
+        if (!waitingForQuota) {
+          checkSlotRetryPending = true
+          onCheckSlotReleased()
+        }
       }
       continue
     }
@@ -3509,7 +3526,7 @@ function legacyReviewCheckpoint(snapshot: AgentLogSnapshot, history: LogEntry[],
   if (!call || !unambiguousAgentCall(snapshot, call) || !resourceReleaseProven({ ...call, completedAt: Date.parse(call.completed_at ?? '') }, true)) return undefined
   const rejectedAt = getMeta(supersededReviewCheckpointKey(slot, call))
   if (rejectedAt && Date.parse(agentCallStartedAt(call)) <= Date.parse(rejectedAt)) return undefined
-  return yieldedReview(call) ?? yieldedFinalization(call) ?? undefined
+  return yieldedReview(call) ?? yieldedFinalization(call) ?? legacyPacketFinalization(call) ?? undefined
 }
 
 // Slow idempotent preparation: eligibility probes, model resolution, sign-in
@@ -4875,6 +4892,73 @@ export async function retryFailedPrReviews(callIds: unknown): Promise<{ ok: true
   })
 }
 
+function settledOriginalReview(claim: BehaviorLaunchClaim, call: LogEntry, snapshot: AgentLogSnapshot): boolean {
+  return unambiguousAgentCall(snapshot, call) && call.id === claim.launchCallId
+    && call.correlation_id === claim.launchCorrelationId && call.source === claim.launchSource
+    && call.repo === claim.launchRepo && Number(call.pr_id) === claim.launchPr && call.behavior === claim.launchBehavior
+    && call.expected_head === claim.launchExpectedHead && call.actor?.toLowerCase() === claim.launchActor.toLowerCase()
+    && Date.parse(agentCallStartedAt(call)) >= Date.parse(claim.launchRequestedAt)
+    && resourceReleaseProven({ ...call, completedAt: Date.parse(call.completed_at ?? '') }, true)
+}
+
+async function recoverChangedQuotaHold(behavior: 'review-new-prs' | 'approve-prs', claim: BehaviorLaunchClaim,
+  call: LogEntry, snapshot: AgentLogSnapshot): Promise<boolean> {
+  const checkTarget = `${claim.target}:check`
+  if (!legacyQuotaHoldNoWrite(call) || !settledOriginalReview(claim, call, snapshot)
+    || !behaviorRetryDue(behavior, checkTarget)) return false
+  try {
+    const pr = await readPullRequest(claim.launchRepo, claim.launchPr)
+    if (!pr || !stillEligible(behavior, pr, claim.launchActor)
+      || Date.parse(pr.updated_at) <= Date.parse(agentCallStartedAt(call))) return false
+    const activity = await checkReviewActivity(pr.repo, pr.number, claim.launchActor, agentCallStartedAt(call))
+    if (activity.state === 'OPEN' && !activity.draft && activity.headSha !== claim.launchExpectedHead
+      && activity.reviewerPendingReviews === 0 && activity.reviewerReviewsSince === 0) return true
+    recordBehaviorFailure(behavior, 'operation', 'Quota-held review is awaiting a changed head with no pending review',
+      checkTarget, { actingAccount: claim.launchActor })
+  } catch (error) {
+    if (!behaviorAborted()) recordBehaviorFailure(behavior, 'operation', error, checkTarget, { actingAccount: claim.launchActor })
+  }
+  return false
+}
+
+function settleRecoveredReview(behavior: 'review-new-prs' | 'approve-prs', claim: BehaviorLaunchClaim,
+  call: LogEntry, changedHead: boolean): boolean {
+  const released = db.transaction(() => {
+    const changed = claim.claimId ? releaseSeenOwned(behavior, claim.target, claim.claimId)
+      : releaseFailedBehaviorLaunch(behavior, claim.target, call.id, claim.launchExpectedHead)
+    if (!changed) return false
+    retireQuarantineIncident(claim)
+    clearBehaviorFailure(behavior, claim.target, claim.launchActor)
+    clearBehaviorFailure(behavior, `${claim.target}:check`, claim.launchActor)
+    return true
+  })()
+  if (!released) return false
+  if (claim.claimId) dropActiveClaim(claim.claimId)
+  captureBehaviorOutcome({ nativeId: claim.launchCorrelationId, callId: call.id, activity: 'settled', stateSource: 'native',
+    state: changedHead ? 'superseded' : 'pending', outcome: changedHead ? 'superseded' : 'waiting', completedAt: call.completed_at })
+  return true
+}
+
+async function recoverLegacyApprovalCheckpoint(claim: BehaviorLaunchClaim, call: LogEntry, snapshot: AgentLogSnapshot): Promise<boolean> {
+  if (claim.key !== 'approve-prs' || call.error_code !== 'review_continuation_held' || !reviewContinuationNoWrite(call)
+    || !settledOriginalReview(claim, call, snapshot)) return false
+  const refused = /^saved review already exists; resume ([a-f0-9]{32}):([1-9]\d*)$/.exec(call.error)
+  if (!refused) return false
+  const original = snapshot.entries.find(row => row.id === refused[1])
+  if (!original || original.behavior !== call.behavior || original.source !== call.source || original.repo !== call.repo
+    || original.pr_id !== call.pr_id || original.actor !== call.actor || original.expected_head !== call.expected_head
+    || original.model !== call.model || !unambiguousAgentCall(snapshot, original)
+    || !resourceReleaseProven({ ...original, completedAt: Date.parse(original.completed_at ?? '') }, true)) return false
+  const checkpoint = legacyPacketFinalization(original)
+  const link = original.artifact?.review_resume as { slot?: unknown } | undefined
+  const slot = await approvalSlot()
+  if (!checkpoint || String(checkpoint.generation) !== refused[2] || slot?.model !== original.model
+    || link?.slot !== legacyReviewSlotId(slot.slot, claim.target)) return false
+  const activity = await checkReviewActivity(claim.launchRepo, claim.launchPr, claim.launchActor, agentCallStartedAt(original))
+  return activity.state === 'OPEN' && !activity.draft && activity.headSha === claim.launchExpectedHead
+    && activity.reviewerPendingReviews === 0 && activity.reviewerReviewsSince === 0
+}
+
 async function releaseFailedBehaviorIfNoAction(
   behavior: 'review-new-prs' | 'approve-prs',
   repo: string,
@@ -4886,7 +4970,6 @@ async function releaseFailedBehaviorIfNoAction(
   const source = `poise:${behavior}`
   const failed = getFailedBehaviorLaunch(behavior, target)
   if (!failed?.launchCallId
-    || failed.launchQuarantine
     || failed.launchBehavior !== launchBehavior
     || failed.launchRepo !== repo
     || failed.launchPr !== number
@@ -4898,9 +4981,15 @@ async function releaseFailedBehaviorIfNoAction(
       () => currentHeadSha(repo, number, failed.launchActor, false))
     : () => currentHeadSha(repo, number, failed.launchActor)
   const snapshot = await readBehaviorLogSnapshot()
-  if (quarantineFailedLog(snapshot, failed)) return false
   const logs = snapshot.entries
   const call = logs.find((row) => row.id === failed.launchCallId)
+  if (call && await recoverChangedQuotaHold(behavior, failed, call, snapshot)) {
+    return settleRecoveredReview(behavior, failed, call, true)
+  }
+  if (failed.launchQuarantine || quarantineFailedLog(snapshot, failed)) return false
+  if (call && await recoverLegacyApprovalCheckpoint(failed, call, snapshot)) {
+    return settleRecoveredReview(behavior, failed, call, false)
+  }
   if (!call
     || !FAILED_AGENT_STATUSES.has(call.status.toLowerCase())
     || call.behavior !== launchBehavior

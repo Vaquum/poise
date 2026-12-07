@@ -46,6 +46,13 @@ def renew_material_basis():
     budget.deadline = now + budget.basis_allowance
 
 
+def limit_remaining(seconds):
+    budget = _current.get()
+    if budget is None or seconds <= 0:
+        raise ReviewLimitError("Retained review reached its total time limit", "review_budget_exhausted")
+    budget.deadline = min(budget.deadline, monotonic() + seconds)
+
+
 class ReviewBudget:
     def __init__(self, seconds=REVIEW_TIMEOUT_SECONDS, cap=REVIEW_TIMEOUT_SECONDS):
         self.allowance = min(seconds, cap)
