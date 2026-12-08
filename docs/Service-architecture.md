@@ -2144,6 +2144,12 @@ round-trip and the API behavior are tested in `tests/google-*.test.ts`; browser
 journeys are in `tests/e2e/google-publishing.spec.ts`. See
 [Publishing](Publishing.md#google-docs) for setup and user behavior.
 
+Automatic initial-review recovery retains an exhausted Caller checkpoint for
+its reviewer slot even when automatic model substitution selects a different
+provider. The existing current-head and material-input checks still release
+the original hold when those inputs change. Explicit replay remains a separate
+decision with its own recorded evidence.
+
 ### Bound PR review observations
 
 The workspace's bound-chat monitor reads local Caller `pr-reviews` pages; it

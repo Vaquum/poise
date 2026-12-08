@@ -144,6 +144,49 @@ describe('review exit wake', () => {
     } finally { vi.unstubAllEnvs() }
   })
 
+  it('holds an exhausted initial-review fallback across restart until its inputs change', async () => {
+    vi.stubEnv('POISE_NATIVE_CONTROL', 'fixture')
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      const launched = await launchReviewBeforeCrash()
+      const key = 'review-new-prs'
+      const claim = launched.database.listBehaviorLaunchClaims(key)[0]
+      const callId = 'c'.repeat(32)
+      const ended = new Date().toISOString()
+      const fallbackModel = 'muse-spark-1.3-contributor-max'
+      expect(mocks.spawnDetached.mock.calls[0][1]).not.toContain(fallbackModel)
+      const error = 'cumulative review time allowance exhausted; Review reached its total time limit; needs attention'
+      const review_resume = { root_call: callId, generation: 66, basis: '7'.repeat(64), slot: claim.launchReviewSlot }
+      fixture.agentLogs = [agentLog({ id: callId, model: fallbackModel, status: 'failed',
+        error_code: 'review_continuation_held', error, action: 'not_started', outcome: 'incomplete',
+        actor: launched.actor, source: launched.source, correlation_id: launched.correlationId,
+        expected_head: HEAD_SHA, started_at: launched.requestedAt, started_at_precise: launched.requestedAt,
+        completed_at: ended, resources_settled_at: ended, resource_ownership: { version: 1, roots: [], errors: [] },
+        artifact: { phase: 'reviewing', review_resume } })]
+      launched.database.linkBehaviorLaunchCallOwned(key, claim.target, claim.claimId, callId)
+      launched.database.db.prepare("UPDATE behavior_seen SET claim_id = '', launch_error = ? WHERE key = ? AND target = ?")
+        .run(error, key, claim.target)
+      launched.database.releasePrOperationOwned(claim.claimId)
+      const restarted = await restartModules()
+      const held = restarted.database.getFailedBehaviorLaunch(key, claim.target)
+      expect(held?.launchCallId).toBe(callId)
+      for (let hour = 0; hour < 3; hour++) {
+        vi.setSystemTime(Date.now() + 3_600_000)
+        await resetLogCache()
+        await restarted.behaviors.runEnabledBehaviorsOnce()
+        expect(restarted.database.getFailedBehaviorLaunch(key, claim.target)).toEqual(held)
+        expect(mocks.spawnDetached).toHaveBeenCalledOnce()
+      }
+      fixture.listedPrs = [{ ...pr, updated_at: new Date().toISOString() }]
+      arrangeCli(false, false, { headSha: NEXT_HEAD_SHA })
+      await resetLogCache()
+      await restarted.behaviors.runEnabledBehaviorsOnce()
+      expect(mocks.spawnDetached).toHaveBeenCalledTimes(2)
+      const next = mocks.spawnDetached.mock.calls[1][1]
+      expect(next[next.indexOf('--expected-head') + 1]).toBe(NEXT_HEAD_SHA)
+    } finally { vi.unstubAllEnvs(); vi.useRealTimers() }
+  })
+
   it.each([
     { error: "error: GitHub 403 rate-limit: {'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '0'}", pending: 0 },
     { error: "error: [{'type': 'RATE_LIMIT', 'code': 'graphql_rate_limit', 'message': 'rate limit already exceeded'}]", pending: 0 },

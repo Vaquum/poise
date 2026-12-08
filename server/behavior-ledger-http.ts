@@ -32,7 +32,7 @@ export function parseBehaviorLedgerRead(target: string): LedgerRead {
   if (operation === 'get' && (!path.startsWith(`${PREFIX}/`) || path.slice(PREFIX.length + 1).includes('/'))) {
     throw new InvalidRead(404, 'not_found')
   }
-  const permitted = operation === 'list' ? ['limit', 'cursor', 'parent', 'repository', 'number']
+  const permitted = operation === 'list' ? ['limit', 'cursor', 'parent', 'repository', 'number', 'archive']
     : operation === 'changes' ? ['limit', 'cursor'] : []
   for (const key of url.searchParams.keys()) {
     if (!permitted.includes(key) || url.searchParams.getAll(key).length !== 1) throw new InvalidRead(400, 'invalid_query')
@@ -53,13 +53,15 @@ export function parseBehaviorLedgerRead(target: string): LedgerRead {
   const parent = url.searchParams.get('parent')
   const repository = url.searchParams.get('repository')
   const rawNumber = url.searchParams.get('number')
+  const archive = url.searchParams.get('archive')
+  if (archive !== null && (archive !== '1' || (parent === null && repository === null))) throw new InvalidRead(400, 'invalid_query')
   if ((repository === null) !== (rawNumber === null)) throw new InvalidRead(400, 'invalid_query')
   if (repository !== null && (!REPO.test(repository) || repository.length > 140)) throw new InvalidRead(400, 'invalid_query')
   if (rawNumber !== null && (!/^[1-9]\d{0,9}$/.test(rawNumber) || !Number.isSafeInteger(Number(rawNumber)))) {
     throw new InvalidRead(400, 'invalid_query')
   }
   return { operation, ...(limit === undefined ? {} : { limit }), ...(continuation === undefined ? {} : { cursor: continuation }),
-    ...(parent === null ? {} : { parent: identifier(parent) }),
+    ...(parent === null ? {} : { parent: identifier(parent) }), ...(archive === '1' ? { archive: true } : {}),
     ...(repository === null || rawNumber === null ? {} : { repository, number: Number(rawNumber) }) }
 }
 

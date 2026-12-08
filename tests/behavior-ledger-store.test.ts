@@ -132,8 +132,8 @@ describe('behavior firing ledger store', () => {
     expect(db.health()).toMatchObject({ status: 'ok', dropped: 0, gaps: [] })
     db.capture(Array.from({ length: 5 }, (_, index) => admission(`open-${index + 2}`, { admissionKey: `open-${index + 2}` })))
     expect(db.health()).toMatchObject({ instances: 6, dropped: 0 })
-    expect(db.health().gaps).toHaveLength(3)
-    expect(db.health().gaps.every(gap => gap.reason === 'eviction')).toBe(true)
+    expect(db.health().gaps).toEqual([])
+    expect(db.read({ operation: 'list', repository: 'acme/project', number: 7, archive: true }).body.records).toHaveLength(28)
   })
 
   it('groups delayed siblings and retry attempts through the explicit admission, preserving the original plan', () => {
@@ -542,7 +542,7 @@ describe('behavior firing ledger store', () => {
     expect(db.read({ operation: 'get', id: root.id }).body.record).toEqual(root)
     db.capture(admission('incoming', { admissionKey: 'incoming' }))
     expect(records(db).slice(0, 2)).toEqual(active)
-    expect(db.read({ operation: 'get', id: root.id }).status).toBe(410)
+    expect(db.read({ operation: 'get', id: root.id }).body.record).toEqual(root)
     expect(db.health()).toMatchObject({ status: 'ok', instances: 4, dropped: 0, gaps: [] })
   })
 
@@ -575,7 +575,7 @@ describe('behavior firing ledger store', () => {
     expect(new Set(all.map((record) => record.id)).size).toBe(4)
   })
 
-  it('caps settled redundant attempts before unresolved evidence while preserving latest slots and explicit gaps', () => {
+  it('archives settled attempts first and preserves unresolved evidence through overflow and restart', () => {
     const db = store({ maxAttempts: 3 })
     db.capture(admission('unsettled', { plannedSlots: ['primary', 'secondary'] }))
     db.capture({ type: 'result', nativeId: 'unsettled', state: 'unknown', activity: 'unknown' })
@@ -589,16 +589,54 @@ describe('behavior firing ledger store', () => {
     db.capture(admission('incoming'))
     expect(db.read({ operation: 'get', id: unsettled.id }).body.record).toEqual(unsettled)
     expect(db.read({ operation: 'get', id: secondary.id }).body.record).toEqual(secondary)
-    expect(db.read({ operation: 'get', id: settled.id }).status).toBe(410)
+    expect(db.read({ operation: 'get', id: settled.id }).body.record).toEqual(settled)
     expect(records(db)[0]).toMatchObject({ id: root.id, omittedAttempts: 1, activity: 'unknown' })
     expect(db.health()).toMatchObject({ status: 'ok', instances: 4, dropped: 0, gaps: [] })
-    // With no redundant settled attempt left, the cap must expose the lost evidence.
+    // With no redundant settled attempt left, the original unresolved
+    // identity moves to the archive and can still receive its native result.
     db.capture(admission('overflow'))
-    expect(db.read({ operation: 'get', id: unsettled.id }).status).toBe(410)
+    expect(db.read({ operation: 'get', id: unsettled.id }).body.record).toEqual(unsettled)
     expect(db.read({ operation: 'get', id: secondary.id }).body.record).toEqual(secondary)
     expect(records(db)[0]).toMatchObject({ id: root.id, omittedAttempts: 2, activity: 'unknown' })
     expect(db.read({ operation: 'list', parent: root.id }).body.records).toHaveLength(3)
-    expect(db.health()).toMatchObject({ status: 'incomplete', instances: 4, dropped: 0, gaps: [expect.objectContaining({ reason: 'eviction' })] })
+    expect(db.health()).toMatchObject({ status: 'ok', instances: 4, dropped: 0, gaps: [] })
+    db.close()
+    const reopened = store({ maxAttempts: 3 }, db.path)
+    const page = reopened.read({ operation: 'list', parent: root.id, archive: true, limit: 2 }).body
+    expect(page.records).toEqual([unsettled, settled])
+    expect(reopened.read({ operation: 'list', parent: root.id, cursor: page.nextCursor! }).status).toBe(400)
+    expect(reopened.read({ operation: 'list', parent: root.id, archive: true, cursor: page.nextCursor! }).body.records).toHaveLength(3)
+    complete(reopened, 'unsettled')
+    expect(reopened.read({ operation: 'get', id: unsettled.id }).body.record)
+      .toMatchObject({ state: 'completed', outcome: 'clean', completedAt: stamp() })
+    expect(reopened.health()).toMatchObject({ instances: 4, dropped: 0, gaps: [] })
+  })
+
+  it('rolls back the live eviction when the review archive is unavailable for writing', () => {
+    const db = store({ maxAttempts: 1 })
+    db.capture(admission('first')); complete(db, 'first')
+    const original = records(db)
+    const archive = new Database(db.path + '.reviews')
+    try {
+      archive.exec('BEGIN IMMEDIATE')
+      expect(() => db.capture(admission('next'))).toThrow(/database is locked/)
+      expect(records(db)).toEqual(original)
+      expect(db.health()).toMatchObject({ instances: 2, dropped: 0, gaps: [] })
+    } finally { archive.close() }
+    db.capture(admission('next'))
+    expect(db.read({ operation: 'get', id: original[1].id }).body.record).toEqual(original[1])
+    expect(db.read({ operation: 'list', parent: original[0].id, archive: true }).body.records).toHaveLength(2)
+  })
+
+  it('fails visibly when a paired review archive is missing', () => {
+    const db = store({ maxAttempts: 1 })
+    db.capture(admission('first')); complete(db, 'first')
+    db.capture(admission('second'))
+    db.close()
+    rmSync(db.path + '.reviews')
+    const reopened = store({ maxAttempts: 1 }, db.path)
+    expect(reopened.health()).toMatchObject({ status: 'unavailable', unavailableReason: 'store_unavailable' })
+    expect(existsSync(db.path + '.reviews')).toBe(false)
   })
 
   it('does not extend retention through heartbeats and keeps settled terminal evidence settled', () => {

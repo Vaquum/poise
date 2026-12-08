@@ -10,8 +10,8 @@ import {
   type LedgerRecord, type LedgerReference, type LedgerReply, type LedgerResult, type LedgerSlot, type LedgerState,
 } from './behavior-ledger-contract'
 
-interface Row { creation_seq: number; id: string; parent_id: string | null; native_id: string | null; payload: string; source_at: string | null; native_override: number; bytes: number; terminal: number }
-interface Cursor { version: 1; generation: string; kind: 'list' | 'changes'; position: number; boundary: number; watermark: number; parent: string | null; repository?: string | null; number?: number | null }
+interface Row { creation_seq: number; id: string; parent_id: string | null; native_id: string | null; payload: string; source_at: string | null; native_override: number; bytes: number; terminal: number; archived?: 1 }
+interface Cursor { version: 1; generation: string; kind: 'list' | 'changes'; position: number; boundary: number; watermark: number; parent: string | null; repository?: string | null; number?: number | null; archive?: boolean }
 interface Journal { version: 1; epoch: string; closed: boolean; health: LedgerHealth }
 const ID = /^[a-f0-9]{64}$/
 const CALL = /^[a-f0-9]{32}$/
@@ -115,7 +115,22 @@ export class BehaviorLedgerStore {
       const page = this.db.pragma('page_size', { simple: true }) as number
       this.db.pragma(`max_page_count = ${Math.floor(this.policy.maxPagesBytes / page)}`)
       if (this.path !== ':memory:') chmodSync(this.path, 0o600)
-      this.db.exec(`CREATE TABLE IF NOT EXISTS ledger_meta (key TEXT PRIMARY KEY,value TEXT NOT NULL);
+      const archive = this.path === ':memory:' ? this.path : this.path + '.reviews'
+      const archiveKey = 'review_archive_identity'
+      const savedArchive = existingMeta && this.db.prepare('SELECT value FROM ledger_meta WHERE key=?').get(archiveKey)
+      if (savedArchive && archive !== ':memory:' && !existsSync(archive)) throw new Error('Review evidence archive is missing')
+      // SQLite's rollback journals commit the transfer across both attached
+      // databases atomically. The archive is outside the hot file's page cap.
+      this.db.prepare('ATTACH DATABASE ? AS review_archive').run(archive)
+      if (archive !== ':memory:') chmodSync(archive, 0o600)
+      this.db.pragma('review_archive.journal_mode = DELETE')
+      this.db.exec(`CREATE TABLE IF NOT EXISTS review_archive.identity (id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS review_archive.instances (
+          creation_seq INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE,parent_id TEXT,native_id TEXT UNIQUE,
+          payload TEXT NOT NULL,source_at TEXT,native_override INTEGER NOT NULL,bytes INTEGER NOT NULL,terminal INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS review_archive.review_parent ON instances(parent_id,creation_seq);
+        CREATE INDEX IF NOT EXISTS review_archive.review_target ON instances(json_extract(payload,'$.target.repository') COLLATE NOCASE,json_extract(payload,'$.target.number'));
+        CREATE TABLE IF NOT EXISTS ledger_meta (key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS ledger_instances (
           creation_seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,parent_id TEXT,
           admission_key TEXT UNIQUE,native_id TEXT UNIQUE,payload TEXT NOT NULL,updated_at TEXT NOT NULL,
@@ -133,6 +148,15 @@ export class BehaviorLedgerStore {
         INSERT OR IGNORE INTO ledger_meta VALUES('version','1');`)
       const version = this.db.prepare("SELECT value FROM ledger_meta WHERE key='version'").get() as { value: string }
       if (version.value !== '1') throw new Error('Unsupported ledger schema')
+      this.db.transaction(() => {
+        const original = this.connection().prepare('SELECT value FROM ledger_meta WHERE key=?').get(archiveKey) as { value: string } | undefined
+        const archiveIdentity = this.connection().prepare('SELECT id FROM review_archive.identity').get() as { id: string } | undefined
+        if (!original && !this.connection().prepare('SELECT 1 FROM review_archive.instances LIMIT 1').get()) {
+          const id = archiveIdentity?.id ?? randomUUID()
+          this.connection().prepare('INSERT INTO ledger_meta VALUES(?,?)').run(archiveKey, id)
+          if (!archiveIdentity) this.connection().prepare('INSERT INTO review_archive.identity VALUES(?)').run(id)
+        } else if (original?.value !== archiveIdentity?.id) throw new Error('Review evidence archive belongs to a different ledger')
+      })()
       this.db.prepare("INSERT OR IGNORE INTO ledger_meta VALUES('generation',?)").run(randomBytes(16).toString('hex'))
       this.db.prepare("INSERT OR IGNORE INTO ledger_meta VALUES('cursor_key',?)").run(randomBytes(32).toString('hex'))
       this.db.prepare("INSERT OR IGNORE INTO ledger_meta VALUES('change_floor','0')").run()
@@ -186,7 +210,13 @@ export class BehaviorLedgerStore {
     return this.db
   }
   private rows(sql: string, ...args: (string | number | null)[]): Row[] { return this.connection().prepare(sql).all(...args) as Row[] }
-  private row(nativeId: string): Row | undefined { return this.connection().prepare('SELECT * FROM ledger_instances WHERE native_id=?').get(nativeId) as Row | undefined }
+  private archivedRow(column: 'id' | 'native_id', value: string): Row | undefined {
+    return this.connection().prepare(`SELECT *,1 AS archived FROM review_archive.instances WHERE ${column}=?`).get(value) as Row | undefined
+  }
+  private row(nativeId: string): Row | undefined {
+    const row = this.connection().prepare('SELECT * FROM ledger_instances WHERE native_id=?').get(nativeId) as Row | undefined
+    return row ?? this.archivedRow('native_id', nativeId)
+  }
   private byId(id: string): Row | undefined { return this.connection().prepare('SELECT * FROM ledger_instances WHERE id=?').get(id) as Row | undefined }
   private readableRecord(row: Row): LedgerRecord | null {
     try { return recordOf(row) } catch (error) {
@@ -413,11 +443,22 @@ export class BehaviorLedgerStore {
   }
   private put(record: LedgerRecord, row: Row, force = false, nativeOverride = row.native_override, sourceAt = row.source_at): void {
     const before = recordOf(row)
+    const semantic = (value: LedgerRecord) => ({ ...value, revision: 0, observedAt: '' })
+    const changed = force || JSON.stringify(semantic(before)) !== JSON.stringify(semantic(record))
+    if (row.archived) {
+      // Late results keep their original identity even after leaving the
+      // live projection. Exact history reads do not depend on its change feed.
+      this.checkRecord(record)
+      const payload = JSON.stringify(changed ? record : before)
+      this.connection().prepare('UPDATE review_archive.instances SET payload=?,source_at=?,native_override=?,bytes=?,terminal=? WHERE id=?')
+        .run(payload, sourceAt, nativeOverride, Buffer.byteLength(payload) + 512,
+          Number(TERMINAL.has(record.state) && record.activity === 'settled'), record.id)
+      return
+    }
     const terminal = TERMINAL.has(record.state) && record.activity === 'settled'
       && (record.parentId !== null || !this.connection().prepare('SELECT 1 FROM ledger_instances WHERE parent_id=? AND terminal=0 LIMIT 1').get(record.id)) ? 1 : 0
     const noWrite = terminal && directNoWrite(record) ? 1 : 0
-    const semantic = (value: LedgerRecord) => ({ ...value, revision: 0, observedAt: '' })
-    if (!force && JSON.stringify(semantic(before)) === JSON.stringify(semantic(record))) {
+    if (!changed) {
       this.connection().prepare('UPDATE ledger_instances SET source_at=?,terminal=?,no_write=? WHERE id=?').run(sourceAt, terminal, noWrite, record.id)
       return
     }
@@ -557,7 +598,12 @@ export class BehaviorLedgerStore {
   private remove(row: Row): void {
     const record = this.readableRecord(row)
     if (!row.parent_id) for (const child of this.rows('SELECT * FROM ledger_instances WHERE parent_id=?', row.id)) this.remove(child)
-    if (!record || !TERMINAL.has(record.state) || record.activity !== 'settled') this.gap('eviction')
+    if (record && Object.hasOwn(cliBehavior, record.behavior)) {
+      this.connection().prepare(`INSERT INTO review_archive.instances
+        (creation_seq,id,parent_id,native_id,payload,source_at,native_override,bytes,terminal)
+        VALUES(?,?,?,?,?,?,?,?,?)`)
+        .run(row.creation_seq, row.id, row.parent_id, row.native_id, row.payload, row.source_at, row.native_override, row.bytes, row.terminal)
+    } else if (!record || !TERMINAL.has(record.state) || record.activity !== 'settled') this.gap('eviction')
     this.connection().prepare('DELETE FROM ledger_instances WHERE id=?').run(row.id)
     if (row.native_id !== null) this.pendingRows.delete(row.native_id)
     this.unreadableInstances.delete(row.id)
@@ -680,7 +726,7 @@ export class BehaviorLedgerStore {
     const payload = Buffer.from(JSON.stringify({ version: 1, generation: this.data.generation, ...input })).toString('base64url')
     return payload + '.' + createHmac('sha256', this.cursorKey).update(payload).digest('base64url')
   }
-  private parseCursor(value: string, kind: Cursor['kind'], parent: string | null, repository: string | null = null, number: number | null = null): Cursor {
+  private parseCursor(value: string, kind: Cursor['kind'], parent: string | null, repository: string | null = null, number: number | null = null, archive = false): Cursor {
     try {
       if (value.length > 4096) throw new Error('Cursor bound')
       const [payload, signature, extra] = value.split('.')
@@ -692,7 +738,7 @@ export class BehaviorLedgerStore {
       const cursorNumber = cursor.number ?? null
       if (extra !== undefined || actual.length !== expected.length || !timingSafeEqual(actual, expected)
         || cursor.version !== 1 || cursor.kind !== kind || cursor.parent !== parent
-        || cursorRepository !== repository || cursorNumber !== number
+        || cursorRepository !== repository || cursorNumber !== number || (cursor.archive ?? false) !== archive
         || ![cursor.position, cursor.boundary, cursor.watermark].every((n) => Number.isSafeInteger(n) && n >= 0)) throw new Error('Invalid cursor')
       if (cursor.watermark < Number(this.meta('change_floor')) || cursor.position > (kind === 'changes' ? this.lastSequence() : cursor.boundary)
         || cursor.watermark > this.lastSequence()) throw new LedgerError(410, 'resync_required')
@@ -712,7 +758,7 @@ export class BehaviorLedgerStore {
         if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new LedgerError(400, 'invalid_limit')
         if (request.operation === 'get') {
           if (!ID.test(request.id)) throw new LedgerError(400, 'invalid_id')
-          const row = this.byId(request.id)
+          const row = this.byId(request.id) ?? this.archivedRow('id', request.id)
           if (row) {
             const record = this.readableRecord(row)
             if (!record) throw new LedgerError(503, 'invalid_saved_record')
@@ -749,9 +795,12 @@ export class BehaviorLedgerStore {
         if ((repository === null) !== (targetNumber === null)) throw new LedgerError(400, 'invalid_query')
         if (repository !== null && (!REPO.test(repository) || repository.length > 140)) throw new LedgerError(400, 'invalid_query')
         if (targetNumber !== null && !safeId(targetNumber)) throw new LedgerError(400, 'invalid_query')
+        const archive = request.archive === true
+        if (archive && parent === null && repository === null) throw new LedgerError(400, 'invalid_query')
         const maximum = this.connection().prepare("SELECT seq FROM sqlite_sequence WHERE name='ledger_instances'").get() as { seq: number } | undefined
-        const cursor = request.cursor ? this.parseCursor(request.cursor, 'list', parent, repository, targetNumber)
-          : { version: 1 as const, generation: this.data.generation!, kind: 'list' as const, position: 0, boundary: maximum?.seq ?? 0, watermark: this.lastSequence(), parent, repository, number: targetNumber }
+        const cursor = request.cursor ? this.parseCursor(request.cursor, 'list', parent, repository, targetNumber, archive)
+          : { version: 1 as const, generation: this.data.generation!, kind: 'list' as const, position: 0, boundary: maximum?.seq ?? 0,
+            watermark: this.lastSequence(), parent, repository, number: targetNumber, ...(archive ? { archive } : {}) }
         const conditions = ['creation_seq>?', 'creation_seq<=?']
         const args: (string | number)[] = [cursor.position, cursor.boundary]
         if (parent !== null) { conditions.push('parent_id=?'); args.push(parent) }
@@ -759,8 +808,12 @@ export class BehaviorLedgerStore {
           conditions.push(`json_extract(payload,'$.target.repository')=? COLLATE NOCASE`, `json_extract(payload,'$.target.number')=?`)
           args.push(repository, targetNumber)
         }
-        const rows = this.rows(`SELECT * FROM ledger_instances WHERE ${conditions.join(' AND ')} ORDER BY creation_seq ASC LIMIT ?`,
-          ...[...args, limit + 1])
+        const selector = `WHERE ${conditions.join(' AND ')} ORDER BY creation_seq ASC LIMIT ?`
+        const rows = this.rows(`SELECT * FROM ledger_instances ${selector}`, ...args, limit + 1)
+        if (archive) {
+          rows.push(...this.rows(`SELECT *,1 AS archived FROM review_archive.instances ${selector}`, ...args, limit + 1))
+          rows.sort((a, b) => a.creation_seq - b.creation_seq)
+        }
         const selected = rows.slice(0, limit)
         const nextCursor = rows.length > limit ? this.cursor({ ...cursor, position: selected.at(-1)!.creation_seq }) : null
         return envelope({ records: selected.map(row => this.readableRecord(row)).filter(record => record !== null), nextCursor,
