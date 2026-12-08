@@ -249,6 +249,19 @@ it('selects retained work by GitHub target through guarded HTTP and the built CL
   expect((await cli(['list', '--repository', 'example/target-lookup', '--base-url', base])).code).toBe(2)
 })
 
+it('serves review archive queries only with a bounded target in the authorized workspace', async () => {
+  for (const suffix of ['?archive=1', '?archive=0&repository=example/project&number=7', '?archive=1&archive=1&repository=example/project&number=7']) {
+    expect((await call(PREFIX + suffix)).status).toBe(400)
+  }
+  const exact = PREFIX + '?repository=example/project&number=7&archive=1&limit=1'
+  const allowed = await call(exact)
+  expect(allowed.status).toBe(200)
+  expect(allowed.body.records).toHaveLength(1)
+  expect((await call(exact, 'GET', { peer: true })).status).toBe(401)
+  const wrongWorkspace = signAssertion(keys.privateKey, { aud: 'workspace:other' })
+  expect((await call(exact, 'GET', { peer: true, identity: wrongWorkspace })).status).toBe(401)
+})
+
 it('keeps the existing owner, assertion, Host, Origin and cross-site boundary', async () => {
   const identity = signAssertion(keys.privateKey)
   expect((await call(PREFIX, 'GET', { peer: true, identity, origin: PUBLIC_ORIGIN })).status).toBe(200)

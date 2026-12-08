@@ -5090,7 +5090,9 @@ async function releaseFailedBehaviorIfNoAction(
     && (observedHead = await currentHead()) === failed.launchExpectedHead) return false
   if (call.error_code === 'review_continuation_held' && reviewContinuationNoWrite(call)
     && resourceReleaseProven({ ...call, completedAt: Date.parse(call.completed_at ?? '') }, true)) {
-    if (isHeldReviewBudget(call) && call.model === configuredModel) {
+    // A substituted model cannot clear an exhausted initial-review slot.
+    // Recheck the retained Call's inputs before admitting another attempt.
+    if (isHeldReviewBudget(call) && (behavior === 'review-new-prs' || call.model === configuredModel)) {
       if (await currentHead() !== failed.launchExpectedHead) {
         return releaseFailedBehaviorLaunch(behavior, target, failed.launchCallId, failed.launchExpectedHead)
       }

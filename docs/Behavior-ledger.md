@@ -368,8 +368,18 @@ terminal roots whose children are also settled and terminal. Under pressure,
 those roots are pruned ahead of unresolved work and its parents, with settled
 direct no-write firings first. The attempt cap preserves each slot's latest
 attempt and removes older settled terminal attempts before unresolved ones.
+Review firings and attempts leaving the live ledger move to the workspace's
+persistent `behavior-ledger.db.reviews` archive in the same SQLite transaction.
+The archive keeps review evidence and its original identities without the live
+projection's retention cap. The exact record URL still resolves. To include
+archived rows in a paginated target or parent query, add `archive=1` to
+`GET /api/behavior-ledger` with `repository` and `number`, or with `parent`.
+For example, `/api/behavior-ledger?repository=velocinbio%2FFoldLedger&number=18&archive=1`.
+The regular list, counts and changes continue to describe the live projection.
+An explicitly captured late result updates the archived attempt by its original
+identity. A missing paired archive makes the ledger unavailable.
 These priorities also apply to existing records on reopen. Capacity can shorten
-history; unresolved-work removal records a gap. Root eviction removes its
+history; unresolved-work removal without preserved evidence records a gap. Root eviction removes its
 children. The rollback journal can add approximately 65 MiB; the independent
 health journal is at most 8 KiB.
 Consumers must respect health, removals and 410 resync responses rather than
