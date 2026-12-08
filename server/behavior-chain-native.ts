@@ -21,7 +21,8 @@ import { DEFAULT_PR_REVIEW_CAP, reviewContinuationArgs, reviewRoundArgs, type He
 import { requestHeldReviewInput } from './held-review-probe'
 import { reviewClearanceOnly } from './review-clearance'
 import { diagnosticFailure } from './logging'
-import { countReviewRounds } from './db'
+import { countReviewRounds, getMeta, setMeta } from './db'
+import { rateLimitRetryAtMs } from '../src/behavior-failure-cause'
 import { webhookEnvironment } from './github-webhook-env'
 
 type Roster = Pick<ChainObservation, 'issueReviewers' | 'prReviewers' | 'implementer' | 'repairer' | 'approver' | 'reviewCap'>
@@ -30,6 +31,21 @@ type Invoke = Extract<ChainDecision, { kind: 'invoke' }>
 // Leave the outer client room for startup, receipt commits and teardown too.
 const NATIVE_ACTION_TIMEOUT_MS = 120_000
 const heldProbeFailures = new Map<string, string>()
+const chainSeedQuotaKey = (author: string) => 'behavior_chain_seed_graphql_reset:' + author.toLowerCase()
+
+function rememberChainSeedQuota(author: string, error: unknown): never {
+  const stderr = (error as { stderr?: unknown } | null)?.stderr
+  const evidence = typeof stderr === 'string' ? stderr : error instanceof Error ? error.message : ''
+  // Caller emits this marker for a GraphQL query rejected at zero primary
+  // points. The report endpoint is a different observation of that quota.
+  if (evidence.includes('GitHub GraphQL rate-limit:')) {
+    const now = Date.now()
+    const reset = rateLimitRetryAtMs(evidence, now)
+    const key = chainSeedQuotaKey(author)
+    if (reset !== null && reset > Math.max(now, Number(getMeta(key)) || 0)) setMeta(key, String(reset))
+  }
+  throw error
+}
 
 export async function observeHeldReviewInputs(chain: BehaviorChain, pull: NonNullable<ChainObservation['pull']>,
   config?: (behavior: 'review-pr' | 'approve-pr') => Promise<{ priority: string, note: string, scope: string, round: number, cap: number }>,
@@ -185,6 +201,11 @@ export function nativeChainOperations(org: Organization, hooks: NativeChainHooks
   return {
     enabled: () => getBehaviorChainSettings().enabled && !releaseReplacementPending(),
     accounts,
+    intakeLabel: () => {
+      const settings = getBehaviorChainSettings()
+      return settings.seedMode === 'label' ? settings.label : null
+    },
+    observationQuotaReset: chain => Number(getMeta(chainSeedQuotaKey(chain.author))) || null,
     ownsRepository,
     available: hooks.available,
     availableSlots: hooks.availableSlots,
@@ -289,7 +310,8 @@ export function nativeChainOperations(org: Organization, hooks: NativeChainHooks
       const [seed, roster] = await Promise.all([
         github(chain.repository, ['--chain-seed', issueRef, '--branch', chain.branch,
           ...(verifyConflict ? ['--verify-conflict'] : []),
-          ...(testProof ? ['--test-dependency-json', JSON.stringify(testProof)] : []), ...actor], 3 * 2 * 1024 * 1024),
+          ...(testProof ? ['--test-dependency-json', JSON.stringify(testProof)] : []), ...actor], 3 * 2 * 1024 * 1024)
+          .catch(error => rememberChainSeedQuota(chain.author, error)),
         hooks.roster(chainKey),
       ])
       if (seed.issue_number !== chain.issue || seed.branch !== chain.branch

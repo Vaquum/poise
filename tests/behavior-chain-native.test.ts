@@ -1438,6 +1438,22 @@ it('seeds roster draws and resolutions by the chain seed issue', async () => {
   expect(resolve).toHaveBeenCalledWith(decision, 'example/repo#7', chain, observation)
 })
 
+it('retains the original GraphQL reset for the seed author across runtime instances', async () => {
+  const now = Date.parse('2026-12-08T11:19:00Z')
+  const reset = now + 60_000
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(now)
+  const error = Object.assign(new Error('Command failed (1): github-interface'), {
+    stderr: `caller_diagnostic: {"stderr":"GitHub GraphQL rate-limit: {'x-ratelimit-resource': 'graphql', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '${reset / 1000}'}"}`,
+  })
+  const rejected = { ...chain, author: 'quota-fixture' }
+  mocks.runFile.mockRejectedValueOnce(error)
+  const native = actionOperations()
+  await expect(native.observe(rejected)).rejects.toBe(error)
+  expect(actionOperations().observationQuotaReset?.(rejected)).toBe(reset)
+  expect(actionOperations().observationQuotaReset?.(chain)).toBeNull()
+})
+
 it('reads the seed issue, comments and publication inspection in one native process', async () => {
   const remediation = { kind: 'empty_integration', verified: true, base: 'b'.repeat(40), duplicate: { number: 21, head: HEAD } }
   mocks.runFile.mockClear()

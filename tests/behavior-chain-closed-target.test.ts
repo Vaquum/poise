@@ -99,6 +99,72 @@ it('parks a verified closed PR, observes new webhook sequences once, and checks 
   expect(forbidden).not.toHaveBeenCalled()
 })
 
+it('parks a verified ineligible unbound seed until a webhook, intake change, or slow fallback', async () => {
+  const { journal, chain, operations, forbidden } = setup(null)
+  let label = 'poise'
+  let sequence = 1
+  let eligible = false
+  operations.intakeLabel = () => label
+  operations.permitted = () => false
+  operations.closedPullWebhookPending = vi.fn((_repo, pull, issue, after) => pull === null && issue === 7 && sequence > after)
+  operations.observe = vi.fn(async () => {
+    const observation = observed('issue-closed')
+    return { ...observation, issue: { ...observation.issue, open: true, eligible, intakeLabel: label }, githubWebhookSequence: sequence }
+  })
+  const runtime = new BehaviorChainRuntime(journal, operations)
+  await runtime.run()
+  expect(journal.read(chain.id)?.waiting).toBe('seed issue no longer matches intake settings')
+  for (const seconds of [30, 60, 120, 599]) {
+    vi.setSystemTime(NOW + seconds * 1000)
+    await new BehaviorChainRuntime(journal, operations).run()
+  }
+  expect(operations.observe).toHaveBeenCalledTimes(1)
+  vi.setSystemTime(NOW + 600_000)
+  await runtime.run()
+  expect(operations.observe).toHaveBeenCalledTimes(2)
+  sequence++
+  await runtime.run()
+  await runtime.run()
+  expect(operations.observe).toHaveBeenCalledTimes(3)
+  label = 'new-intake'
+  await runtime.run()
+  expect(operations.observe).toHaveBeenCalledTimes(4)
+  sequence++
+  eligible = true
+  await runtime.run()
+  expect(journal.read(chain.id)?.observation?.issue).toMatchObject({ open: true, eligible: true })
+  expect(operations.observe).toHaveBeenCalledTimes(5)
+  expect(forbidden).not.toHaveBeenCalled()
+})
+
+it('defers exhausted chain observations without blocking another account or hiding the original error', async () => {
+  const { journal, chain, operations } = setup(null)
+  const other = journal.append('aaa/repo#8', 'other', 0, { type: 'chain.admitted', repository: 'aaa/repo', issue: 8,
+    branch: 'poise/issue-8', author: 'another-author', reviewer: 'reviewer' })
+  operations.recoverReport = async () => 'waiting for a closure follow-up'
+  const reset = NOW + 60_000
+  let blockedUntil: number | null = null
+  operations.observationQuotaReset = candidate => candidate.author === chain.author ? blockedUntil : null
+  operations.observe = vi.fn(async candidate => {
+    if (candidate.id === chain.id && blockedUntil === null) {
+      blockedUntil = reset
+      throw new Error('GitHub GraphQL rate-limit: original evidence')
+    }
+    return observed('closed')
+  })
+  const runtime = new BehaviorChainRuntime(journal, operations)
+  await expect(runtime.run()).rejects.toThrow('original evidence')
+  expect(journal.read(other.id)?.observation).not.toBeNull()
+  expect(journal.read(chain.id)?.observation).toBeNull()
+  vi.setSystemTime(reset - 1)
+  await new BehaviorChainRuntime(journal, operations).run()
+  expect(operations.observe).toHaveBeenCalledTimes(2)
+  vi.setSystemTime(reset)
+  await runtime.run()
+  expect(journal.read(chain.id)?.observation).not.toBeNull()
+  expect(operations.observe).toHaveBeenCalledTimes(3)
+})
+
 it('keeps an unseen webhook pending when the live verification fails', async () => {
   const { journal, chain, operations } = setup(null)
   record(journal, chain, { type: 'chain.observed', observation: { ...observed('closed'), githubWebhookSequence: 4 } })
