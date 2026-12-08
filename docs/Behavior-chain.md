@@ -328,6 +328,13 @@ The conflict stays actionable after a retained changes-requested verdict while
 the queue entry persists. It clears when qualifying review evidence is retained
 without current change requests, or a fresh observation finds the queue entry gone.
 
+An unbound open seed proven ineligible for the current intake label skips
+repeat native reads until a signed seed-issue delivery, an intake setting change,
+or a ten-minute fallback. The last successful observation and its evidence remain
+unchanged while waiting. A primary GraphQL refusal from the combined seed read
+retains GitHub's reset for the seed author across workspace sweeps and restarts.
+Local receipt reconciliation and observations for other authors continue.
+
 Other successful quiescent observations schedule their next read at `checkedAt +
 min(24 hours, max(2 minutes, checkedAt - origin))`. Origin is the recorded actual
 merge time, otherwise the first native admission; a held chain with neither

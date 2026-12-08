@@ -23,7 +23,9 @@ export interface ChainRuntimeOperations {
   accounts(): { author: string, reviewer: string }
   discover(): Promise<ChainSeed[]>
   closedSeedHints?(after: ChainSeed | null): Promise<Array<ChainSeed & { updatedAt: number }>>
-  closedPullWebhookPending?(repository: string, pull: number, issue: number, after: number): boolean
+  closedPullWebhookPending?(repository: string, pull: number | null, issue: number, after: number): boolean
+  intakeLabel?(): string | null
+  observationQuotaReset?(chain: BehaviorChain): number | null
   heldClosedPullWebhookIds?(after: string): string[]
   ownsRepository(repository: string): boolean
   observe(chain: BehaviorChain, verifyConflict?: boolean): Promise<ChainObservation>
@@ -390,7 +392,7 @@ export class BehaviorChainRuntime {
   private reconciliationFirst = false
   private authenticationCursor = ''
   private closedSeedCursor: ChainSeed | null = null
-  private closedPullAttempts = new Map<string, number>()
+  private slowObservationAttempts = new Map<string, number>()
 
   constructor(readonly journal: BehaviorChainJournal, private readonly operations: ChainRuntimeOperations) {}
 
@@ -404,25 +406,29 @@ export class BehaviorChainRuntime {
     return current
   }
 
-  private observeClosedPullDue(chain: BehaviorChain, now: number): boolean {
+  private observeDue(chain: BehaviorChain, now: number): boolean {
     const prior = chain.observation as ChainObservation | null
-    const pull = prior?.pull
-    if (!pull || pull.state !== 'closed' || pull.merged !== false
-      || prior?.publication?.pull_number !== pull.number || prior.publication.state !== 'closed'
-      || prior.publication.merged !== false || !Number.isFinite(prior.checkedAt) || prior.checkedAt > now
-      || chain.mergeSha || chain.reviewPending) return true
-    // The local reconciliation above still reads the original receipt every
-    // pass. An uncertain native merge cannot be replayed and only needs fresh
-    // remote evidence when the verified closed target may have changed.
+    if (!prior || !Number.isFinite(prior.checkedAt) || prior.checkedAt > now || chain.mergeSha || chain.reviewPending) return true
+    const pull = prior.pull
+    const closedPull = !!pull && pull.state === 'closed' && pull.merged === false
+      && prior.publication?.pull_number === pull.number && prior.publication.state === 'closed'
+      && prior.publication.merged === false
+    const intakeLabel = this.operations.intakeLabel?.()
+    const ineligibleSeed = pull === null && prior.issue?.open === true && prior.issue.eligible === false
+      && !!intakeLabel && prior.issue.intakeLabel === intakeLabel
+      && Array.isArray(prior.existingPulls) && prior.existingPulls.length === 0
+      && prior.publication?.pull_number === null && prior.publication.head_sha === null && prior.publication.merged === false
+    if (!closedPull && !ineligibleSeed) return true
+    // Continue reconciling local evidence on every pass. Only the settled
+    // target's remote observation is paced.
     if (chain.invocations.some(invocation => invocation.state !== 'settled'
-      && !(invocation.state === 'uncertain' && invocation.behavior === 'merge-pr' && attributedNativeAction(invocation)
+      && !(closedPull && invocation.state === 'uncertain' && invocation.behavior === 'merge-pr' && attributedNativeAction(invocation)
         && !matchingNativeActionReceipt(chain, invocation)))) return true
-
-    const pending = this.operations.closedPullWebhookPending?.(chain.repository, pull.number, chain.issue, prior.githubWebhookSequence ?? 0)
+    const pending = this.operations.closedPullWebhookPending?.(chain.repository, pull?.number ?? null, chain.issue, prior.githubWebhookSequence ?? 0)
     if (!pending && now - prior.checkedAt < CLOSED_PULL_RECHECK_MS) return false
-    const lastAttempt = this.closedPullAttempts.get(chain.id)
+    const lastAttempt = this.slowObservationAttempts.get(chain.id)
     if (lastAttempt !== undefined && now - lastAttempt < (pending ? CLOSED_PULL_WEBHOOK_RETRY_MS : CLOSED_PULL_RECHECK_MS)) return false
-    this.closedPullAttempts.set(chain.id, now)
+    this.slowObservationAttempts.set(chain.id, now)
     return true
   }
 
@@ -455,7 +461,7 @@ export class BehaviorChainRuntime {
       if (!this.operations.ownsRepository(hint.repository) || hint.updatedAt > now) continue
       try {
         let chain = this.journal.deferredSeedClosure(chainIdentity(hint.repository, hint.number), hint.updatedAt, now)
-        if (!chain) continue
+        if (!chain || (this.operations.observationQuotaReset?.(chain) ?? 0) > now) continue
         // An authoritative reopen also consumes the hint.
         const observation = await this.operations.observe(chain)
         chain = this.append(chain, { type: 'chain.observed', observation })
@@ -666,8 +672,8 @@ export class BehaviorChainRuntime {
         if (!staleDatastoreFailure(intakeError)) console.error('[behavior-chain] intake failed; admitted chains continue', intakeError)
       }
       const began = Date.now()
-      for (const [id, at] of this.closedPullAttempts) {
-        if (began - at >= CLOSED_PULL_RECHECK_MS) this.closedPullAttempts.delete(id)
+      for (const [id, at] of this.slowObservationAttempts) {
+        if (began - at >= CLOSED_PULL_RECHECK_MS) this.slowObservationAttempts.delete(id)
       }
       let observationError: Error | null = null
       const retryLater = new Set<string>()
@@ -820,7 +826,8 @@ export class BehaviorChainRuntime {
                 } else continue
               }
               phase = 'observation'
-              if (!this.observeClosedPullDue(chain, Date.now())) continue
+              const now = Date.now()
+              if ((this.operations.observationQuotaReset?.(chain) ?? 0) > now || !this.observeDue(chain, now)) continue
               let observation: ChainObservation
               try { observation = await this.operations.observe(chain) }
               catch (error) {
@@ -851,7 +858,7 @@ export class BehaviorChainRuntime {
                 }
               }
               chain = this.append(chain, { type: 'chain.observed', observation })
-              this.closedPullAttempts.delete(chain.id)
+              this.slowObservationAttempts.delete(chain.id)
               if (!chain.mergeSha) chain = this.recordMerge(chain, observation, false)
               if (owned?.behavior === 'implement-issue' && call?.status === 'running' && retireEligible(call)
                 && !observation.issue.open && observation.publication.pull_number === null
@@ -1068,6 +1075,7 @@ export class BehaviorChainRuntime {
                   if (!this.operations.enabled() || !this.operations.permitted(chain, decision)) continue
                 }
                 if (decision.behavior === 'implement-issue') {
+                  if ((this.operations.observationQuotaReset?.(chain) ?? 0) > Date.now()) continue
                   const fresh = await this.operations.observe(chain)
                   chain = this.append(chain, { type: 'chain.observed', observation: fresh })
                   if (chain.testRecovery?.recheck && !chain.testRecovery.admission) {

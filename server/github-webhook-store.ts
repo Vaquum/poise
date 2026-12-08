@@ -89,7 +89,7 @@ const pendingPull = (repository: string, pull: string, issue: string, after: str
   OR EXISTS (SELECT 1 FROM github_webhook_seed_hints
     WHERE repository = ${repository} AND issue_number = ${issue} AND seq > ${after}))`
 
-export function closedPullWebhookPending(repository: string, pull: number, issue: number, after: number): boolean {
+export function closedPullWebhookPending(repository: string, pull: number | null, issue: number, after: number): boolean {
   return !!db.prepare(`SELECT 1 WHERE ${pendingPull('@repository', '@pull', '@issue', '@after')}`)
     .get({ repository, pull, issue, after })
 }
