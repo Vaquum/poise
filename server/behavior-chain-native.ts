@@ -21,9 +21,10 @@ import { DEFAULT_PR_REVIEW_CAP, reviewContinuationArgs, reviewRoundArgs, type He
 import { requestHeldReviewInput } from './held-review-probe'
 import { reviewClearanceOnly } from './review-clearance'
 import { diagnosticFailure } from './logging'
-import { countReviewRounds, getMeta, setMeta } from './db'
+import { countReviewRounds, getMeta } from './db'
 import { rateLimitRetryAtMs } from '../src/behavior-failure-cause'
 import { webhookEnvironment } from './github-webhook-env'
+import { githubQuotaCooldownUntil, rememberGithubQuotaCooldown } from './github-quota-cooldown'
 
 type Roster = Pick<ChainObservation, 'issueReviewers' | 'prReviewers' | 'implementer' | 'repairer' | 'approver' | 'reviewCap'>
 type Invoke = Extract<ChainDecision, { kind: 'invoke' }>
@@ -31,8 +32,6 @@ type Invoke = Extract<ChainDecision, { kind: 'invoke' }>
 // Leave the outer client room for startup, receipt commits and teardown too.
 const NATIVE_ACTION_TIMEOUT_MS = 120_000
 const heldProbeFailures = new Map<string, string>()
-const chainSeedQuotaKey = (author: string) => 'behavior_chain_seed_graphql_reset:' + author.toLowerCase()
-
 function rememberChainSeedQuota(author: string, error: unknown): never {
   const stderr = (error as { stderr?: unknown } | null)?.stderr
   const evidence = typeof stderr === 'string' ? stderr : error instanceof Error ? error.message : ''
@@ -41,8 +40,7 @@ function rememberChainSeedQuota(author: string, error: unknown): never {
   if (evidence.includes('GitHub GraphQL rate-limit:')) {
     const now = Date.now()
     const reset = rateLimitRetryAtMs(evidence, now)
-    const key = chainSeedQuotaKey(author)
-    if (reset !== null && reset > Math.max(now, Number(getMeta(key)) || 0)) setMeta(key, String(reset))
+    if (reset !== null && reset > now) rememberGithubQuotaCooldown(author, 'graphql', reset)
   }
   throw error
 }
@@ -205,7 +203,8 @@ export function nativeChainOperations(org: Organization, hooks: NativeChainHooks
       const settings = getBehaviorChainSettings()
       return settings.seedMode === 'label' ? settings.label : null
     },
-    observationQuotaReset: chain => Number(getMeta(chainSeedQuotaKey(chain.author))) || null,
+    observationQuotaReset: chain => Math.max(githubQuotaCooldownUntil(chain.author, 'graphql'),
+      Number(getMeta('behavior_chain_seed_graphql_reset:' + chain.author.toLowerCase())) || 0) || null,
     ownsRepository,
     available: hooks.available,
     availableSlots: hooks.availableSlots,

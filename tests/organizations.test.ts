@@ -933,9 +933,9 @@ describe('managed organization synchronization', () => {
 
 
 describe('GitHub quota recovery', () => {
-  function quotaError(reset: number) {
-    return Object.assign(new Error('GitHub primary API quota exhausted'), {
-      stderr: `GitHub rate limit exceeded\nGITHUB_RATE_LIMIT_RESET=${reset}`,
+  function quotaError(reset: number, detail = 'GitHub rate limit exceeded') {
+    return Object.assign(new Error(detail), {
+      stderr: `${detail}\nGITHUB_RATE_LIMIT_RESET=${reset}`,
     })
   }
 
@@ -943,6 +943,9 @@ describe('GitHub quota recovery', () => {
     const reset = Math.floor(Date.now() / 1000) + 3600
     let limited = true
     mocks.runFile.mockImplementation(async (command, args, options) => {
+      if (command === 'github-interface' && args[0] === '--repository-webhook') {
+        return { stdout: JSON.stringify({ repository_id: 7, hook_id: 11, deliveries: [] }), stderr: '' }
+      }
       if (command === 'github-datastore' && args[2] === 'init-org' && args[3] === 'acme') {
         if (limited) {
           writeIndex(args[1], 'acme', false)
@@ -962,6 +965,19 @@ describe('GitHub quota recovery', () => {
       status: 'initializing', retryAt: new Date(reset * 1000).toISOString(), error: expect.stringContaining('automatically'),
     })
     expect(existsSync(account.datastorePath!)).toBe(false)
+
+    const store = await import('../server/github-webhook-store')
+    const webhooks = await import('../server/github-webhooks')
+    const hook = store.prepareWebhook('acme/completed')
+    database!.db.prepare('UPDATE github_webhooks SET repository_id = 7, hook_id = 11 WHERE endpoint = ?').run(hook.endpoint)
+    const delivery = Buffer.from(JSON.stringify({ repository: { id: 7, full_name: 'acme/completed' }, issue: { number: 12 } }))
+    const signature = `sha256=${createHmac('sha256', hook.secret).update(delivery).digest('hex')}`
+    expect(store.receiveGithubWebhook(hook.endpoint, randomUUID(), 'issues', signature, delivery).fresh).toBe(true)
+    await webhooks.recoverGithubWebhooks('https://octocat.poise.example.test')
+    expect(webhooks.githubWebhookStatus()[0]).toMatchObject({ receiving: true, error: null })
+    expect(store.webhookSyncPending('acme')).toBe(true)
+    expect(mocks.runFile.mock.calls.filter(([command]) => command === 'github-interface')).toHaveLength(1)
+
     const callsAtLimit = mocks.runFile.mock.calls.length
     expect(organizations!.addOrganization('beta').stage).toBe('rate-limited')
     expect(organizations!.retryOrganization('acme').retryAt).toBe(new Date(reset * 1000).toISOString())
@@ -988,7 +1004,7 @@ describe('GitHub quota recovery', () => {
     expect(existsSync(`${account.datastorePath}.initializing`)).toBe(false)
   })
 
-  it('resumes an empty unidentified index after quota fails during first repository discovery', async () => {
+  it('resumes an empty unidentified index after a shared secondary cooldown during first repository discovery', async () => {
     const reset = Math.floor(Date.now() / 1000) + 3600
     let limited = true
     mocks.runFile.mockImplementation(async (command, args, options) => {
@@ -996,7 +1012,7 @@ describe('GitHub quota recovery', () => {
         if (limited) {
           const fixture = new Database(args[1])
           try { fixture.exec('CREATE TABLE sync_state(scope TEXT, key TEXT, value TEXT)') } finally { fixture.close() }
-          throw quotaError(reset)
+          throw quotaError(reset, 'You have exceeded a secondary rate limit')
         }
         expect(args).toContain('--resume')
         expect(existsSync(args[1])).toBe(true)
@@ -1005,6 +1021,8 @@ describe('GitHub quota recovery', () => {
     })
     const account = organizations!.addOrganization('acme')
     await vi.waitFor(() => expect(organizations!.getOrganizations()[0]!.stage).toBe('rate-limited'))
+    const { githubQuotaCooldownUntil } = await import('../server/github-quota-cooldown')
+    expect(githubQuotaCooldownUntil('octocat', 'core')).toBe(reset * 1000)
     expect(existsSync(account.datastorePath!)).toBe(false)
     limited = false
     vi.spyOn(Date, 'now').mockReturnValue(reset * 1000 + 1)
@@ -1076,7 +1094,7 @@ describe('GitHub quota recovery', () => {
     expect(organizations!.getOrganizations().map((org) => org.retryAt)).toEqual([
       new Date((reset + 600) * 1000).toISOString(), new Date((reset + 600) * 1000).toISOString(),
     ])
-    expect(database!.getMeta('github_rate_limit:octocat:reset_at')).toBe(String((reset + 600) * 1000))
+    expect(database!.getMeta('github_rate_limit:octocat:graphql:reset_at')).toBe(String((reset + 600) * 1000))
   })
 
   it('holds the next subprocess of an already-running account after another account exhausts quota', async () => {
@@ -1118,8 +1136,8 @@ describe('GitHub quota recovery', () => {
       return cli(command, args, options)
     })
     organizations!.addOrganization('acme')
-    await vi.waitFor(() => expect(database!.getMeta('github_rate_limit:octocat:reset_at')).toBe(String(reset * 1000)))
-    expect(database!.getMeta('github_rate_limit:other-user:reset_at')).toBeNull()
+    await vi.waitFor(() => expect(database!.getMeta('github_rate_limit:octocat:graphql:reset_at')).toBe(String(reset * 1000)))
+    expect(database!.getMeta('github_rate_limit:other-user:graphql:reset_at')).toBeNull()
     organizations!.addOrganization('beta')
     await ready('beta')
     expect(organizations!.getOrganizations().find((org) => org.login === 'beta')!.retryAt).toBeNull()

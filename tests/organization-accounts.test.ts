@@ -58,6 +58,8 @@ it('reads the user and its rate-limit cooldown once per listing, however many ac
   const reads = vi.mocked(database.getMeta)
   reads.mockClear()
   expect(organizations.getOrganizations()).toHaveLength(4)
-  // The user, its cooldown and the legacy account: three reads for four accounts.
-  expect(reads.mock.calls.map(([key]) => key).sort()).toEqual(['github_rate_limit:someone-else:reset_at', 'me', 'org'])
+  // One read per applicable key, rather than one per followed account.
+  expect(reads.mock.calls.map(([key]) => key).sort()).toEqual([
+    'github_rate_limit:someone-else:graphql:reset_at', 'github_rate_limit:someone-else:reset_at', 'me', 'org',
+  ])
 })

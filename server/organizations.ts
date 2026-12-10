@@ -12,6 +12,7 @@ import { releaseBackgroundPaused, trackReleaseBackground } from './release-backg
 import { conditionCorrelation } from './logging-context'
 import { datastoreSyncFailed, datastoreSyncRecovered } from './alerts/producers'
 import { acknowledgeWebhookSync, webhookSyncPending, webhookSyncSequence } from './github-webhook-store'
+import { githubQuotaCooldownUntil, rememberGithubQuotaCooldown } from './github-quota-cooldown'
 
 export interface Organization {
   login: string
@@ -102,14 +103,8 @@ export function normalizeOrganizationLogin(value: unknown): string {
   return login
 }
 
-function cooldownKey(me: string): string {
-  return `github_rate_limit:${me.toLowerCase()}:reset_at`
-}
-
 function cooldownUntil(me: string | undefined): number {
-  if (!me) return 0
-  const value = Number(getMeta(cooldownKey(me)))
-  return Number.isSafeInteger(value) && value > Date.now() && value <= 8.64e15 ? value : 0
+  return me ? githubQuotaCooldownUntil(me, 'graphql') : 0
 }
 
 function rateLimitMessage(me: string, resetAt: number): string {
@@ -135,13 +130,9 @@ function observeRateLimit(error: unknown, me: string): GitHubRateLimitError | nu
     .filter((reset) => Number.isSafeInteger(reset) && reset > 0 && reset <= 8.64e15)
   if (resets.length === 0) return null
   const resetAt = Math.max(...resets)
-  // The quota belongs to the authenticated identity. Concurrent account jobs
-  // and server processes can only extend its cooldown, never shorten it.
-  db.prepare(`
-    INSERT INTO meta(key, value) VALUES (?, ?)
-    ON CONFLICT(key) DO UPDATE SET value = excluded.value
-    WHERE CAST(meta.value AS INTEGER) < CAST(excluded.value AS INTEGER)
-  `).run(cooldownKey(me), String(resetAt))
+  // github-datastore emits this marker for exhaustion on its GraphQL client.
+  const secondary = /\bsecondary rate limit\b/i.test(details)
+  rememberGithubQuotaCooldown(me, secondary ? 'shared' : 'graphql', resetAt)
   return new GitHubRateLimitError(me, cooldownUntil(me) || resetAt)
 }
 
