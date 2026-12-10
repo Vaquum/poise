@@ -133,20 +133,38 @@ it('never blindly repeats an uncertain hook creation and keeps the secret out of
 })
 
 it('shares quota cooldown and preserves independent repositories when one recovery fails', async () => {
+  const { githubQuotaCooldownUntil, rememberGithubQuotaCooldown } = await import('../server/github-quota-cooldown')
   store.prepareWebhook('o/other')
   database.db.prepare('UPDATE github_webhooks SET repository_id = 7, hook_id = 11').run()
   mocks.runFile.mockImplementation(async (_command: string, args: string[]) => {
     if (args[1] === 'o/other') throw new Error('one repository is unavailable')
     return result(11)
   })
+  const graphReset = Date.now() + 30_000
+  rememberGithubQuotaCooldown('alice', 'graphql', graphReset)
   await runtime.recoverGithubWebhooks(origin)
   expect(store.webhookRegistration('o/r')?.reconciled_at).toBeGreaterThan(0)
   expect(store.webhookRegistration('o/other')?.error).toContain('unavailable')
+  expect(githubQuotaCooldownUntil('alice', 'graphql')).toBe(graphReset)
   mocks.runFile.mockRejectedValue(Object.assign(new Error('rate limited'), { stderr: "GitHub 429 rate-limit: {'retry-after': '120'}" }))
   await expect(runtime.configureGithubWebhook('o/r', true, origin)).rejects.toThrow('rate limited')
   const calls = mocks.runFile.mock.calls.length
   await expect(runtime.configureGithubWebhook('o/r', true, origin)).rejects.toThrow('cooling down')
   expect(mocks.runFile).toHaveBeenCalledTimes(calls)
+  expect(githubQuotaCooldownUntil('alice', 'graphql')).toBeGreaterThan(graphReset)
+})
+
+it('defers REST webhook recovery on core exhaustion without deferring GraphQL', async () => {
+  const reset = Math.ceil(Date.now() / 1000) + 3600
+  mocks.runFile.mockRejectedValue(Object.assign(new Error('REST quota exhausted'), {
+    stderr: `GitHub 403 rate-limit: {'x-ratelimit-resource': 'core', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '${reset}'}`,
+  }))
+  await expect(runtime.configureGithubWebhook('o/r', true, origin)).rejects.toThrow('REST quota exhausted')
+  await expect(runtime.configureGithubWebhook('o/r', true, origin)).rejects.toThrow('cooling down')
+  expect(mocks.runFile).toHaveBeenCalledTimes(1)
+  const { githubQuotaCooldownUntil } = await import('../server/github-quota-cooldown')
+  expect(githubQuotaCooldownUntil('alice', 'core')).toBe(reset * 1000)
+  expect(githubQuotaCooldownUntil('alice', 'graphql')).toBe(0)
 })
 
 it('does not turn a repository permission refusal into an account-wide quota outage', async () => {
@@ -154,7 +172,9 @@ it('does not turn a repository permission refusal into an account-wide quota out
     stderr: `GitHub 403 rate-limit: {'x-ratelimit-remaining': '4999', 'x-ratelimit-reset': '${Math.ceil(Date.now() / 1000) + 3600}'} body=Resource not accessible`,
   }))
   await expect(runtime.configureGithubWebhook('o/r', true, origin)).rejects.toThrow('permission denied')
-  expect(database.getMeta('github_rate_limit:alice:reset_at')).toBeNull()
+  const { githubQuotaCooldownUntil } = await import('../server/github-quota-cooldown')
+  expect(githubQuotaCooldownUntil('alice', 'core')).toBe(0)
+  expect(githubQuotaCooldownUntil('alice', 'graphql')).toBe(0)
 })
 
 it('can disable local delivery after the GitHub identity or followed organization is removed', async () => {

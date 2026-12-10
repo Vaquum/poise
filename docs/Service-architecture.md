@@ -320,8 +320,12 @@ A shared ten-minute recovery pass inspects at most 100 delivery metadata records
 per registered repository and requests at most five missing deliveries per pass,
 prioritizing those never attempted. Durable delivery IDs make redelivery safe
 after a lost acknowledgment. Truncated history and missing hooks stay visible;
-recovery does not fabricate coverage. Registration/recovery share the configured
-account's persisted quota cooldown and honor Retry-After/reset headers.
+recovery does not fabricate coverage. Webhook registration and recovery use the
+configured account's REST core cooldown. Mirror indexing and chain seed reads
+share that account's GraphQL cooldown. Primary exhaustion pauses its own
+resource until reset while signed deliveries can still be accepted locally.
+Secondary or unclassified throttles honor Retry-After and share a cooldown
+across resources. Untyped cooldowns recorded by an older release expire normally.
 
 ## Gateway → workspace identity
 

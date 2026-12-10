@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { GITHUB_WEBHOOK_PREFIX } from '../gateway/src/github-webhook-contract'
-import { db, getMeta, setMeta } from './db'
+import { db, getMeta } from './db'
 import { requireConfiguredRepository } from './gh'
 import { diagnosticFailure } from './logging'
 import { behaviorErrorMessage } from './behavior-diagnostics'
@@ -10,7 +10,9 @@ import { withProcessLock } from './process-lock'
 import { runFile } from './process'
 import { releaseBackgroundPaused, trackReleaseBackground } from './release-background'
 import { prepareWebhook, pruneWebhookDeliveries, webhookRegistration, webhookRegistrations, type GithubWebhook } from './github-webhook-store'
+import { githubQuotaCooldownUntil, rememberGithubQuotaCooldown } from './github-quota-cooldown'
 import { HttpError } from './http'
+import { rateLimitRetryAtMs } from '../src/behavior-failure-cause'
 
 const RECOVERY_MS = 10 * 60_000
 interface Delivery { id: number, guid: string, delivered_at: string, status_code: number | null, redelivery: boolean }
@@ -19,12 +21,10 @@ let timer: ReturnType<typeof setInterval> | undefined
 let recovery: Promise<void> | undefined
 let controller: AbortController | undefined
 
-function cooldownKey(account: string): string { return `github_rate_limit:${account.toLowerCase()}:reset_at` }
-
 async function call(registration: GithubWebhook, origin: string, account: string, mode: string,
   extra: string[] = [], signal?: AbortSignal): Promise<RegistrationResult> {
-  const until = Number(getMeta(cooldownKey(account)))
-  if (until > Date.now()) throw new HttpError(429, `GitHub quota is cooling down until ${new Date(until).toISOString()}`)
+  const until = githubQuotaCooldownUntil(account, 'core')
+  if (until) throw new HttpError(429, `GitHub quota is cooling down until ${new Date(until).toISOString()}`)
   try {
     const result = await runFile('github-interface', ['--repository-webhook', registration.repository,
       '--mode', mode, '--url', `${origin}${GITHUB_WEBHOOK_PREFIX}${registration.endpoint}`, '--token-user', account,
@@ -38,12 +38,13 @@ async function call(registration: GithubWebhook, origin: string, account: string
     return value
   } catch (error) {
     const details = String((error as { stderr?: unknown }).stderr ?? '')
-    const remaining = details.match(/['"]x-ratelimit-remaining['"]:\s*['"](\d+)/)?.[1]
-    if (/GitHub 429\b/.test(details) || remaining === '0' || /['"]retry-after['"]:|secondary rate limit/i.test(details)) {
-      const reset = remaining === '0' ? Number(details.match(/['"]x-ratelimit-reset['"]:\s*['"](\d+)/)?.[1]) * 1000 : 0
-      const retry = Number(details.match(/['"]retry-after['"]:\s*['"](\d+)/)?.[1]) * 1000
-      const next = Math.max(Date.now() + (retry || 60_000), reset || 0, Number(getMeta(cooldownKey(account))) || 0)
-      setMeta(cooldownKey(account), String(next))
+    const exhausted = /['"]x-ratelimit-remaining['"]:\s*['"]0['"]/.test(details)
+    const secondary = /['"]retry-after['"]:|secondary rate limit/i.test(details)
+    if (exhausted || secondary || /GitHub 429\b/.test(details)) {
+      const core = exhausted && !secondary && /['"]x-ratelimit-resource['"]:\s*['"]core['"]/.test(details)
+      const now = Date.now()
+      const retryAt = rateLimitRetryAtMs(details, now)
+      rememberGithubQuotaCooldown(account, core ? 'core' : 'shared', retryAt !== null && retryAt > now ? retryAt : now + 60_000)
     }
     throw error
   }
