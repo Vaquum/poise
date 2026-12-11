@@ -11,7 +11,7 @@ from collections import Counter
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
 if TYPE_CHECKING:
@@ -45,6 +45,7 @@ class GitHubRateLimitError(GitHubApiError):
 
 
 ENUMERATION_DRIFT_MAX_ATTEMPTS = 3
+PULL_SYNC_OVERLAP = timedelta(minutes=5)
 
 
 class GitHubEnumerationDriftError(GitHubApiError):
@@ -780,13 +781,15 @@ class GitHubOrgReader:
         for start in range(0, len(full_names), 20):
             names = full_names[start:start + 20]
             completed = _retry_enumeration_on_drift(
-                lambda: self._list_changed_item_chunk(names, since, include_issues=include_issues)
+                lambda: self._list_changed_item_chunk(
+                    names, since, include_issues=include_issues, stored_pr_updated_at=stored_pr_updated_at,
+                )
             )
             for full_name, source in completed.items():
                 if isinstance(source, PartialItemInventory):
                     result[full_name] = source
                     continue
-                issues, pulls = source
+                issues, pulls, pulls_complete = source
                 inventory = self._merge_item_nodes(full_name, issues, pulls)
                 if isinstance(inventory, PartialItemInventory):
                     result[full_name] = inventory
@@ -794,7 +797,7 @@ class GitHubOrgReader:
                 stored = stored_pr_updated_at.get(full_name, {})
                 missing_ids: set[int] = set()
                 try:
-                    pulls = self._changed_pull_nodes(full_name, pulls, stored)
+                    pulls = self._changed_pull_nodes(full_name, pulls, stored, complete=pulls_complete)
                 except GitHubStoredPullsMissingError as error:
                     # Confirm absence with a fresh, complete repository enumeration.
                     repeated = _retry_enumeration_on_drift(
@@ -804,7 +807,7 @@ class GitHubOrgReader:
                     if isinstance(source, PartialItemInventory):
                         result[full_name] = source
                         continue
-                    issues, pulls = source
+                    issues, pulls, _ = source
                     inventory = self._merge_item_nodes(full_name, issues, pulls)
                     if isinstance(inventory, PartialItemInventory):
                         result[full_name] = inventory
@@ -823,7 +826,9 @@ class GitHubOrgReader:
         since: str,
         *,
         include_issues: bool,
-    ) -> dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]] | PartialItemInventory]:
+        stored_pr_updated_at: dict[str, dict[int, str]] | None = None,
+    ) -> dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]], bool] | PartialItemInventory]:
+        pull_order = "UPDATED_AT, direction: DESC" if stored_pr_updated_at is not None else "CREATED_AT, direction: ASC"
         declarations = ["$since: DateTime!"] if include_issues else []
         fields: list[str] = []
         variables: dict[str, Any] = {"since": since} if include_issues else {}
@@ -842,7 +847,7 @@ class GitHubOrgReader:
               repo_{index}: repository(owner: $owner{index}, name: $name{index}) {{
                 nameWithOwner
                 {issue_selection}
-                pullRequests(first: 100, states: [OPEN, CLOSED, MERGED], orderBy: {{field: CREATED_AT, direction: ASC}}) {{
+                pullRequests(first: 100, states: [OPEN, CLOSED, MERGED], orderBy: {{field: {pull_order}}}) {{
                   totalCount
                   pageInfo {{ hasNextPage endCursor }}
                   nodes {{ {PULL_STUB_FIELDS} }}
@@ -862,7 +867,10 @@ class GitHubOrgReader:
                 repositories[full_name] = repo
         if not repositories:
             raise GitHubApiError(next(iter(unreadable.values())).problems[0])
-        complete = self._complete_changed_repository_batch(list(repositories), since, repositories, include_issues=include_issues)
+        complete = self._complete_changed_repository_batch(
+            list(repositories), since, repositories, include_issues=include_issues,
+            pull_order=pull_order, stored_pr_updated_at=stored_pr_updated_at,
+        )
         return {**complete, **unreadable}
 
     def _complete_changed_repository_batch(
@@ -871,14 +879,38 @@ class GitHubOrgReader:
         since: str,
         repositories: dict[str, dict[str, Any]],
         *,
-        include_issues: bool = True,
-    ) -> dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]]:
+        include_issues: bool,
+        pull_order: str,
+        stored_pr_updated_at: dict[str, dict[int, str]] | None,
+    ) -> dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]], bool]]:
         nodes = {}
         totals = {}
         cursors = {}
         seen_cursors = {}
+        shortened_pulls: set[str] = set()
         since_at = parse_graphql_datetime(since, "repository batch watermark")
+        pull_cutoff = since_at - PULL_SYNC_OVERLAP
         connections = ("issues", "pullRequests") if include_issues else ("pullRequests",)
+
+        def advance_cursor(identity: tuple[str, str], conn: dict[str, Any]) -> None:
+            page = conn["pageInfo"]
+            if not page["hasNextPage"]:
+                cursors.pop(identity, None)
+                return
+            full_name, key = identity
+            owner, name = split_full_name(full_name)
+            cursor = required_next_cursor(page, cursors.get(identity), owner, name, key)
+            if cursor in seen_cursors[identity]:
+                raise GitHubApiError(f"{full_name} {key} returned a cyclic page cursor")
+            if key == "pullRequests" and stored_pr_updated_at is not None and _pull_window_covered(
+                nodes[identity], stored_pr_updated_at.get(full_name, {}), totals[identity], pull_cutoff,
+            ):
+                shortened_pulls.add(full_name)
+                cursors.pop(identity, None)
+                return
+            cursors[identity] = cursor
+            seen_cursors[identity].add(cursor)
+
         for full_name in full_names:
             owner, name = split_full_name(full_name)
             for key in connections:
@@ -887,10 +919,7 @@ class GitHubOrgReader:
                 nodes[identity] = list(conn["nodes"])
                 totals[identity] = required_total_count(conn, owner, name, key)
                 seen_cursors[identity] = set()
-                if conn["pageInfo"]["hasNextPage"]:
-                    cursor = required_next_cursor(conn["pageInfo"], None, owner, name, key)
-                    cursors[identity] = cursor
-                    seen_cursors[identity].add(cursor)
+                advance_cursor(identity, conn)
 
         # Each selection follows a cursor GitHub already returned. Independent
         # connections share a request, while each connection's page order stays intact.
@@ -908,10 +937,11 @@ class GitHubOrgReader:
                     states = "OPEN, CLOSED" if key == "issues" else "OPEN, CLOSED, MERGED"
                     filter_by = ", filterBy: {since: $since}" if key == "issues" else ""
                     fields = ISSUE_STUB_FIELDS if key == "issues" else PULL_STUB_FIELDS
+                    order = "CREATED_AT, direction: ASC" if key == "issues" else pull_order
                     selections.append(f"""
                       page_{index}: repository(owner: $owner{index}, name: $name{index}) {{
                         nameWithOwner
-                        {key}(first: 100, after: $cursor{index}, states: [{states}]{filter_by}, orderBy: {{field: CREATED_AT, direction: ASC}}) {{
+                        {key}(first: 100, after: $cursor{index}, states: [{states}]{filter_by}, orderBy: {{field: {order}}}) {{
                           totalCount
                           pageInfo {{ hasNextPage endCursor }}
                           nodes {{ {fields} }}
@@ -935,23 +965,19 @@ class GitHubOrgReader:
                     for node in conn["nodes"]:
                         if key == "pullRequests" or _changed_issue_node(node, since_at):
                             nodes[identity].append(node)
-                    if conn["pageInfo"]["hasNextPage"]:
-                        cursor = required_next_cursor(conn["pageInfo"], cursors[identity], owner, name, key)
-                        if cursor in seen_cursors[identity]:
-                            raise GitHubApiError(f"{full_name} {key} returned a cyclic page cursor")
-                        seen_cursors[identity].add(cursor)
-                        cursors[identity] = cursor
-                    else:
-                        del cursors[identity]
+                    advance_cursor(identity, conn)
 
         completed = {}
         for full_name in full_names:
             for key in connections:
                 label = "issue" if key == "issues" else "pull request"
                 identity = (full_name, key)
-                if len(nodes[identity]) != totals[identity]:
+                if (key == "issues" or full_name not in shortened_pulls) and len(nodes[identity]) != totals[identity]:
                     raise GitHubEnumerationDriftError(f"{label} enumeration count mismatch for {full_name}: expected {totals[identity]}, received {len(nodes[identity])}")
-            completed[full_name] = (nodes[(full_name, "issues")] if include_issues else [], nodes[(full_name, "pullRequests")])
+            completed[full_name] = (
+                nodes[(full_name, "issues")] if include_issues else [], nodes[(full_name, "pullRequests")],
+                full_name not in shortened_pulls,
+            )
         return completed
 
     def _list_changed_issue_and_pull_nodes(
@@ -1036,6 +1062,8 @@ class GitHubOrgReader:
         full_name: str,
         pulls: list[dict[str, Any]],
         stored_pr_updated_at: dict[int, str],
+        *,
+        complete: bool = True,
     ) -> list[dict[str, Any]]:
         current: dict[int, dict[str, Any]] = {}
         changed: list[dict[str, Any]] = []
@@ -1061,9 +1089,10 @@ class GitHubOrgReader:
             if updated_at != stored_at:
                 changed.append(node)
 
-        missing_ids = set(stored_pr_updated_at) - current.keys()
-        if missing_ids:
-            raise GitHubStoredPullsMissingError(full_name, missing_ids)
+        if complete:
+            missing_ids = set(stored_pr_updated_at) - current.keys()
+            if missing_ids:
+                raise GitHubStoredPullsMissingError(full_name, missing_ids)
         return changed
 
     def _merge_item_nodes(
@@ -1721,6 +1750,24 @@ def _changed_issue_node(node: Any, since: datetime) -> bool:
         # Keep its place until item validation, which records the reason and
         # makes repository completeness unavailable for removal decisions.
         return True
+
+
+def _pull_window_covered(
+    nodes: list[dict[str, Any]], stored: dict[int, str], total: int, cutoff: datetime,
+) -> bool:
+    if not nodes or len(nodes) >= total or not len(stored) <= total <= len(stored) + len(nodes):
+        return False
+    try:
+        if parse_graphql_datetime(nodes[-1].get("updatedAt"), "pull request stub") >= cutoff:
+            return False
+        times = [parse_graphql_datetime(node.get("updatedAt"), "pull request stub") for node in nodes]
+        ids = {int(required_id(node, "pr")) for node in nodes}
+    except (AttributeError, GitHubApiError, TypeError, ValueError):
+        # Walk the full inventory so ordinary item validation can report the bad row.
+        return False
+    expected_total = len(stored) + sum(pull_id not in stored for pull_id in ids)
+    return (len(ids) == len(nodes) and expected_total == total
+            and all(earlier >= later for earlier, later in zip(times, times[1:])))
 
 
 def parse_graphql_datetime(value: Any, label: str) -> datetime:

@@ -619,6 +619,84 @@ class GitHubRepositoryBatchTest(unittest.TestCase):
                 ["owner/repo"], WATERMARK, {}, include_issues=False,
             )
 
+    def test_batch_stops_at_covered_pr_history_without_pruning_unread_rows(self) -> None:
+        first, second = "owner/first", "owner/second"
+        old = "2026-08-29T11:54:59Z"
+        client = ScriptedClient([
+            {"repo_0": self.batch_result(first, [issue_stub(7, WATERMARK)],
+                                          [pull_stub(5, WATERMARK), pull_stub(1, old)],
+                                          issue_has_next=True, issue_cursor="issue-next", issue_total_count=2,
+                                          pull_has_next=True, pull_cursor="old-prs", pull_total_count=4),
+             "repo_1": self.batch_result(second, [], [pull_stub(6, old)],
+                                          pull_has_next=True, pull_cursor="other-old-prs", pull_total_count=2)},
+            {"page_0": self.batch_page(first, "issues", [issue_stub(8, WATERMARK)], False, None, 2)},
+        ])
+
+        result = GitHubOrgReader(client).list_repos_changed_items(
+            [first, second], WATERMARK, {first: {101: old, 102: old, 103: old}, second: {106: old, 109: old}},
+        )
+
+        self.assertEqual([row["number"] for row in result[first]], [5, 7, 8])
+        self.assertEqual(result[second], [])
+        self.assertIn("field: UPDATED_AT, direction: DESC", client.calls[0][0])
+        self.assertNotIn("pullRequests(", client.calls[1][0])
+        client.assert_exhausted()
+
+    def test_batch_reads_every_pr_tied_at_the_overlap_boundary(self) -> None:
+        name = "owner/repo"
+        boundary, old = "2026-08-29T11:55:00Z", "2026-08-29T11:54:59Z"
+        client = ScriptedClient([
+            {"repo_0": self.batch_result(name, [], [pull_stub(1, boundary)],
+                                          pull_has_next=True, pull_cursor="tie", pull_total_count=4)},
+            {"page_0": self.batch_page(name, "pullRequests", [pull_stub(2, boundary), pull_stub(3, old)],
+                                        True, "history", 4)},
+        ])
+
+        result = GitHubOrgReader(client).list_repos_changed_items(
+            [name], WATERMARK, {name: {101: old, 102: old, 103: old, 104: old}},
+        )
+
+        self.assertEqual([row["number"] for row in result[name]], [1, 2])
+        self.assertIn("field: UPDATED_AT, direction: DESC", client.calls[1][0])
+        self.assertEqual(client.calls[1][1]["cursor0"], "tie")
+        client.assert_exhausted()
+
+    def test_batch_continues_unexplained_pr_count_and_confirms_absence(self) -> None:
+        name = "owner/repo"
+        old = "2026-08-29T11:54:59Z"
+        client = ScriptedClient([
+            {"repo_0": self.batch_result(name, [], [pull_stub(1, old)],
+                                          pull_has_next=True, pull_cursor="old", pull_total_count=2)},
+            {"page_0": self.batch_page(name, "pullRequests", [pull_stub(2, old)], False, None, 2)},
+            {"repo_0": self.batch_result(name, [], [pull_stub(1, old), pull_stub(2, old)])},
+        ])
+
+        result = GitHubOrgReader(client).list_repos_changed_items(
+            [name], WATERMARK, {name: {101: old, 102: WATERMARK, 103: old}},
+        )
+
+        self.assertEqual(result[name], PullReconciliation(
+            [{"id": 102, "number": 2, "updated_at": old, "item_kind": "pr"}], {103},
+        ))
+        self.assertIn("field: CREATED_AT, direction: ASC", client.calls[2][0])
+        client.assert_exhausted()
+
+    def test_batch_does_not_stop_on_a_pr_page_out_of_update_order(self) -> None:
+        name = "owner/repo"
+        old = "2026-08-29T11:54:59Z"
+        client = ScriptedClient([
+            {"repo_0": self.batch_result(name, [], [pull_stub(1, old), pull_stub(2, WATERMARK), pull_stub(3, old)],
+                                          pull_has_next=True, pull_cursor="old", pull_total_count=4)},
+            {"page_0": self.batch_page(name, "pullRequests", [pull_stub(4, WATERMARK)], False, None, 4)},
+        ])
+
+        result = GitHubOrgReader(client).list_repos_changed_items(
+            [name], WATERMARK, {name: {101: old, 102: old, 103: old, 104: old}},
+        )
+
+        self.assertEqual([row["number"] for row in result[name]], [2, 4])
+        client.assert_exhausted()
+
     def test_changed_batch_restarts_after_mid_page_pr_creation(self) -> None:
         name = "Vaquum/design-system"
         before = [pull_stub(number, WATERMARK) for number in range(1, 110)]
