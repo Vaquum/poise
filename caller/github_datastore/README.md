@@ -133,14 +133,19 @@ a full read of the affected repository before using absence to remove records.
 
 Incremental sync batches the first issue/PR probe for up to 20 repositories per
 GraphQL request. Subsequent pages share requests across up to 20 independent
-issue/PR connections, using each connection's own returned cursor. Every page
-and complete association graph is still read. When upstream changes while a
-connection is paged, the reader discards the partial pass and restarts that
-enumeration from its first page with the original watermark, up to three
-attempts; persistent drift still fails the sync without advancing freshness.
-Invalid identities and cursors still reject the sync. If a complete
-incremental enumeration omits a cached PR, sync enumerates that repository
-again. It removes only PRs absent from both complete reads. An incomplete
+issue/PR connections, using each connection's own returned cursor. The PR scan
+reads newest updates first. It stops after a page strictly older than five
+minutes before the last successful sync when stored and observed PR identities
+account for GitHub's total. Otherwise it continues the inventory. Changed items
+still receive a complete association graph. Full reconciliation reads the
+entire inventory and catches historical timestamp corrections outside the
+overlap.
+
+When upstream changes a connection's count during pagination, the reader
+restarts that enumeration from its first page with the original watermark, up
+to three attempts. Persistent drift fails the sync without advancing freshness.
+Only a complete enumeration can identify a missing cached PR. Sync confirms
+the absence with a second full enumeration before removing it. An incomplete
 confirmation or a newly missing PR fails the sync without advancing freshness.
 Normal initialization and sync add a partial index for stored issues missing
 a label array. Those issues still trigger a full repository refresh when
