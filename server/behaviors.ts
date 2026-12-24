@@ -3582,7 +3582,11 @@ async function prepareReviewTarget(
       }
       // Recovery probe only: release a dead no-action launch so the claim
       // phase can reclaim this target. Its own writes are claim-guarded.
-      await releaseFailedBehaviorIfNoAction('review-new-prs', pr.repo, pr.number, target, { slot, updatedAt: pr.updated_at })
+      await releaseFailedBehaviorIfNoAction('review-new-prs', pr, target, { slot })
+      // A launch that is still held cannot be claimed: preparing it further only
+      // spends GitHub reads. The claim phase keeps a budget stop's dead letter.
+      const held = getFailedBehaviorLaunch('review-new-prs', target)
+      if (held && held.launchError !== REVIEW_BUDGET_STOPPED) return null
       const m = pr.url.match(/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/)
       if (!m) throw new Error('not a github PR url: ' + pr.url)
       const [, owner, repo, num] = m
@@ -4584,7 +4588,7 @@ function isHeldReviewBudget(call: LogEntry): boolean {
 }
 
 async function heldReviewInput(call: LogEntry, repo: string, number: number, actor: string, source: string, head: string,
-  reuse?: { revision: string, maxAgeMs: number }): Promise<'changed' | 'unchanged' | 'pending' | 'unavailable'> {
+  revision: string): Promise<'changed' | 'unchanged' | 'pending' | 'unavailable'> {
   const link = call.artifact?.review_resume as Record<string, unknown> | undefined
   if (typeof link?.root_call !== 'string' || typeof link.basis !== 'string' || typeof link.slot !== 'string'
     || !Number.isSafeInteger(link.generation) || !call.model || call.behavior !== 'pr_review' && call.behavior !== 'pr_approve') return 'unavailable'
@@ -4595,7 +4599,7 @@ async function heldReviewInput(call: LogEntry, repo: string, number: number, act
       note: noteArgs(call.behavior === 'pr_review' ? 'review-new-prs' : 'approve-prs')[1] ?? '', scope: '',
       cap: getReviewCap() ?? DEFAULT_PR_REVIEW_CAP,
       round: Math.min(countReviewRounds(repo, number, call.behavior === 'pr_review' ? head : undefined) + 1,
-        getReviewCap() ?? DEFAULT_PR_REVIEW_CAP) }, () => { checkSlotRetryPending = true; onCheckSlotReleased() }, reuse)
+        getReviewCap() ?? DEFAULT_PR_REVIEW_CAP) }, () => { checkSlotRetryPending = true; onCheckSlotReleased() }, revision)
     if (result.status === 'pending') return 'pending'
     if (result.status === 'error') throw result.error
     heldReviewProbeFailures.delete(call.id)
@@ -4965,10 +4969,9 @@ async function recoverLegacyApprovalCheckpoint(claim: BehaviorLaunchClaim, call:
 
 async function releaseFailedBehaviorIfNoAction(
   behavior: 'review-new-prs' | 'approve-prs',
-  repo: string,
-  number: number,
+  { repo, number, updated_at: revision }: DatastorePr,
   target: string,
-  headProbe?: { slot: ReviewerSlot, updatedAt: string },
+  headProbe?: { slot: ReviewerSlot },
 ): Promise<boolean> {
   const launchBehavior = upstreamBehavior(behavior)
   const source = `poise:${behavior}`
@@ -5102,8 +5105,7 @@ async function releaseFailedBehaviorIfNoAction(
   const stopped = headProbe && configuredModel && nativeReviewContinuationSupported() && !isHeldReviewBudget(call)
     ? stoppedReviewCall(retry.calls.filter((row) => row.model === configuredModel), legacyReviewSlotId(headProbe.slot, target)) : null
   if (headProbe && stopped && resourceReleaseProven({ ...stopped, completedAt: Date.parse(stopped.completed_at ?? '') }, true)) {
-    const input = await heldReviewInput(stopped, repo, number, failed.launchActor, failed.launchSource, failed.launchExpectedHead,
-      { revision: headProbe.updatedAt, maxAgeMs: BEHAVIOR_RETRY_MAX_MS })
+    const input = await heldReviewInput(stopped, repo, number, failed.launchActor, failed.launchSource, failed.launchExpectedHead, revision)
     if (input === 'unchanged'
       || input !== 'changed' && (observedHead ?? await currentHead()) === failed.launchExpectedHead) return false
   }
@@ -5115,7 +5117,7 @@ async function releaseFailedBehaviorIfNoAction(
       if (await currentHead() !== failed.launchExpectedHead) {
         return releaseFailedBehaviorLaunch(behavior, target, failed.launchCallId, failed.launchExpectedHead)
       }
-      if (await heldReviewInput(call, repo, number, failed.launchActor, failed.launchSource, failed.launchExpectedHead) !== 'changed') {
+      if (await heldReviewInput(call, repo, number, failed.launchActor, failed.launchSource, failed.launchExpectedHead, revision) !== 'changed') {
         return false
       }
     }
@@ -5416,7 +5418,7 @@ async function dismissedApprovalHeld(pr: DatastorePr, head: string, model: strin
       || Date.parse(agentCallStartedAt(call)) < Date.parse(claim.launchRequestedAt)) return true
     if (isHeldReviewBudget(call) && call.model === model && reviewContinuationNoWrite(call)
       && resourceReleaseProven({ ...call, completedAt: Date.parse(call.completed_at ?? '') }, true)) {
-      if (await heldReviewInput(call, pr.repo, pr.number, claim.launchActor, claim.launchSource, head) !== 'changed') return true
+      if (await heldReviewInput(call, pr.repo, pr.number, claim.launchActor, claim.launchSource, head, pr.updated_at) !== 'changed') return true
       continue
     }
     if ((!budgetExhaustedProvenNoAction(call)
@@ -6059,7 +6061,7 @@ async function tickApprovePrs(targets?: ReadonlySet<string>): Promise<void> {
               claimId = operationId
             } else {
               const recovered = await releaseFailedBehaviorIfNoAction(
-                'approve-prs', pr.repo, pr.number, seenTarget,
+                'approve-prs', pr, seenTarget,
               )
               if (!recovered) return
               claimId = claimSeenOwnedAs('approve-prs', seenTarget, operationId)

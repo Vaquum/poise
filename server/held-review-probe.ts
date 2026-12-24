@@ -40,7 +40,11 @@ type HeldProbeResult = { status: 'pending' } | { status: 'ready', proof: HeldRev
 type HeldProbeEntry = { key: string, target: HeldProbeTarget, config: HeldProbeConfig, wake: () => void,
   result: HeldProbeResult, completedAt: number | null }
 const HELD_PROBE_CONCURRENCY = 3
-const HELD_PROBE_CACHE_MS = 10_000
+// One probe reads a whole review packet: 11 GraphQL and 6 REST requests. Its
+// answer stands until the pull request changes. An edited linked issue doesn't
+// show there, so it is asked again after an hour, and a failed read sooner.
+const HELD_PROBE_ANSWER_MS = 60 * 60_000
+const HELD_PROBE_RETRY_MS = 5 * 60_000
 const HELD_PROBE_CAPACITY = 256
 const heldProbes = new Map<string, HeldProbeEntry>()
 const heldProbeQueue: HeldProbeEntry[] = []
@@ -63,13 +67,13 @@ function pumpHeldProbes(): void {
 }
 
 /** Do not block a scheduler sweep on a GitHub packet read. An answer serves
- * for `maxAgeMs`, or until the caller sees another `revision` of the target. */
-export function requestHeldReviewInput(target: HeldProbeTarget, config: HeldProbeConfig, wake: () => void,
-  { revision, maxAgeMs = HELD_PROBE_CACHE_MS }: { revision?: string, maxAgeMs?: number } = {}): HeldProbeResult {
+ * until the caller sees another `revision` of the pull request. */
+export function requestHeldReviewInput(target: HeldProbeTarget, config: HeldProbeConfig, wake: () => void, revision: string): HeldProbeResult {
   const hash = (value: string) => createHash('sha256').update(value).digest('hex')
-  const key = JSON.stringify([target, config ? { ...config, note: hash(config.note), scope: hash(config.scope) } : null, revision ?? null])
+  const key = JSON.stringify([target, config ? { ...config, note: hash(config.note), scope: hash(config.scope) } : null, revision])
   const prior = heldProbes.get(key)
-  if (prior && (prior.completedAt === null || Date.now() >= prior.completedAt && Date.now() - prior.completedAt < maxAgeMs)) {
+  const standsMs = prior?.result.status === 'error' ? HELD_PROBE_RETRY_MS : HELD_PROBE_ANSWER_MS
+  if (prior && (prior.completedAt === null || Date.now() >= prior.completedAt && Date.now() - prior.completedAt < standsMs)) {
     prior.wake = wake
     return prior.result
   }

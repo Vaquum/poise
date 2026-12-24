@@ -71,6 +71,8 @@ describe('verified replacement of a stale continuation', () => {
       vi.setSystemTime(new Date(times.resumeEnded))
       const previous = mocks.runFile.getMockImplementation()!
       let changed = false
+      const calls = (command: string, flag: string) => mocks.runFile.mock.calls
+        .filter(([name, args]) => name === command && (args as string[])[0] === flag).length
       mocks.runFile.mockImplementation(async (command: string, args: string[], options?: { cwd?: string }) => {
         if (command === 'agent-interface' && args[0] === '--probe-held-review') return { stdout: JSON.stringify({
           root: link.root_call, last_call: held.id, generation: 8, basis: link.basis, actor: resumed.launchActor,
@@ -83,11 +85,27 @@ describe('verified replacement of a stale continuation', () => {
       await behaviors.runEnabledBehaviorsOnce()
       await behaviors.runEnabledBehaviorsOnce()
       expect(mocks.spawnDetached).toHaveBeenCalledTimes(2)
+      // The answer stands while the pull request is unchanged. A first review
+      // reads only its head meanwhile: a held launch is not prepared again.
+      const heads = calls('github-interface', '--head-sha')
+      const requests = calls('github-interface', '--requested-changes-addressed')
+      for (let minute = 0; minute < 30; minute += 10) {
+        vi.setSystemTime(Date.now() + 10 * 60_000)
+        await resetLogCache()
+        await behaviors.runEnabledBehaviorsOnce()
+      }
+      expect(calls('agent-interface', '--probe-held-review')).toBe(1)
+      if (behavior === 'review-new-prs') {
+        expect(calls('github-interface', '--head-sha') - heads).toBe(3)
+        expect(calls('github-interface', '--requested-changes-addressed')).toBe(requests)
+      }
+      expect(mocks.spawnDetached).toHaveBeenCalledTimes(2)
       changed = true
-      vi.setSystemTime(Date.now() + 10_001)
+      fixture.listedPrs = [{ ...pr, updated_at: '2026-11-20T11:30:00Z' }]
       await resetLogCache()
       await behaviors.runEnabledBehaviorsOnce()
       await behaviors.runEnabledBehaviorsOnce()
+      expect(calls('agent-interface', '--probe-held-review')).toBe(2)
       expect(mocks.spawnDetached).toHaveBeenCalledTimes(3)
       expect(mocks.spawnDetached.mock.lastCall![1]).toContain(behavior === 'review-new-prs' ? '--pr-review' : '--pr-approve')
     } finally { vi.unstubAllEnvs() }

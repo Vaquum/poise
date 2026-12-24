@@ -74,7 +74,8 @@ export async function observeHeldReviewInputs(chain: BehaviorChain, pull: NonNul
         last_call: invocation.callId, actor: invocation.actor, slot: invocation.slot, model: invocation.model,
         source: 'poise:behavior-chain', behavior: invocation.behavior === 'review-pr' ? 'pr_review' : 'pr_approve',
         repository: chain.repository, number: String(pull.number), head: pull.head },
-      config ? await config(invocation.behavior === 'review-pr' ? 'review-pr' : 'approve-pr') : undefined, wake)
+      config ? await config(invocation.behavior === 'review-pr' ? 'review-pr' : 'approve-pr') : undefined, wake,
+      `${pull.reviewContext} ${pull.reviewRevision}`)
       if (result.status === 'pending') return null
       if (result.status === 'error') throw result.error
       const proof = result.proof
