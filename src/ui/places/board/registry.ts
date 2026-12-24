@@ -118,7 +118,7 @@ export const BOARD_REF: Registry = {
     values: [
       ['not handled by Poise: why', 'not_eligible. Idle.'], ['held by a behavior, with when it tries again', 'held. Blocked.'],
       ['review running on a head · round n of the cap', 'review_running. Running.'], ['changes requested on a head: the author’s turn', 'awaiting_author. Waiting.'],
-      ['waiting for review of a head · round n of the cap', 'awaiting_review. Waiting; the cap reached says so.'], ['in the merge queue, since when', 'in_queue. Waiting.'],
+      ['waiting for review of a head · round n of the cap, or what its reviewer needs', 'awaiting_review. Waiting; the cap reached says so.'], ['in the merge queue, since when', 'in_queue. Waiting.'],
       ['approved, not in the queue: why', 'approved_not_enqueued: removed from the queue, Merge Pull Requests off, paused, or a retry time. Waiting.'],
       ['CI failing: the checks, by name', 'ci_failing. Failed.'], ['CI running on a head', 'ci_pending. Waiting.'],
       ['n open conversations on a head', 'unresolved_threads. Waiting.'], ['conflicts with the base', 'conflicting. Blocked.'],

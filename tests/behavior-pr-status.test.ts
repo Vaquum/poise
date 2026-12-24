@@ -20,6 +20,7 @@ function baseInput(overrides: Partial<BlockerInput> = {}): BlockerInput {
     onCurrentHead: true,
     roundsCompleted: 3,
     roundsCap: 5,
+    pausedReviewer: null,
     currentHead: HEAD,
     rollupState: 'SUCCESS',
     reviewDecision: 'APPROVED',
@@ -140,6 +141,12 @@ describe('computePrBlocker', () => {
     const computed = computePrBlocker(baseInput({ reviewDecision: null }))
     expect(computed.id).toBe('approved_not_enqueued')
     expect(computed.details).not.toContain('review decision: null')
+  })
+
+  it('names a reached cap before a paused reviewer', () => {
+    const waiting = { verdict: null, onCurrentHead: null, pausedReviewer: 'it is not signed in' }
+    expect(computePrBlocker(baseInput(waiting)).line).toBe(`awaiting review of ${SHORT} · it is not signed in`)
+    expect(computePrBlocker(baseInput({ ...waiting, roundsCompleted: 5 })).line).toBe(`awaiting review of ${SHORT} · cap 5/5 · cap reached`)
   })
 
   it('names a reached cap and an off cap', () => {
@@ -606,6 +613,28 @@ describe('readPrStatus', () => {
 
     expect(row.blocker).toMatchObject({ id: 'held', line: 'held: review-new-prs review_stopped since 14:43Z',
       details: ['review-new-prs: Review stopped: cumulative review time exhausted; needs attention. Push a commit, or replay the run in Observe, to review it again.'] })
+  })
+
+  it('names what the reviewer needs until a review that its provider cut off can continue', async () => {
+    const { db, runtime, status } = await setup()
+    const model = 'grok-4-20'
+    const cause = `${model} cannot review: its account is out of balance (402). Top up its credit; Poise retries automatically.`
+    const trip = (error: string) => db.setMeta(`behavior_review_new_prs_failure:reviewer:${model}`, error && JSON.stringify({
+      kind: 'operation', consecutiveFailures: 1, lastFailureAtMs: Date.parse('2026-11-12T15:01:00Z'),
+      nextRetryAtMs: Date.parse('2026-11-12T15:02:00Z'), error }))
+    fixture.agentLogs = [agentLog({ id: 'a'.repeat(32), correlation_id: 'cut-off', model, status: 'failed',
+      started_at: '2026-11-12T15:00:00Z', started_at_precise: '2026-11-12T15:00:00Z', completed_at: '2026-11-12T15:01:00Z',
+      action: 'not_started', outcome: 'preflight_failed', error_code: 'review_provider_blocked',
+      error: 'API error (status 402 Payment Required): Grok Build usage balance exhausted' })]
+    await (await import('../server/agent')).fetchAgentLogSnapshot({ fresh: true })
+    seedCache(runtime, '2026-11-12T15:31:00Z', { reviewDecision: 'REVIEW_REQUIRED' })
+    const blocker = async () => (await status.readPrStatus(50, Date.parse('2026-11-12T15:31:00Z'))).rows[0].blocker
+
+    trip(cause)
+    expect(await blocker()).toMatchObject({ id: 'awaiting_review', line: `awaiting review of ${SHORT} · ${cause}` })
+    // The reviewer works again.
+    trip('')
+    expect((await blocker()).line).toMatch(new RegExp(`^awaiting review of ${SHORT} · cap \\d`))
   })
 
   it('shows the current review alongside both retained past-revision failures', async () => {

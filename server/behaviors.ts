@@ -1074,6 +1074,14 @@ function reviewerTripped(identity: string): boolean {
   return trips.some(trip => trip && Date.now() < trip.nextRetryAtMs) && !authTripRecovery(identity, trips)
 }
 
+/** What a failed run's reviewer needs before it can review again; null once it can. */
+export function pausedReviewerCause(call: LogEntry): string | null {
+  const identity = reviewerTripKind(call) ? tripIdentity(call) : null
+  if (!identity) return null
+  const trips = TRIP_BEHAVIORS.map(behavior => readBehaviorFailure(behavior, reviewerTripTarget(identity)))
+  return authTripRecovery(identity, trips) ? null : trips.find(trip => trip?.error)?.error ?? null
+}
+
 // Claims this launch as the backoff window's probe: reserves every due trip's
 // retry window without recording a failure, so waiting targets in the same
 // tick resolve the substitute instead of launching a wave of probes. The
