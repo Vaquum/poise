@@ -1415,6 +1415,15 @@ export function authorWait(entries: readonly LogEntry[], repo: string, number: n
   return newest && now < newest.until ? newest : null
 }
 
+/** The wait at which the approval sweep last stopped, while nothing happened on
+ *  the pull request since. Only the sweep reads the author's replies, so its
+ *  record decides: the review log alone keeps a wait the author has ended. */
+export function approvalAuthorWait(pr: DatastorePr, now = Date.now()): AuthorWait | null {
+  const check = lastCheck('approve-prs', pr)
+  const wait = check?.authorWait as AuthorWait | undefined
+  return wait && now < wait.until && Date.parse(String(check?.updated_at)) >= Date.parse(pr.updated_at) ? wait : null
+}
+
 export interface PullRequestFacts {
   repo: string
   number: number
@@ -5766,25 +5775,28 @@ function checkGateKey(behavior: GatedBehavior, pr: DatastorePr): string {
   return `${META_PREFIX}${behavior.replace(/-/g, '_')}_check:${pr.repo}#${pr.number}`
 }
 
-function checkFresh(behavior: GatedBehavior, pr: DatastorePr, snapshot: CheckSnapshot): boolean {
-  const raw = getMeta(checkGateKey(behavior, pr))
-  if (!raw) return false
+// An unreadable watermark counts as none: the pull request is checked again.
+function lastCheck(behavior: GatedBehavior, pr: DatastorePr): Record<string, unknown> | null {
   try {
-    const watermark = JSON.parse(raw) as Record<string, unknown>
-    return typeof watermark.updated_at === 'string' && watermark.updated_at === pr.updated_at
-      && typeof watermark.at === 'number' && Number.isFinite(watermark.at)
-      && Date.now() - watermark.at < CHECK_CEILING_MS
-      && Object.entries(snapshot).every(([input, value]) => watermark[input] === value)
+    return JSON.parse(getMeta(checkGateKey(behavior, pr)) || 'null') as Record<string, unknown> | null
   } catch {
-    return false
+    return null
   }
+}
+
+function checkFresh(behavior: GatedBehavior, pr: DatastorePr, snapshot: CheckSnapshot): boolean {
+  const watermark = lastCheck(behavior, pr)
+  return watermark !== null && typeof watermark.updated_at === 'string' && watermark.updated_at === pr.updated_at
+    && typeof watermark.at === 'number' && Number.isFinite(watermark.at)
+    && Date.now() - watermark.at < CHECK_CEILING_MS
+    && Object.entries(snapshot).every(([input, value]) => watermark[input] === value)
 }
 
 // A watermark the gate can lose: a commit lost to a power cut only checks the
 // pull request again, so it never waits for the disk on the server's thread
 // (up to 0.8 s on production).
-function recordCheck(behavior: GatedBehavior, pr: DatastorePr, snapshot: CheckSnapshot): void {
-  writeObservation(() => setMeta(checkGateKey(behavior, pr), JSON.stringify({ ...snapshot, updated_at: pr.updated_at, at: Date.now() })))
+function recordCheck(behavior: GatedBehavior, pr: DatastorePr, snapshot: CheckSnapshot, authorWait?: AuthorWait): void {
+  writeObservation(() => setMeta(checkGateKey(behavior, pr), JSON.stringify({ ...snapshot, updated_at: pr.updated_at, at: Date.now(), authorWait })))
 }
 
 // A dismissed approval that never gets re-selected is invisible without a
@@ -5880,10 +5892,10 @@ async function tickApprovePrs(targets?: ReadonlySet<string>): Promise<void> {
     // A terminal no-op parks the PR: a launch, a deferral (busy PR,
     // active launch, held claim) or an error never does, so the next
     // tick checks it again.
-    const parkCheck = (pr: DatastorePr, reason: string) => {
+    const parkCheck = (pr: DatastorePr, reason: string, authorWait?: AuthorWait) => {
       if (behaviorAborted()) return
       clearBehaviorFailure('approve-prs', `${pr.repo}#${pr.number}:check`, configuredReviewer(pr.author))
-      recordCheck('approve-prs', pr, snapshots.get(`${pr.repo}#${pr.number}`)!)
+      recordCheck('approve-prs', pr, snapshots.get(`${pr.repo}#${pr.number}`)!, authorWait)
       logApproveSkip(pr, `parked: ${reason}`)
     }
     progress.checksPending = stage1.length
@@ -6108,7 +6120,7 @@ async function tickApprovePrs(targets?: ReadonlySet<string>): Promise<void> {
               // again, so the time running out is seen within that ceiling.
               const wait = authorWait(entries, pr.repo, pr.number, activity.headSha)
               if (wait && !(activity.authorLatestReplyAt && Date.parse(activity.authorLatestReplyAt) > wait.reviewedAt)) {
-                parkCheck(pr, `waiting until ${new Date(wait.until).toISOString()} for the author to answer ${wait.filed}`)
+                parkCheck(pr, `waiting until ${new Date(wait.until).toISOString()} for the author to answer ${wait.filed}`, wait)
                 continue
               }
               launches.push({ pr, expectedHead: activity.headSha,

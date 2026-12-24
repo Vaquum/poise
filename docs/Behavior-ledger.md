@@ -130,7 +130,8 @@ The blocker is a closed vocabulary, first match wins: `not_eligible`,
 `approved_not_enqueued` (with sub-reason), `in_queue`, and `unknown`
 naming the missing input. `awaiting_review` includes an approval that waits for
 the author to answer filed findings; its line names the issue and the end of the
-wait. Other active reasons stay in `details`. Approvals
+wait until something happens on the pull request, and again once a check finds the
+wait still open. Other active reasons stay in `details`. Approvals
 need proof of currency; a change request stands until a new head or verdict
 disproves it. Queue membership short-circuits the merge gates: head-CI
 churn during integration never masquerades as the blocker. A vanished queue

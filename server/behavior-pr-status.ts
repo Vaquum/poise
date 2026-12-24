@@ -24,7 +24,7 @@ import { CHAIN_OBSERVATION_MAX_AGE_MS, decideBehaviorChain, type ChainObservatio
 import { releaseBackgroundPaused } from './release-background'
 import { DEFAULT_PR_REVIEW_CAP, parseReviewCheckpoint, type ReviewCheckpoint } from './review-continuation'
 import {
-  authorWait,
+  approvalAuthorWait,
   BEHAVIOR_KEYS,
   chainBehaviorKey,
   MERGE_CANDIDATE_CACHE_STALE_MS,
@@ -667,8 +667,7 @@ export async function readPrStatus(limit: number, now = Date.now()): Promise<PrS
       })
     }
 
-    const wait = verdict?.outcome === 'clean' && verdict.head
-      ? authorWait(snapshot?.entries ?? [], pr.repo, pr.number, verdict.head, now) : null
+    const wait = scoped(() => approvalAuthorWait(pr, now))
     const computed = computePrBlocker({
       refusal, held,
       authorWait: wait && { filed: wait.filed, until: new Date(wait.until).toISOString() },
