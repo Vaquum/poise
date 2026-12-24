@@ -1415,10 +1415,12 @@ export function authorWait(entries: readonly LogEntry[], repo: string, number: n
   return newest && now < newest.until ? newest : null
 }
 
-/** The wait at which the approval sweep last stopped, while nothing happened on
- *  the pull request since. Only the sweep reads the author's replies, so its
- *  record decides: the review log alone keeps a wait the author has ended. */
+/** The wait at which the approval sweep last stopped, while its repository asks
+ *  for one and nothing happened on the pull request since. Only the sweep reads
+ *  the author's replies, so its record decides: the review log alone keeps a
+ *  wait the author has ended. */
 export function approvalAuthorWait(pr: DatastorePr, now = Date.now()): AuthorWait | null {
+  if (!awaitsAuthor(pr.repo)) return null
   const check = lastCheck('approve-prs', pr)
   const wait = check?.authorWait as AuthorWait | undefined
   return wait && now < wait.until && Date.parse(String(check?.updated_at)) >= Date.parse(pr.updated_at) ? wait : null
@@ -5759,6 +5761,7 @@ interface ApproveCheckSnapshot extends CheckSnapshot {
   basis: string | null
   dismissed: string | null
   packet: string | null
+  awaitsAuthor: boolean
 }
 
 function approveCheckSnapshot(repo: string, number: number, reviewer: string): ApproveCheckSnapshot {
@@ -5768,6 +5771,7 @@ function approveCheckSnapshot(repo: string, number: number, reviewer: string): A
     dismissed: latestCompletedChangeRequestLaunch(repo, number, reviewer)?.callId ?? null,
     packet: getMeta(packetBlockKey('approve-prs', repo, number)) || null,
     webhook: latestPullWebhookSequence(repo, number),
+    awaitsAuthor: awaitsAuthor(repo),
   }
 }
 
@@ -5777,8 +5781,10 @@ function checkGateKey(behavior: GatedBehavior, pr: DatastorePr): string {
 
 // An unreadable watermark counts as none: the pull request is checked again.
 function lastCheck(behavior: GatedBehavior, pr: DatastorePr): Record<string, unknown> | null {
+  const raw = getMeta(checkGateKey(behavior, pr))
+  if (!raw) return null
   try {
-    return JSON.parse(getMeta(checkGateKey(behavior, pr)) || 'null') as Record<string, unknown> | null
+    return JSON.parse(raw) as Record<string, unknown> | null
   } catch {
     return null
   }
