@@ -839,6 +839,45 @@ describe('publication attribution settlement', () => {
     expect(mocks.spawnDetached).toHaveBeenCalledOnce()
   })
 
+  it('settles a firing once, at the last closure, however many sweeps follow', async () => {
+    const launched = await launchReviewBeforeCrash()
+    const failed = agentLog({ id: 'f'.repeat(32), started_at: launched.requestedAt, started_at_precise: launched.requestedAt,
+      status: 'failed', error: 'review behavior produced duplicate GitHub reviews; needs attention',
+      error_code: 'review_contract_violation', review_policy: 'bounded-v1', model: 'opus-5-xhigh',
+      expected_head: launched.expectedHead, actor: launched.actor, source: launched.source, correlation_id: launched.correlationId })
+    fixture.agentLogs = [failed]
+    await resetLogCache()
+    const modules = await restartModules()
+    modules.behaviors.startBehaviorsRuntime()
+    await modules.behaviors.runEnabledBehaviorsOnce()
+    expect(modules.database.listBehaviorDeadLetters()).toHaveLength(1)
+
+    // Held again after the first closure: one retired incident per closure.
+    const closures = [new Date(Date.now() - 60_000).toISOString(), new Date().toISOString()]
+    const evidence = (checkedAt: string) => JSON.stringify({ open: false, checkedAt })
+    modules.database.db.prepare(`
+      UPDATE behavior_dead_letters
+      SET retired_at = ?, resolution = 'superseded', resolution_evidence = ?, resolved_at = ?
+    `).run(closures[0], evidence(closures[0]), closures[0])
+    modules.database.db.prepare(`
+      INSERT INTO behavior_dead_letters(id, behavior, target, repo, pr, actor, source, correlation_id,
+        call_id, error, created_at, retired_at, resolution, resolution_evidence, resolved_at)
+      SELECT 'second-closure', behavior, target, repo, pr, actor, source, correlation_id,
+        call_id, error, created_at, ?, resolution, ?, ? FROM behavior_dead_letters
+    `).run(closures[1], evidence(closures[1]), closures[1])
+    fixture.listedPrs = []
+    fixture.closedPrs = [{ ...pr, status: 'merged' }]
+    const settlements = () => mocks.captureOutcome.mock.calls.map(([outcome]) => outcome)
+      .filter((outcome) => outcome.nativeId === launched.correlationId).map((outcome) => outcome.completedAt)
+
+    // A full queue refuses the outcome: the next sweep sends it again.
+    mocks.captureOutcome.mockReset().mockReturnValueOnce(false).mockReturnValue(true)
+    await modules.behaviors.runEnabledBehaviorsOnce()
+    expect(settlements()).toEqual([closures[1]])
+    for (let sweep = 0; sweep < 3; sweep++) await modules.behaviors.runEnabledBehaviorsOnce()
+    expect(settlements()).toEqual([closures[1], closures[1]])
+  })
+
   it('settles a historical firing past a large retired backlog without starvation', async () => {
     const launched = await launchReviewBeforeCrash()
     const failed = agentLog({ id: 'f'.repeat(32), started_at: launched.requestedAt, started_at_precise: launched.requestedAt,

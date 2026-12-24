@@ -15,6 +15,8 @@ success or worker termination: started siblings keep their running or unknown
 activity, and Caller retains its original failure and receipt evidence. An
 ordinary head-change supersession still leaves the panel pending for its next
 head; a later admission cannot inherit an earlier target-closure observation.
+A failed launch whose pull request closed reports that outcome once per closure,
+stamped with the latest one, and once more after a restart.
 
 ## Read interface
 
@@ -322,7 +324,11 @@ journaling. Capture queues arrivals past 1,000 queued observations or 2 MiB
 while the worker drains, and spills new arrivals explicitly with loss markers
 only once the oldest queued capture outwaits the ten-second stall budget or
 the worker has failed. Startup uses the same stall budget while readiness is
-pending. Captures the store rejects as storage failures wait at the
+pending. Caller evidence waits while 128 captures are queued: every complete
+history repeats what the ledger has not taken, newest Calls first. A restart,
+which repeats the evidence of every unsettled attempt, thereby leaves the queue
+to admissions and outcomes, which arrive once.
+Captures the store rejects as storage failures wait at the
 head of the queue and retry; observations the store rejects as invalid are shed
 with loss accounting. On a selected capture turn, the worker commits up to 32
 queued captures from the leading run in one transaction and acknowledges them
@@ -370,7 +376,9 @@ removing SQLite files before the abandoned worker exited.
 Retention targets 30 days from meaningful updates, bounded by 10,000 instances,
 30,000 changes, 32 MiB accounted metadata, a 64 MiB main database, at most
 32 attempts per root and 4 KiB per record. Age pruning removes only settled
-terminal roots whose children are also settled and terminal. Under pressure,
+terminal roots whose children are also settled and terminal, and finds them in an
+index of their own, so unresolved roots kept past the target cost a write nothing.
+Opening an existing store replaces the former index. Under pressure,
 those roots are pruned ahead of unresolved work and its parents, with settled
 direct no-write firings first. The attempt cap preserves each slot's latest
 attempt and removes older settled terminal attempts before unresolved ones.

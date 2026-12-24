@@ -45,6 +45,8 @@ const emptyHealth = (): LedgerHealth => ({
   changeLowerBound: null, lastSequence: null, instances: null, changes: null,
 })
 const CAPTURE_RETRY_MS = 250
+/** Queued captures at which Caller evidence waits for a later history: four worker turns. */
+export const LEDGER_CALLER_BACKLOG = 4 * LEDGER_CAPTURE_BATCH_LIMIT
 /** Maximum queue age before an over-capacity backlog sheds arrivals. */
 export const LEDGER_STALL_TIMEOUT_MS = 10_000
 
@@ -449,6 +451,10 @@ export class BehaviorLedgerObserver {
     // decay instead of re-emitting on a timer.
     const projection = JSON.stringify(observation)
     if (this.callerProjections.get(nativeId) === projection) return
+    // A restart forgets these projections, so its first history repeats every
+    // unsettled attempt at once. The next one repeats what waits here, newest
+    // Calls first, while an admission or an outcome arrives once and needs room.
+    if (this.captures >= LEDGER_CALLER_BACKLOG) return
     if (this.capture(observation)) this.callerProjections.set(nativeId, projection)
   }
 
@@ -575,8 +581,9 @@ export async function stopBehaviorLedger(): Promise<void> {
 export function captureBehaviorAdmission(input: Omit<LedgerAdmission, 'type'>): void {
   observer?.capture({ ...input, type: 'admit' })
 }
-export function captureBehaviorOutcome(input: Omit<LedgerResult, 'type'>): void {
-  observer?.capture({ ...input, type: 'result' })
+/** Whether the ledger accepted the outcome; a refused one is counted as lost. */
+export function captureBehaviorOutcome(input: Omit<LedgerResult, 'type'>): boolean {
+  return observer?.capture({ ...input, type: 'result' }) ?? false
 }
 export function observeAgentSnapshot(snapshot: AgentLogSnapshot, coverage: 'complete' | 'selected'): void {
   observer?.observe(snapshot, coverage)
