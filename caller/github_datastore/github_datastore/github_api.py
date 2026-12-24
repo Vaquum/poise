@@ -1791,8 +1791,10 @@ def _pull_window_covered(
         # Walk the full inventory so ordinary item validation can report the bad row.
         return False
     expected_total = len(stored) + sum(pull_id not in stored for pull_id in ids)
+    # GitHub can list two settled pull requests in the wrong order for good. Only a
+    # row at or after the cutoff that follows an older one casts doubt on later pages.
     return (len(ids) == len(nodes) and expected_total == total
-            and all(earlier >= later for earlier, later in zip(times, times[1:])))
+            and all(earlier >= later or later < cutoff for earlier, later in zip(times, times[1:])))
 
 
 def parse_graphql_datetime(value: Any, label: str) -> datetime:

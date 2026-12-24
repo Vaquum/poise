@@ -1,10 +1,13 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import Database from 'better-sqlite3'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
   runFile: vi.fn(),
   meta: new Map<string, string>(),
-  orgs: [] as Array<{ login: string }>,
-  repos: {} as Record<string, Array<{ full_name: string, id: number, archived?: boolean, disabled?: boolean, owner?: { login: string } }>>,
+  orgs: [] as Array<{ login: string, datastorePath: string }>,
   collaboratorStatus: 201,
   invitations: [] as unknown[],
   acceptStatus: 204,
@@ -19,6 +22,22 @@ import {
   reconcileAgentCollaborators, resetAgentCollaboratorFailures,
   startAgentCollaboratorRuntime, stopAgentCollaboratorRuntime,
 } from '../server/agent-collaborator'
+
+let directory: string
+
+/** An account whose last sync listed these repositories; without a list, its datastore is missing. */
+function account(login: string, repos?: Array<{ name: string, id: number, archived?: boolean }>): { login: string, datastorePath: string } {
+  const datastorePath = join(directory, `${login}.sqlite`)
+  rmSync(datastorePath, { force: true })
+  if (repos) {
+    const datastore = new Database(datastorePath)
+    datastore.exec('CREATE TABLE repos (repo_id INTEGER PRIMARY KEY, full_name TEXT NOT NULL UNIQUE, archived INTEGER NOT NULL)')
+    const insert = datastore.prepare('INSERT INTO repos VALUES (?, ?, ?)')
+    for (const repo of repos) insert.run(repo.id, repo.name, repo.archived ? 1 : 0)
+    datastore.close()
+  }
+  return { login, datastorePath }
+}
 
 function http(status: number, body: unknown): string {
   const reason = status === 200 ? 'OK' : status === 201 ? 'Created' : status === 204 ? 'No Content' : status === 404 ? 'Not Found' : 'Error'
@@ -43,17 +62,14 @@ beforeEach(() => {
   mocks.meta.clear()
   mocks.meta.set('me', 'octocat')
   mocks.meta.set('agentAccount', 'agent-x')
-  mocks.orgs = [{ login: 'acme' }]
-  mocks.repos = { acme: [{ full_name: 'acme/site', id: 101, owner: { login: 'acme' } }] }
+  directory = mkdtempSync(join(tmpdir(), 'poise-agent-collaborator-'))
+  mocks.orgs = [account('acme', [{ name: 'acme/site', id: 101 }])]
   mocks.collaboratorStatus = 201
   mocks.invitations = []
   mocks.acceptStatus = 204
   mocks.runFile.mockReset()
   mocks.runFile.mockImplementation(async (command: string, args: string[]) => {
     if (command === 'gh' && args[0] === 'auth') return { stdout: `${args[args.length - 1]}-token`, stderr: '' }
-    if (command === 'github-interface') {
-      return { stdout: JSON.stringify({ repos: mocks.repos[String(args[1]).toLowerCase()] ?? [] }), stderr: '' }
-    }
     if (command === 'gh' && args[0] === 'api') {
       const endpoint = args[1]!
       if (endpoint.startsWith('user/repository_invitations?')) return { stdout: http(200, mocks.invitations), stderr: '' }
@@ -69,6 +85,7 @@ beforeEach(() => {
 afterEach(async () => {
   await stopAgentCollaboratorRuntime()
   vi.restoreAllMocks()
+  rmSync(directory, { recursive: true, force: true })
 })
 
 describe('reconcileAgentCollaborators', () => {
@@ -92,12 +109,21 @@ describe('reconcileAgentCollaborators', () => {
     expect(calls('gh').filter((args) => args[1]?.includes('/collaborators/'))).toEqual([])
   })
 
-  it('skips archived and disabled repositories and prunes stale confirmations', async () => {
-    mocks.repos = { acme: [
-      { full_name: 'acme/site', id: 101, owner: { login: 'acme' } },
-      { full_name: 'acme/old', id: 104, archived: true, owner: { login: 'acme' } },
-      { full_name: 'acme/off', id: 105, disabled: true, owner: { login: 'acme' } },
-    ] }
+  it('lists repositories from the datastore, so a pass with nothing to invite asks GitHub only for invitations', async () => {
+    await reconcileAgentCollaborators()
+    mocks.runFile.mockClear()
+    expect(await reconcileAgentCollaborators()).toEqual({ repos: 1, invited: [], accepted: [] })
+    expect(mocks.runFile.mock.calls.map(([command, args]) => [command, args[0], args[1]])).toEqual([
+      ['gh', 'auth', 'token'],
+      ['gh', 'api', 'user/repository_invitations?per_page=100&page=1'],
+    ])
+    // The next sync's list is what the next pass invites from.
+    mocks.orgs = [account('acme', [{ name: 'acme/site', id: 101 }, { name: 'acme/new', id: 102 }])]
+    expect((await reconcileAgentCollaborators()).invited).toEqual(['acme/new'])
+  })
+
+  it('skips archived repositories and prunes stale confirmations', async () => {
+    mocks.orgs = [account('acme', [{ name: 'acme/site', id: 101 }, { name: 'acme/old', id: 104, archived: true }])]
     mocks.meta.set('agent_collaborator_confirmed:acme:agent-x', JSON.stringify([[101, 'acme/site'], [106, 'acme/renamed-away']]))
     const result = await reconcileAgentCollaborators()
     expect(result.invited).toEqual([])
@@ -118,7 +144,7 @@ describe('reconcileAgentCollaborators', () => {
 
   it('re-invites a same-name repository recreated with a new id', async () => {
     mocks.meta.set('agent_collaborator_confirmed:acme:agent-x', JSON.stringify([[101, 'acme/site']]))
-    mocks.repos = { acme: [{ full_name: 'acme/site', id: 202, owner: { login: 'acme' } }] }
+    mocks.orgs = [account('acme', [{ name: 'acme/site', id: 202 }])]
     const result = await reconcileAgentCollaborators()
     expect(result.invited).toEqual(['acme/site'])
     expect(JSON.parse(mocks.meta.get('agent_collaborator_confirmed:acme:agent-x')!)).toEqual([[202, 'acme/site']])
@@ -134,7 +160,6 @@ describe('reconcileAgentCollaborators', () => {
     ]
     mocks.runFile.mockImplementation(async (command: string, args: string[]) => {
       if (command === 'gh' && args[0] === 'auth') return { stdout: `${args[args.length - 1]}-token`, stderr: '' }
-      if (command === 'github-interface') return { stdout: JSON.stringify({ repos: mocks.repos.acme }), stderr: '' }
       if (command === 'gh' && args[0] === 'api') {
         const endpoint = args[1]!
         if (endpoint.startsWith('user/repository_invitations?')) return { stdout: http(200, mocks.invitations), stderr: '' }
@@ -160,7 +185,7 @@ describe('reconcileAgentCollaborators', () => {
     ]) {
       mocks.meta.set('me', 'octocat')
       mocks.meta.set('agentAccount', 'agent-x')
-      mocks.orgs = [{ login: 'acme' }]
+      mocks.orgs = [account('acme', [{ name: 'acme/site', id: 101 }])]
       mocks.runFile.mockClear()
       setup()
       expect(await reconcileAgentCollaborators()).toEqual({ repos: 0, invited: [], accepted: [] })
@@ -169,13 +194,9 @@ describe('reconcileAgentCollaborators', () => {
   })
 
   it('backs a failing invite off, keeps reconciling the rest, and retries after reset', async () => {
-    mocks.repos = { acme: [
-      { full_name: 'acme/denied', id: 103, owner: { login: 'acme' } },
-      { full_name: 'acme/site', id: 101, owner: { login: 'acme' } },
-    ] }
+    mocks.orgs = [account('acme', [{ name: 'acme/denied', id: 103 }, { name: 'acme/site', id: 101 }])]
     mocks.runFile.mockImplementation(async (command: string, args: string[]) => {
       if (command === 'gh' && args[0] === 'auth') return { stdout: `${args[args.length - 1]}-token`, stderr: '' }
-      if (command === 'github-interface') return { stdout: JSON.stringify({ repos: mocks.repos.acme }), stderr: '' }
       if (command === 'gh' && args[0] === 'api') {
         const endpoint = args[1]!
         if (endpoint.startsWith('user/repository_invitations?')) return { stdout: http(200, []), stderr: '' }
@@ -202,12 +223,9 @@ describe('reconcileAgentCollaborators', () => {
   })
 
   it('continues past an unreadable listing or invitation read', async () => {
-    mocks.orgs = [{ login: 'acme' }, { login: 'beta' }]
-    mocks.repos = { beta: [{ full_name: 'beta/site', id: 102, owner: { login: 'beta' } }] }
+    mocks.orgs = [account('acme'), account('beta', [{ name: 'beta/site', id: 102 }])]
     mocks.runFile.mockImplementation(async (command: string, args: string[]) => {
       if (command === 'gh' && args[0] === 'auth') return { stdout: `${args[args.length - 1]}-token`, stderr: '' }
-      if (command === 'github-interface' && String(args[1]).toLowerCase() === 'acme') throw new Error('no network')
-      if (command === 'github-interface') return { stdout: JSON.stringify({ repos: mocks.repos.beta }), stderr: '' }
       if (command === 'gh' && args[0] === 'api') {
         const endpoint = args[1]!
         if (endpoint.startsWith('user/repository_invitations?')) throw new Error('no network')
@@ -229,7 +247,6 @@ describe('reconcileAgentCollaborators', () => {
   it('waits for sign-in when a token is unavailable instead of failing', async () => {
     mocks.runFile.mockImplementation(async (command: string, args: string[]) => {
       if (command === 'gh' && args[0] === 'auth') throw new Error('no credential')
-      if (command === 'github-interface') return { stdout: JSON.stringify({ repos: mocks.repos.acme }), stderr: '' }
       throw new Error(`Unexpected test command: ${command} ${args.join(' ')}`)
     })
     const result = await reconcileAgentCollaborators()
@@ -238,7 +255,7 @@ describe('reconcileAgentCollaborators', () => {
   })
 
   it('rejects a listing that names repositories outside the account', async () => {
-    mocks.repos = { acme: [{ full_name: 'elsewhere/site', id: 109, owner: { login: 'elsewhere' } }] }
+    mocks.orgs = [account('acme', [{ name: 'elsewhere/site', id: 109 }])]
     const result = await reconcileAgentCollaborators()
     expect(result).toEqual({ repos: 0, invited: [], accepted: [] })
     expect(calls('gh').filter((args) => args[1]?.includes('/collaborators/'))).toEqual([])
@@ -251,11 +268,11 @@ describe('agent collaborator runtime', () => {
     startAgentCollaboratorRuntime()
     startAgentCollaboratorRuntime()
     await vi.advanceTimersByTimeAsync(61_000)
-    const listed = () => calls('github-interface').length
-    expect(listed()).toBe(2)
+    const passes = () => calls('gh').filter((args) => args[1]?.startsWith('user/repository_invitations?')).length
+    expect(passes()).toBe(2)
     await stopAgentCollaboratorRuntime()
     await vi.advanceTimersByTimeAsync(600_000)
-    expect(listed()).toBe(2)
+    expect(passes()).toBe(2)
     vi.useRealTimers()
   })
 })

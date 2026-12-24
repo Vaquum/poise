@@ -140,7 +140,9 @@ GraphQL request. Subsequent pages share requests across up to 20 independent
 issue/PR connections, using each connection's own returned cursor. The PR scan
 reads newest updates first. It stops after a page strictly older than five
 minutes before the last successful sync when stored and observed PR identities
-account for GitHub's total. Otherwise it continues the inventory. Changed items
+account for GitHub's total. Otherwise it continues the inventory. A row inside
+that window listed after an older one also continues it; rows older than the
+window may be out of order, which GitHub can leave so for good. Changed items
 still receive a complete association graph. Full reconciliation reads the
 entire inventory and catches historical timestamp corrections outside the
 overlap.

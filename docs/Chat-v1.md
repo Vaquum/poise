@@ -270,7 +270,8 @@ agent runs background behaviors launch draw from the one pool, so builds and
 test suites cannot pile past the cap no matter which surface started them. A
 turn held by the cap shows `queued` with its own reason, "waiting for a free
 agent slot"; a behavior launch past it defers without backoff instead, names
-the busy budget in its failure, and retries when a slot frees. Raising the
+the busy budget in its failure, and retries when a slot frees. That retry runs
+only the behaviors that wait for a slot; the others keep their minute. Raising the
 cap starts waiting turns at once, in queue order, up to the new cap;
 lowering it stops nothing, and new turns wait. While the cap holds at least
 two, delegated, supervised and timer turns together with behavior runs leave
