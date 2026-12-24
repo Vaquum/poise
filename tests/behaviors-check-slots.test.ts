@@ -197,6 +197,22 @@ describe('shared check slots for behavior launches', () => {
     await vi.waitFor(() => expect(mocks.spawnDetached).toHaveBeenCalledOnce(), { timeout: 10_000 })
   }, 30_000)
 
+  it('leaves the open pull request polls to the minute tick when a slot frees', async () => {
+    const { behaviors: runtime, database: db } = await arrangeApproveRun()
+    db.setMeta('behavior_merge_prs_enabled', '1')
+    db.setMeta('behavior_rerun_grey_ci_enabled', '1')
+    const polls = (flag: string) => mocks.runFile.mock.calls
+      .filter(([command, args]) => command === 'github-interface' && args[0] === flag).length
+    const held = saturateBehaviorBudget(runtime)
+    await runtime.runEnabledBehaviorsOnce()
+    expect([polls('--merge-candidates'), polls('--grey-ci-candidates')]).toEqual([1, 1])
+    await launchedAfterRetry(() => { for (const release of held) release() })
+    // This sweep queues behind whatever the retry started, so its own reads
+    // are the only ones added.
+    await runtime.runEnabledBehaviorsOnce()
+    expect([polls('--merge-candidates'), polls('--grey-ci-candidates')]).toEqual([2, 2])
+  }, 30_000)
+
   it('wakes every organization when a slot frees, not just the release context', async () => {
     const { behaviors: runtime, betaPr } = await arrangeTwoOrgApproveRun()
     const slots = runtime.getBehaviorCheckSlots()

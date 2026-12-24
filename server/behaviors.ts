@@ -1466,7 +1466,7 @@ function onCheckSlotReleased(): void {
     behaviorOrganization.exit(() => {
       behaviorOperationSignal.exit(() => {
         if (!tickerStarted || releaseBackgroundPaused()) return
-        void runEnabledBehaviorsOnce({ skipBusy: true, stagger: true }).then(
+        void runEnabledBehaviorsOnce({ skipBusy: true, stagger: true, slotRetry: true }).then(
           () => undefined,
           (error) => console.error('[behaviors] check-slot retry sweep failed:', error),
         )
@@ -8907,6 +8907,8 @@ export interface RunEnabledBehaviorsOptions {
   skipBusy?: boolean
   /** Scheduled ticks start each organization apart, spreading CLI bursts. */
   stagger?: boolean
+  /** A freed check slot retries only the work that waits for one. */
+  slotRetry?: boolean
 }
 
 const behaviorChains = new Map<string, BehaviorChainRuntime>()
@@ -9476,6 +9478,12 @@ export async function runEnabledBehaviorsOnce(
           return listBehaviorLaunchClaims('review-new-issues').length === 0
         })
       }))
+    }
+    // The behaviors below take no check slot, and each reads GitHub for every
+    // open pull request: they keep the minute cadence however often slots free.
+    if (options.slotRetry) {
+      await Promise.all(operations)
+      return
     }
     if (isEnabled('resolve-unblocking')
       && (!options.skipBusy || !behaviorOperationTails.has(operationKey('resolve-unblocking')))) {
