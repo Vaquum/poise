@@ -328,6 +328,27 @@ describe('Skip repositories', () => {
     expect(behaviors.getSkipRepos('review-new-prs')).toEqual(['acme/web'])
     expect(behaviors.getSetting('review-new-prs')).toBe('p1')
   })
+
+  it('mirrors, saves and restores the repositories where approvals wait for the author', async () => {
+    const posted: unknown[] = []
+    let refused = false
+    vi.stubGlobal('fetch', async (_url: string, init?: RequestInit) => {
+      if (init?.method !== 'POST') return { ok: true, status: 200, json: async () => payload({ 'approve-prs': { awaitAuthorRepos: ['acme/api'] } }) }
+      posted.push(JSON.parse(String(init.body)))
+      return refused ? { ok: false, status: 400, json: async () => ({ error: 'not a repository of a ready GitHub account: stranger/app' }) }
+        : { ok: true, status: 200, json: async () => ({ ok: true, awaitAuthorRepos: ['acme/api', 'acme/web'] }) }
+    })
+    await behaviors.refreshState()
+    expect(behaviors.getAwaitAuthorRepos('approve-prs')).toEqual(['acme/api'])
+    expect(behaviors.getAwaitAuthorRepos('review-new-prs')).toEqual([])
+    await behaviors.setSettingFields('approve-prs', { awaitAuthorRepos: ['acme/web', 'acme/api'] })
+    expect(posted).toEqual([{ awaitAuthorRepos: ['acme/web', 'acme/api'] }])
+    expect(behaviors.getAwaitAuthorRepos('approve-prs')).toEqual(['acme/api', 'acme/web'])
+    refused = true
+    await expect(behaviors.setSettingFields('approve-prs', { awaitAuthorRepos: ['stranger/app'] }))
+      .rejects.toThrow('not a repository of a ready GitHub account: stranger/app')
+    expect(behaviors.getAwaitAuthorRepos('approve-prs')).toEqual(['acme/api', 'acme/web'])
+  })
 })
 
 

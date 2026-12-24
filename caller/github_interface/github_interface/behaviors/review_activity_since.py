@@ -19,20 +19,21 @@ async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
     actor = token_user(payload)
     if actor.lower() != username.lower():
         raise ValueError("username must match token-user")
+    author_replies = bool(payload.get("author_replies"))
     if "requests" in payload:
         requests = read_requests(payload, ("since",))
-        records = await run_batch(client, requests, lambda request: read_one(client, request, username))
+        records = await run_batch(client, requests, lambda request: read_one(client, request, username, author_replies))
         return {"action": "review_activity_since_batch", "username": username, "records": records}
     owner, repo = repository(payload)
     pull_number = parse_pull_number(payload)
     since = _time(str(payload.get("since", "")), "since")
-    return await read_request(client, owner, repo, pull_number, username, since)
+    return await read_request(client, owner, repo, pull_number, username, since, author_replies)
 
 
-async def read_one(client: GitHubClient, request: dict[str, Any], username: str) -> dict[str, Any]:
+async def read_one(client: GitHubClient, request: dict[str, Any], username: str, author_replies: bool) -> dict[str, Any]:
     owner, repo = request["repository"].split("/")
     since = _time(str(request.get("since", "")), "since")
-    return await read_request(client, owner, repo, request["number"], username, since)
+    return await read_request(client, owner, repo, request["number"], username, since, author_replies)
 
 
 async def read_request(
@@ -42,8 +43,9 @@ async def read_request(
     pull_number: int,
     username: str,
     since: datetime,
+    author_replies: bool = False,
 ) -> dict[str, Any]:
-    pull = await get_review_activity(client, owner, repo, pull_number)
+    pull = await get_review_activity(client, owner, repo, pull_number, author_replies)
     threads = pull["reviewThreads"]
     unresolved = [thread for thread in threads if not thread["is_resolved"]]
     unresolved_live = [thread for thread in unresolved if not thread["is_outdated"]]
@@ -185,7 +187,19 @@ async def read_request(
         "reviewer_pending_reviews": reviewer_pending_reviews,
         "reviews_since": _count_since(reviews, since, "submittedAt", "updatedAt"),
         "latest_activity_at": _iso(max(activity_since)) if activity_since else None,
+        **({"author_latest_reply_at": _author_latest_reply_at(pull, reviews)} if author_replies else {}),
     }
+
+
+def _author_latest_reply_at(pull: dict[str, Any], reviews: list[dict[str, Any]]) -> str | None:
+    """When the author last wrote on the pull request. GitHub records an
+    inline reply as a review of its own, so reviews cover those."""
+    author = _login(pull)
+    written = [
+        *(_time(comment["createdAt"], "comment createdAt") for comment in pull["comments"] if _login(comment) == author),
+        *(_time(review["submittedAt"], "review submittedAt") for review in reviews if _login(review) == author),
+    ] if author else []
+    return _iso(max(written)) if written else None
 
 
 def _login(item: dict[str, Any]) -> str:

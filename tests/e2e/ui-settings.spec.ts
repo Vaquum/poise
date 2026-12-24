@@ -559,6 +559,49 @@ test('Settings → Behaviors fits the columns it keeps', async ({ page }) => {
   expect(width).toBeLessThanOrEqual(room)
 })
 
+test('Approve Pull Requests chooses where it waits for the author, apart from the repositories it skips', async ({ page }) => {
+  const lists = { skipRepos: ['acme/site'], awaitAuthorRepos: [] as string[] }
+  const writes: unknown[] = []
+  await page.route('**/api/behaviors/approve-prs', (route) => {
+    writes.push(route.request().postDataJSON())
+    Object.assign(lists, route.request().postDataJSON())
+    return route.fulfill({ json: { ok: true, enabled: true, reviewCap: null, ...lists } })
+  })
+  await page.route('**/api/behaviors', (route) => {
+    const behavior = { owner: 'bit-bot', enabled: true, scratchpad: '', skipRepos: [], lastTriggered: null }
+    return route.fulfill({ json: { ...Object.fromEntries(BEHAVIORS.map(({ key }) => [key, behavior])),
+      'approve-prs': { ...behavior, reviewCap: null, ...lists }, diagnostics: null } })
+  })
+  await settings(page, {}, '/?view=settings&settings=behaviors')
+  const setting = (key: string) => page.locator(`tr[data-behavior="${key}"] .behavior-triggers-btn`)
+  const dialog = page.getByRole('dialog', { name: 'Setting for Approve Pull Requests' })
+  const list = dialog.getByRole('combobox', { name: 'Repository list' })
+  const repository = (name: string) => dialog.getByRole('checkbox', { name, exact: true })
+
+  await setting('approve-prs').click()
+  await expect(repository('acme/site')).toBeChecked()
+  await list.selectOption('Wait for the author')
+  await expect(repository('acme/site')).not.toBeChecked()
+  await repository('acme/api').check()
+  await list.selectOption('Skip repositories')
+  await expect(repository('acme/site')).toBeChecked()
+  await expect(repository('acme/api')).not.toBeChecked()
+  await dialog.getByRole('button', { name: 'Done' }).click()
+  await expect.poll(() => writes).toEqual([{ awaitAuthorRepos: ['acme/api'] }])
+
+  await page.reload()
+  await expect(setting('approve-prs')).toHaveText('Skip 1, wait 1')
+  await setting('approve-prs').click()
+  await list.selectOption('Wait for the author')
+  await expect(repository('acme/api')).toBeChecked()
+  await dialog.getByRole('button', { name: 'Done' }).click()
+  // The other behaviors have one list, so there is nothing to choose.
+  await setting('merge-prs').click()
+  await expect(page.getByRole('dialog', { name: 'Setting for Merge Pull Requests' })).toBeVisible()
+  await expect(page.getByRole('combobox', { name: 'Repository list' })).toHaveCount(0)
+  expect(writes).toHaveLength(1)
+})
+
 test('enables repository webhook updates, disables them and reports a registration refusal', async ({ page }) => {
   const world = await settings(page, { mode: 'service', webhooks: [], webhookCalls: [] }, '/?settings=accounts')
   await page.getByRole('textbox', { name: 'Repository', exact: true }).fill('o/r')

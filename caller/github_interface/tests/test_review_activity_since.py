@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 
 from github_interface import cli
 from github_interface.behaviors import review_activity_since
+from github_interface.atoms.pulls import REVIEW_ACTIVITY_QUERY
 from github_interface.atoms.review_response import response_body
 from review_response_fixture import response
 
@@ -26,8 +27,9 @@ def review(database_id: int, state: str, submitted_at: str, login: str = "bit-mi
 
 
 class FakeClient:
-    def __init__(self, reviews: list[dict[str, Any]]):
+    def __init__(self, reviews: list[dict[str, Any]], comments: list[tuple[str, str]] | None = None):
         self._reviews = reviews
+        self._comments = comments
         self.calls = []
 
     async def graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
@@ -36,6 +38,12 @@ class FakeClient:
         if "reviewRequests" in query:
             pull.update({"state": "OPEN", "isDraft": False, "headRefOid": HEAD, "baseRefOid": 'b' * 40,
                          "title": 'Review ordering', "body": '', "updatedAt": "2026-09-17T10:00:00Z", "reviewRequests": {**PAGE, "nodes": []}})
+        if "comments(last: 100" in query:
+            end = int(variables.get("cursor", len(self._comments)))
+            start = max(0, end - 100)
+            pull["author"] = {"login": "Author"}
+            pull["comments"] = {"pageInfo": {"hasPreviousPage": start > 0, "startCursor": str(start)},
+                                "nodes": [{"author": {"login": login}, "createdAt": at} for login, at in self._comments[start:end]]}
         if "reviewThreads" in query:
             pull["reviewThreads"] = {**PAGE, "nodes": []}
         if "reviews(" in query:
@@ -92,6 +100,27 @@ class TestReviewActivitySince(IsolatedAsyncioTestCase):
         self.assertEqual(facts["reviewer_latest_review_id"], "PRR_91")
         self.assertEqual(facts["reviewer_latest_any_review_id"], "PRR_92")
         self.assertEqual(len(client.calls), 1)
+
+    async def test_reports_when_the_author_last_wrote_only_when_asked(self) -> None:
+        early, late = "2026-09-17T09:10:00Z", "2026-09-17T09:30:00Z"
+        reviewed = review(90, "COMMENTED", "2026-09-17T09:40:00Z")
+        others = [("bit-mis", "2026-09-17T09:50:00Z"), ("someone-else", "2026-09-17T09:55:00Z")]
+        for name, reviews, comments, expected, reads in (
+            ("a comment", [reviewed], [("author", early), ("author", late), *others], late, 1),
+            ("an inline reply", [review(89, "COMMENTED", late, login="author"), reviewed], [("author", early), *others], late, 1),
+            ("nothing", [reviewed], others, None, 1),
+            ("a comment before 250 others", [reviewed], [("author", early), ("author", late), *others * 125], late, 3),
+            ("nothing in 250 comments", [reviewed], others * 125, None, 3),
+        ):
+            with self.subTest(name):
+                client = FakeClient(reviews, comments)
+                facts = await review_activity_since.run(client, {**payload("1970-01-01T00:00:00Z"), "author_replies": True})
+                self.assertEqual(facts["author_latest_reply_at"], expected)
+                self.assertEqual(len(client.calls), reads)
+                unasked = FakeClient(reviews)
+                facts = await review_activity_since.run(unasked, payload("1970-01-01T00:00:00Z"))
+                self.assertNotIn("author_latest_reply_at", facts)
+                self.assertEqual(unasked.calls[0][0], REVIEW_ACTIVITY_QUERY)
 
     async def test_nothing_since_is_an_empty_list(self) -> None:
         facts = await review_activity_since.run(FakeClient([review(90, "COMMENTED", "2026-09-17T09:00:00Z")]), payload("2026-09-17T10:00:00Z"))
@@ -181,6 +210,13 @@ class TestReviewActivitySinceCli(TestCase):
                 patch.object(cli, "review_activity_since", operation), patch("sys.stdout", StringIO()):
             cli.main()
         operation.assert_awaited_once_with({"username": "bit-mis", "token_user": "bit-mis",
+                                            "requests": requests, "since": None})
+        operation.reset_mock()
+        with patch("sys.argv", ["github-interface", "--review-activity-since", "--requests-json", json.dumps(requests),
+                                "--username", "bit-mis", "--token-user", "bit-mis", "--author-replies"]), \
+                patch.object(cli, "review_activity_since", operation), patch("sys.stdout", StringIO()):
+            cli.main()
+        operation.assert_awaited_once_with({"username": "bit-mis", "token_user": "bit-mis", "author_replies": True,
                                             "requests": requests, "since": None})
 
     def test_cli_still_routes_one_pr_positionally(self) -> None:

@@ -421,6 +421,32 @@ describe('Skip repositories API', () => {
     expect(database!.getMeta('behavior_approve_prs_skip_repos')).toBeNull()
   })
 
+  it('saves where approvals wait for the author, for Approve PRs alone and apart from its skips', async () => {
+    const saved = await post('/api/behaviors/approve-prs?org=beta', { awaitAuthorRepos: ['beta/app', REPO, 'legacy/SAME-REPO'] })
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200)
+    expect(saved.body).toMatchObject({ awaitAuthorRepos: ['beta/app', REPO], skipRepos: [] })
+    for (const query of ['', '?org=Legacy', '?org=beta']) {
+      const state = await behaviorState(query)
+      expect(state['approve-prs']).toMatchObject({ awaitAuthorRepos: ['beta/app', REPO], skipRepos: [] })
+      expect(state['review-new-prs']).not.toHaveProperty('awaitAuthorRepos')
+    }
+    expect(await post('/api/behaviors/merge-prs', { awaitAuthorRepos: [REPO] })).toEqual({
+      status: 400, body: { error: 'only approve-prs waits for the author' },
+    })
+    // One already listed can still be saved once its account is gone; a new stranger cannot.
+    database!.setMeta('behavior_approve_prs_await_author_repos', JSON.stringify(['gone/app']))
+    expect((await post('/api/behaviors/approve-prs', { awaitAuthorRepos: ['gone/app', REPO] })).body.awaitAuthorRepos).toEqual(['gone/app', REPO])
+    for (const [awaitAuthorRepos, error] of [
+      ['beta/app', 'awaitAuthorRepos must be a list of up to 5000 owner/name repositories'],
+      [['beta/app', 'not a repository'], 'awaitAuthorRepos must be a list of up to 5000 owner/name repositories'],
+      [['stranger/app'], 'not a repository of a ready GitHub account: stranger/app'],
+    ]) {
+      expect(await post('/api/behaviors/approve-prs', { enabled: true, awaitAuthorRepos })).toEqual({ status: 400, body: { error } })
+    }
+    expect((await behaviorState())['approve-prs']).toMatchObject({ enabled: false, awaitAuthorRepos: ['gone/app', REPO] })
+    expect((await post('/api/behaviors/approve-prs', { awaitAuthorRepos: [] })).body.awaitAuthorRepos).toEqual([])
+  })
+
   it('refuses a skip list for Review New Issues, which stays opt-in', async () => {
     expect(await post('/api/behaviors/review-new-issues', { skipRepos: [REPO] })).toEqual({
       status: 400, body: { error: 'only pull-request behaviors skip repositories' },

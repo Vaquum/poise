@@ -270,6 +270,8 @@ threads. Successful response fields are unchanged.
 threads together on their first page. Each overflowing connection follows its
 own cursor to completion. Thread summaries retain the same fields and comment
 bodies. This changes neither the polling cadence nor checks before writes.
+With `--author-replies` the same read also reports `author_latest_reply_at`:
+when the pull request's author last commented or replied inline, or null.
 
 Service workspaces can register GitHub webhooks in Settings → Accounts. Signed
 deliveries become durable local change hints; an active registered hook replaces

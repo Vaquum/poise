@@ -142,7 +142,7 @@ tr:hover .expand-btn { opacity: 1; }
 .bt-retry { font: inherit; color: var(--c-agent); background: none; border: none; padding: 0; cursor: pointer; text-decoration: underline; }
 .bt-footer { display: flex; align-items: center; justify-content: space-between; gap: calc(var(--sp-unit) * 2); }
 .bt-section[hidden] { display: none; }
-.bt-ceiling .behavior-setting, .bt-review-cap .behavior-setting { align-self: flex-start; margin-top: calc(var(--sp-unit) * 1); }
+.bt-ceiling .behavior-setting, .bt-review-cap .behavior-setting, .bt-list { align-self: flex-start; margin-top: calc(var(--sp-unit) * 1); }
 .bt-repo.bt-all, .bt-repo.bt-group { font-weight: var(--fw-strong); }
 .bt-repo.bt-grouped { padding-left: calc(var(--sp-unit) * 7); }
 .bt-select-all { margin-left: auto; font-weight: var(--fw-regular); color: var(--c-text-muted); }

@@ -35,9 +35,13 @@ function baseInput(overrides: Partial<BlockerInput> = {}): BlockerInput {
     greyPending: false,
     evidenceFresh: true,
     evidenceWhy: null,
+    authorWait: null,
     ...overrides,
   }
 }
+
+const CLEAN = { action: 'reviewed_clean', outcome: 'clean', head: HEAD, completedAt: '2026-10-29T15:05:00Z', key: 'review-new-prs', quarantine: null } as const
+const AUTHOR_WAIT = { filed: 'issue #18 (https://github.com/acme/site/issues/18)', until: '2026-10-29T17:05:00.000Z' }
 
 // Answer here reads who moves a pull request next from the blocker this
 // computes (src/ui/places/overview/entries.ts): these are its exact lines.
@@ -51,6 +55,8 @@ describe('who moves a pull request next, as Answer here reads the blocker', () =
     expect(group({ liveClaim: { key: 'review-new-prs', expectedHead: HEAD, others: [] } })).toBe('auto')
     expect(group({ verdict: null, onCurrentHead: null })).toBe('auto')
     expect(group({ verdict: null, onCurrentHead: null, roundsCompleted: 5 })).toBe('fault')
+    // Poise approves by itself when the wait ends, reached cap or not.
+    expect(group({ verdict: CLEAN, reviewDecision: 'REVIEW_REQUIRED', roundsCompleted: 5, authorWait: AUTHOR_WAIT })).toBe('auto')
     expect(group({ rollupState: 'FAILURE', greyPending: true })).toBe('auto')
     expect(group({ rollupState: 'FAILURE' })).toBe('fault')
     expect(group({ mergeState: 'BEHIND' })).toBe('auto')
@@ -134,6 +140,16 @@ describe('computePrBlocker', () => {
     expect(computed.id).toBe('awaiting_review')
     expect(computed.line).toBe(`awaiting review of ${SHORT} · cap 3/5`)
     expect(computed.details).toContain('review decision: REVIEW_REQUIRED')
+  })
+
+  it('names the wait for the author, when it ends and what was filed', () => {
+    const waiting = computePrBlocker(baseInput({ verdict: CLEAN, reviewDecision: 'REVIEW_REQUIRED', authorWait: AUTHOR_WAIT }))
+    expect(waiting).toMatchObject({ id: 'awaiting_review', line: 'approval waits until 17:05Z for the author to answer issue #18' })
+    expect(waiting.details).toEqual([`findings filed as ${AUTHOR_WAIT.filed}`])
+    // Approved by someone else meanwhile, or pushed again: nothing waits for an answer.
+    expect(computePrBlocker(baseInput({ verdict: CLEAN, authorWait: AUTHOR_WAIT })).id).toBe('approved_not_enqueued')
+    expect(computePrBlocker(baseInput({ verdict: CLEAN, onCurrentHead: false, reviewDecision: 'REVIEW_REQUIRED', authorWait: AUTHOR_WAIT })).line)
+      .toBe(`awaiting review of ${SHORT} · cap 3/5`)
   })
 
   it('ignores a null review decision on bases requiring no reviews', () => {
@@ -380,6 +396,22 @@ describe('readPrStatus', () => {
     expect(recovered.rows.find((row) => row.number === 18)?.blocker.details).toEqual([])
     expect(mocks.runFile.mock.calls.every(([command]) => command === 'github-datastore')).toBe(true)
     expect(mocks.spawnDetached).not.toHaveBeenCalled()
+  })
+
+  it('shows a wait for the author only where one was chosen and only until it ends', async () => {
+    const { db, runtime, status } = await setup()
+    const now = Date.now()
+    const reviewed = now - 60_000
+    recordCompletedInitialReview(db, { headSha: HEAD, completedAt: new Date(reviewed).toISOString(), deferredFindings: AUTHOR_WAIT.filed })
+    await (await import('../server/agent')).fetchAgentLogSnapshot()
+    seedCache(runtime, new Date(now).toISOString(), { reviewDecision: 'REVIEW_REQUIRED' })
+    const line = async (at: number) => (await status.readPrStatus(50, at)).rows[0].blocker.line
+
+    expect(await line(now)).toMatch(/^awaiting review of /)
+    runtime.setAwaitAuthorRepositories([pr.repo])
+    const ends = `${new Date(reviewed + runtime.AUTHOR_ANSWER_WAIT_MS).toISOString().slice(11, 16)}Z`
+    expect(await line(now)).toBe(`approval waits until ${ends} for the author to answer issue #18`)
+    expect(await line(reviewed + runtime.AUTHOR_ANSWER_WAIT_MS)).toMatch(/^awaiting review of /)
   })
 
   it('shows an approval check failure alongside changes requested and clears it after a successful no-op', async () => {

@@ -987,6 +987,7 @@ def _run_once(pwd: str, system: str, text: str, model: Model, behavior: str,
                         reference, own_followup = _file_capped_followup(packet, pr, actor_name, head, review_round, review_cap,
                                                                         deferred, pwd, checkpoint=checkpoint)
                         capped_note = f"\nNonbreaking findings filed as {reference}."
+                        review_receipt.record_deferral(reference)
                     action = ("request_changes" if breaking else "approve" if behavior == "pr_approve" and coverage == "complete"
                               else "reviewed_clean")
                     verdict = {**verdict, "action": action, "comments": breaking}

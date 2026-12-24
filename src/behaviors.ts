@@ -154,6 +154,8 @@ const reposByKey: Partial<Record<BehaviorKey, string[]>> = {}
 const authorsByKey: Partial<Record<BehaviorKey, string[]>> = {}
 // The PR behaviors: the repositories each one leaves alone.
 const skipReposByKey: Partial<Record<BehaviorKey, string[]>> = {}
+// Approve PRs: the repositories where it waits for the author's answer.
+const awaitAuthorReposByKey: Partial<Record<BehaviorKey, string[]>> = {}
 let diagnostics: BehaviorDiagnostics | null = null
 
 export function isEnabled(key: BehaviorKey): boolean {
@@ -210,6 +212,10 @@ export function getAuthors(key: BehaviorKey): string[] {
 
 export function getSkipRepos(key: BehaviorKey): string[] {
   return skipReposByKey[key] ?? []
+}
+
+export function getAwaitAuthorRepos(key: BehaviorKey): string[] {
+  return awaitAuthorReposByKey[key] ?? []
 }
 
 function stringList(value: unknown): string[] | null {
@@ -313,9 +319,9 @@ export function setReviewers(key: BehaviorKey, reviewers: ReviewerCount): Promis
 }
 
 // What the Setting dropdown saves: Review New Pull Requests' ceiling, Review
-// New Issues' repositories and trusted authors, and the repositories a PR
-// behavior skips. The changed fields travel in one request, so the server
-// applies all of them or none.
+// New Issues' repositories and trusted authors, the repositories a PR behavior
+// skips and those where an approval waits for the author. The changed fields
+// travel in one request, so the server applies all of them or none.
 export interface SettingFields {
   setting?: BehaviorSetting
   days?: number
@@ -323,6 +329,7 @@ export interface SettingFields {
   repos?: string[]
   authors?: string[]
   skipRepos?: string[]
+  awaitAuthorRepos?: string[]
 }
 
 // Writes are serialized per behaviour. The server stores whichever request
@@ -332,7 +339,7 @@ const settingFieldsWriteChain: Partial<Record<BehaviorKey, Promise<void>>> = {}
 
 export function setSettingFields(key: BehaviorKey, fields: SettingFields): Promise<void> {
   const run = async () => {
-    const previous = { days: daysByKey[key], setting: settingByKey[key], reviewCap: reviewCapByKey[key], repos: reposByKey[key], authors: authorsByKey[key], skipRepos: skipReposByKey[key] }
+    const previous = { days: daysByKey[key], setting: settingByKey[key], reviewCap: reviewCapByKey[key], repos: reposByKey[key], authors: authorsByKey[key], skipRepos: skipReposByKey[key], awaitAuthorRepos: awaitAuthorReposByKey[key] }
     if ('days' in fields) {
       if (!isValidDays(fields.days)) throw new Error('days must be a positive whole number')
       daysByKey[key] = fields.days
@@ -342,6 +349,7 @@ export function setSettingFields(key: BehaviorKey, fields: SettingFields): Promi
     if (fields.repos) reposByKey[key] = [...fields.repos]
     if (fields.authors) authorsByKey[key] = [...fields.authors]
     if (fields.skipRepos) skipReposByKey[key] = [...fields.skipRepos]
+    if (fields.awaitAuthorRepos) awaitAuthorReposByKey[key] = [...fields.awaitAuthorRepos]
     beginWrite(key)
     try {
       const data = await postBehavior(key, fields)
@@ -353,6 +361,7 @@ export function setSettingFields(key: BehaviorKey, fields: SettingFields): Promi
       reposByKey[key] = stringList(data.repos) ?? reposByKey[key]
       authorsByKey[key] = stringList(data.authors) ?? authorsByKey[key]
       skipReposByKey[key] = stringList(data.skipRepos) ?? skipReposByKey[key]
+      awaitAuthorReposByKey[key] = stringList(data.awaitAuthorRepos) ?? awaitAuthorReposByKey[key]
     } catch (err) {
       daysByKey[key] = previous.days
       settingByKey[key] = previous.setting
@@ -360,6 +369,7 @@ export function setSettingFields(key: BehaviorKey, fields: SettingFields): Promi
       reposByKey[key] = previous.repos
       authorsByKey[key] = previous.authors
       skipReposByKey[key] = previous.skipRepos
+      awaitAuthorReposByKey[key] = previous.awaitAuthorRepos
       throw err
     } finally {
       endWrite(key)
@@ -456,6 +466,8 @@ export async function refreshState(): Promise<void> {
       if (authors) authorsByKey[k] = authors
       const skipRepos = stringList(data[k]?.skipRepos)
       if (skipRepos) skipReposByKey[k] = skipRepos
+      const awaitAuthorRepos = stringList(data[k]?.awaitAuthorRepos)
+      if (awaitAuthorRepos) awaitAuthorReposByKey[k] = awaitAuthorRepos
       scratchpadByKey[k] = typeof data[k]?.scratchpad === 'string' ? data[k].scratchpad : ''
     }
     for (const k of keys) {

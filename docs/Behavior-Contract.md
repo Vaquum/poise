@@ -312,6 +312,18 @@ such. The exact head and finding coordinates are carried in the follow-up
 issue. A rejected issue write is visible and an uncertain write is reconciled
 before retrying.
 
+That approval normally follows within a minute. In a repository ticked under
+Wait for the author in Approve Pull Requests' Setting
+(`behavior_approve_prs_await_author_repos`, empty by default), it gives the
+author two hours from the review to answer the findings it filed. The author's
+next comment or review on the pull request releases it, and a new push is judged
+as a new head without waiting. Otherwise the deferral stands and the approval
+follows within 20 minutes of the end. Every reviewer of the panel counts: one
+that finds nothing does not end the wait for findings another one filed. `p0`
+findings block as before. The wait holds only the approval Approve Pull Requests
+gives: a behavior chain's own approvals do not wait, and a branch that needs no
+approval can still merge.
+
 A published PR can be reviewed while its tests are red. The repair work and
 GitHub's merge checks continue independently. A provider failure with proof
 that it posted nothing leaves the PR eligible for the next runnable provider.

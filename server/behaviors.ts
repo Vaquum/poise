@@ -1326,24 +1326,24 @@ export function isValidRepositoryList(value: unknown): value is string[] {
   return Array.isArray(value) && value.length <= MAX_SKIPPED_REPOSITORIES && value.every(isValidRepository)
 }
 
-// Only setRepositorySkips writes a list. Anything else found there is refused
-// rather than read as "skip nothing": a lapsed opt-out would let automations
-// act where they were told not to.
-export function getRepositorySkips(key: SkippableBehavior): string[] {
-  const raw = getMeta(skipReposKey(key))
+// Only storeRepositoryList writes a list. Anything else found there is refused
+// rather than read as empty: a lapsed opt-out would let automations act where
+// they were told not to.
+function storedRepositoryList(metaKey: string, label: string): string[] {
+  const raw = getMeta(metaKey)
   if (raw === null) return []
   let value: unknown
   try {
     value = JSON.parse(raw)
   } catch (error) {
-    throw new Error(`${skipReposKey(key)} holds an unreadable Skip repositories list`, { cause: error })
+    throw new Error(`${metaKey} holds an unreadable ${label} list`, { cause: error })
   }
-  if (!isValidRepositoryList(value)) throw new Error(`${skipReposKey(key)} holds a malformed Skip repositories list`)
+  if (!isValidRepositoryList(value)) throw new Error(`${metaKey} holds a malformed ${label} list`)
   return value
 }
 
 // GitHub repository names are case-insensitive: one entry per repository.
-export function setRepositorySkips(key: SkippableBehavior, repos: readonly string[]): string[] {
+function storeRepositoryList(metaKey: string, repos: readonly string[]): string[] {
   const seen = new Set<string>()
   const next = repos.filter((repo) => {
     const lower = repo.toLowerCase()
@@ -1351,8 +1351,60 @@ export function setRepositorySkips(key: SkippableBehavior, repos: readonly strin
     seen.add(lower)
     return true
   }).sort((a, b) => a.localeCompare(b))
-  setMeta(skipReposKey(key), JSON.stringify(next))
+  setMeta(metaKey, JSON.stringify(next))
   return next
+}
+
+export function getRepositorySkips(key: SkippableBehavior): string[] {
+  return storedRepositoryList(skipReposKey(key), 'Skip repositories')
+}
+
+export function setRepositorySkips(key: SkippableBehavior, repos: readonly string[]): string[] {
+  return storeRepositoryList(skipReposKey(key), repos)
+}
+
+// Approve PRs: where an approval waits for the author when the review before
+// it filed findings as a follow-up issue (#2077). Empty until chosen.
+const AWAIT_AUTHOR_REPOS_KEY = `${META_PREFIX}approve_prs_await_author_repos`
+
+export function getAwaitAuthorRepositories(): string[] {
+  return storedRepositoryList(AWAIT_AUTHOR_REPOS_KEY, 'Wait for the author')
+}
+
+export function setAwaitAuthorRepositories(repos: readonly string[]): string[] {
+  return storeRepositoryList(AWAIT_AUTHOR_REPOS_KEY, repos)
+}
+
+function awaitsAuthor(repo: string): boolean {
+  return getAwaitAuthorRepositories().some((entry) => entry.toLowerCase() === repo.toLowerCase())
+}
+
+// Of the change requests that authors answered, 95% were answered within two
+// hours (60 days of production, December 2026).
+export const AUTHOR_ANSWER_WAIT_MS = 2 * 60 * 60_000
+
+export interface AuthorWait {
+  /** The follow-up issue, as Caller names it: `issue #18 (url)`. */
+  filed: string
+  reviewedAt: number
+  until: number
+}
+
+/** The wait a clean review starts when it filed findings on this head, while
+ * its repository asks for one and the time is not up. The newest such review
+ * counts, whichever reviewer of a panel wrote it. */
+export function authorWait(entries: readonly LogEntry[], repo: string, number: number, head: string, now = Date.now()): AuthorWait | null {
+  if (!awaitsAuthor(repo)) return null
+  let newest: AuthorWait | null = null
+  for (const call of entries) {
+    const filed = call.artifact?.deferred_findings
+    if (typeof filed !== 'string' || call.behavior !== 'pr_review' || call.status !== 'completed' || call.action !== 'reviewed_clean'
+      || call.repo?.toLowerCase() !== repo.toLowerCase() || call.pr_id !== String(number) || call.head_sha?.toLowerCase() !== head.toLowerCase()) continue
+    // GitHub's own time for the review, like the time of the author's reply.
+    const reviewedAt = Date.parse(String(call.artifact?.submitted_at ?? call.completed_at))
+    if (Number.isFinite(reviewedAt) && reviewedAt > (newest?.reviewedAt ?? 0)) newest = { filed, reviewedAt, until: reviewedAt + AUTHOR_ANSWER_WAIT_MS }
+  }
+  return newest && now < newest.until ? newest : null
 }
 
 export interface PullRequestFacts {
@@ -4396,6 +4448,8 @@ interface ReviewActivityResult {
   reviewerReviewsSinceItems: Array<{ id: number, state: string, commit: string }> | null
   reviewerPendingReviews: number
   latestActivityAt: string | null
+  /** When the author last wrote on the pull request; read only when asked for. */
+  authorLatestReplyAt: string | null
 }
 
 async function checkReviewActivity(
@@ -4474,6 +4528,10 @@ function parseReviewActivityResult(
   if (latestActivityAt !== null && !Number.isFinite(Date.parse(latestActivityAt))) {
     throw new Error('github-interface --review-activity-since returned invalid activity timestamp')
   }
+  const authorLatestReplyAt = data.author_latest_reply_at == null ? null : String(data.author_latest_reply_at)
+  if (authorLatestReplyAt !== null && !Number.isFinite(Date.parse(authorLatestReplyAt))) {
+    throw new Error('github-interface --review-activity-since returned invalid author reply timestamp')
+  }
   const reviewerLatestState = data.reviewer_latest_state === null
     ? null
     : String(data.reviewer_latest_state || '')
@@ -4534,6 +4592,7 @@ function parseReviewActivityResult(
     reviewerReviewsSinceItems,
     reviewerPendingReviews,
     latestActivityAt,
+    authorLatestReplyAt,
   }
 }
 
@@ -5362,13 +5421,13 @@ async function readChangesAddressedBatch(
 async function readReviewActivityBatch(
   requests: { pr: DatastorePr, since: string }[],
   reviewer: string,
-  reportFailure = true,
+  { reportFailure = true, authorReplies = false } = {},
 ): Promise<BatchRead<ReviewActivityResult>[]> {
   const { stdout } = await runFile(GH_INTERFACE, [
     '--review-activity-since', '--requests-json',
     JSON.stringify(requests.map(({ pr, since }) => ({ repository: pr.repo, number: pr.number,
       since: reviewer.toLowerCase() === (getMeta('me') || '').toLowerCase() ? '1970-01-01T00:00:00Z' : since }))),
-    '--username', reviewer, '--token-user', reviewer,
+    '--username', reviewer, '--token-user', reviewer, ...(authorReplies ? ['--author-replies'] : []),
   ], { timeoutMs: 30_000, maxOutputBytes: 4 * 1024 * 1024, signal: behaviorSignal(), reportFailure })
   const packet = objectValue(
     parseJson(stdout, 'github-interface --review-activity-since batch'),
@@ -5901,7 +5960,8 @@ async function tickApprovePrs(targets?: ReadonlySet<string>): Promise<void> {
         let activityRecords: BatchRead<ReviewActivityResult>[]
         try {
           if (context) context.phase = 'review-activity'
-          activityRecords = await readReviewActivityBatch(activityBatch, reviewer, false)
+          activityRecords = await readReviewActivityBatch(activityBatch, reviewer,
+            { reportFailure: false, authorReplies: activityBatch.some(({ pr }) => awaitsAuthor(pr.repo)) })
           const activityRead = activityRecords.filter((record) => record.error === null).length
           progress.activityChecksRead += activityRead
           progress.checksPending -= activityRead
@@ -5963,7 +6023,8 @@ async function tickApprovePrs(targets?: ReadonlySet<string>): Promise<void> {
               progress.launchesPending++
             } else {
               const review = request.review!
-              const basisCall = (await readBehaviorLogSnapshot()).entries.find((call) => call.id === review.callId)
+              const { entries } = await readBehaviorLogSnapshot()
+              const basisCall = entries.find((call) => call.id === review.callId)
               const response = basisCall ? callReviewResponse(basisCall, Date.now()) : null
               const freshContextNeeded = response !== null && activity.reviewContext !== null && response.context_sha !== activity.reviewContext
               if (!request.clean && (activity.reviewerLatestState !== 'DISMISSED'
@@ -5999,6 +6060,13 @@ async function tickApprovePrs(targets?: ReadonlySet<string>): Promise<void> {
               }
               if (activity.headSha !== review.headSha && activity.latestActivityAt === null) {
                 throw new Error(`head changed without an activity watermark for ${pr.repo}#${pr.number}`)
+              }
+              // Parked like any wait: a push, a reply or the ceiling checks it
+              // again, so the time running out is seen within that ceiling.
+              const wait = authorWait(entries, pr.repo, pr.number, activity.headSha)
+              if (wait && !(activity.authorLatestReplyAt && Date.parse(activity.authorLatestReplyAt) > wait.reviewedAt)) {
+                parkCheck(pr, `waiting until ${new Date(wait.until).toISOString()} for the author to answer ${wait.filed}`)
+                continue
               }
               launches.push({ pr, expectedHead: activity.headSha,
                 seenTarget: `${pr.repo}#${pr.number}@head=${activity.headSha}${freshContextNeeded ? `/context=${activity.reviewContext}` : ''}`,

@@ -24,6 +24,7 @@ import { CHAIN_OBSERVATION_MAX_AGE_MS, decideBehaviorChain, type ChainObservatio
 import { releaseBackgroundPaused } from './release-background'
 import { DEFAULT_PR_REVIEW_CAP, parseReviewCheckpoint, type ReviewCheckpoint } from './review-continuation'
 import {
+  authorWait,
   BEHAVIOR_KEYS,
   chainBehaviorKey,
   MERGE_CANDIDATE_CACHE_STALE_MS,
@@ -101,6 +102,8 @@ export interface BlockerInput {
   evidenceFresh: boolean
   /** Why merge-candidate evidence is unusable, when it is. */
   evidenceWhy: string | null
+  /** The wait for the author's answer to findings the review filed, when one stands. */
+  authorWait: { filed: string, until: string } | null
 }
 
 export interface ComputedBlocker {
@@ -185,6 +188,14 @@ export function computePrBlocker(input: BlockerInput): ComputedBlocker {
     || (verdictCurrent.outcome !== 'approved' && verdictCurrent.outcome !== 'clean')
     || decisionBlocks
   if (needsReview) {
+    // Poise approves by itself when the wait ends, so the next step stays its.
+    if (input.authorWait && verdict?.outcome === 'clean' && input.onCurrentHead !== false) {
+      if (!input.evidenceFresh) details.push('current head unverified')
+      details.push(`findings filed as ${input.authorWait.filed}`)
+      return done('awaiting_review',
+        `approval waits until ${shortTime(input.authorWait.until)} for the author to answer ${input.authorWait.filed.replace(/ \(.*$/, '')}`,
+        `author-wait:${verdict.head ?? 'unknown'}`)
+    }
     const cap = input.roundsCap === null ? 'off' : `${input.roundsCompleted}/${input.roundsCap}`
     const capNote = input.roundsCap !== null && input.roundsCompleted >= input.roundsCap ? ' · cap reached' : ''
     if (verdict && input.onCurrentHead === false && verdict.head) {
@@ -649,8 +660,11 @@ export async function readPrStatus(limit: number, now = Date.now()): Promise<PrS
       })
     }
 
+    const wait = verdict?.outcome === 'clean' && verdict.head
+      ? authorWait(snapshot?.entries ?? [], pr.repo, pr.number, verdict.head, now) : null
     const computed = computePrBlocker({
       refusal, held,
+      authorWait: wait && { filed: wait.filed, until: new Date(wait.until).toISOString() },
       liveClaim: claim ? { key: claim.key, expectedHead: claim.expectedHead,
         others: otherClaims.map((other) => `${other.key} on ${shortHead(other.expectedHead)}`) } : null,
       verdict, onCurrentHead, roundsCompleted: completed, roundsCap: cap, currentHead,
