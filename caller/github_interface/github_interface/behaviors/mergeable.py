@@ -1,12 +1,22 @@
 from typing import Any
 
-from github_interface.atoms.pulls import get_pr_readiness_state
+from github_interface.atoms.pr_batch import read_pull_batch
+from github_interface.atoms.pulls import CHECK_CONTEXTS_SELECTION, get_pr_readiness_state
 from github_interface.client import GitHubClient
 from github_interface.context import pull_number as parse_pull_number
 from github_interface.context import repository
 from github_interface.identity import AGENT
 
 IDENTITY = AGENT
+
+# What the answer needs of each pull request in a batch. GitHub prices a query
+# by the hundred connections, so a whole batch costs what one pull request does
+# alone. Asking for each thread's comments too would cost a point per pull request.
+BATCH_FIELDS = """
+  state isDraft mergeable mergeStateStatus reviewDecision mergeQueue { id }
+  commits(last: 1) { nodes { commit { statusCheckRollup { state%s } } } }
+  reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved isOutdated } }
+"""
 
 # The merge states GitHub shows a green merge button for.
 BUTTON_GREEN = {"clean", "unstable", "has_hooks"}
@@ -106,15 +116,34 @@ def normalize_check_contexts(contexts: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
-    owner, repo = repository(payload)
-    pull_number = parse_pull_number(payload)
-
     # No REST: the readiness packet already carries mergeability, so the
     # get_pull loop only re-fetched it at 1-3 core calls per refresh (#488).
     # Under GraphQL quota pressure the server asks for the slim read: no
     # check names, while the rollup aggregate still decides.
     include_contexts = not payload.get("no_check_contexts", False)
+    if "requests" in payload:
+        result = await read_pull_batch(client, payload, BATCH_FIELDS % (CHECK_CONTEXTS_SELECTION if include_contexts else ""))
+        return {**result, "action": "mergeable",
+                "records": [batch_record(record, include_contexts) for record in result["records"]]}
+    owner, repo = repository(payload)
+    pull_number = parse_pull_number(payload)
     readiness = await get_pr_readiness_state(client, owner, repo, pull_number, include_contexts)
+    return answer(f"{owner}/{repo}", pull_number, readiness, include_contexts)
+
+
+def batch_record(record: dict[str, Any], include_contexts: bool) -> dict[str, Any]:
+    """One pull request's answer in a batch. A failed one carries only its
+    error, so it never hides the pull requests read beside it."""
+    target, number, error = record["repository"], record["number"], record["error"]
+    if record["pull"] is not None:
+        try:
+            return {**answer(target, number, record["pull"], include_contexts), "error": None}
+        except (KeyError, TypeError, AttributeError, RuntimeError) as failure:
+            error = f"GitHub returned malformed pull request readiness evidence: {failure}"
+    return {"repository": target, "pull_number": number, "error": error}
+
+
+def answer(target: str, pull_number: int, readiness: dict[str, Any], include_contexts: bool) -> dict[str, Any]:
     try:
         github_mergeable = _MERGEABLE[readiness["mergeable"]]
     except KeyError as error:
@@ -140,7 +169,7 @@ async def run(client: GitHubClient, payload: dict[str, Any]) -> dict[str, Any]:
     contexts = (rollup or {}).get("contexts") or {}
     return {
         "action": "mergeable",
-        "repository": f"{owner}/{repo}",
+        "repository": target,
         "pull_number": pull_number,
         "mergeable": green,
         "github_mergeable": pull["mergeable"],

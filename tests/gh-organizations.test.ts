@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { mergeableAnswer, mergeableNumbers } from './mergeable-fixture'
 
 const mocks = vi.hoisted(() => ({
   runFile: vi.fn(),
@@ -238,19 +239,21 @@ describe('the accounts GitHub is read as', () => {
   it('checks which pull requests are green as the agent account', async () => {
     mocks.meta = { me: 'octocat', agentAccount: 'review-bot' }
     mocks.runFile.mockImplementation(async (command: string, args: string[]) => command === 'github-interface'
-      ? { stdout: JSON.stringify({ mergeable: args[1] === '#1' }), stderr: '' }
+      ? mergeableAnswer(args, () => ({ status: 'green' }))
       : { stdout: JSON.stringify(args[1] === '/alpha.sqlite' ? [record('alpha', 1, 5)] : []), stderr: '' })
     const result = await handleGhBody({ operation: 'green_pr' })
     expect(result.body).toEqual({ records: [{ repo: 'alpha/same', number: 1, status: 'green' }], held: [heldStatic(1, [])], errors: [] })
     const checks = mocks.runFile.mock.calls.filter(([command]) => command === 'github-interface')
-    expect(checks.map(([, args]) => args)).toEqual([['--mergeable', '#1', '--token-user', 'review-bot']])
+    expect(checks.map(([, args]) => args)).toEqual([[
+      '--mergeable', '--requests-json', JSON.stringify([{ repository: 'alpha/same', number: 1 }]), '--token-user', 'review-bot',
+    ]])
   })
 
   it('passes on each pull request\'s colour: yellow while a check or a conversation is not done', async () => {
     mocks.meta = { me: 'octocat', agentAccount: 'review-bot' }
-    const colours: Record<string, unknown> = { '#2': { mergeable: true, status: 'yellow' }, '#3': { mergeable: false, status: null } }
+    const colours: Record<number, unknown> = { 2: { mergeable: true, status: 'yellow' }, 3: { mergeable: false, status: null } }
     mocks.runFile.mockImplementation(async (command: string, args: string[]) => command === 'github-interface'
-      ? { stdout: JSON.stringify(colours[args[1]]), stderr: '' }
+      ? mergeableAnswer(args, (number) => colours[number])
       : { stdout: JSON.stringify(args[1] === '/alpha.sqlite' ? [record('alpha', 2, 5), record('alpha', 3, 4)] : []), stderr: '' })
     const result = await handleGhBody({ operation: 'green_pr' })
     expect(result.body).toEqual({ records: [{ repo: 'alpha/same', number: 2, status: 'yellow' }], held: [heldStatic(2, []), heldStatic(3, [])], errors: [] })
@@ -258,14 +261,14 @@ describe('the accounts GitHub is read as', () => {
 
   it('reads your own open pull requests, and leaves one GitHub is still working out unknown', async () => {
     mocks.meta = { me: 'octocat', agentAccount: 'review-bot' }
-    const answers: Record<string, unknown> = {
-      '#7': { action: 'mergeable', mergeable: true, github_mergeable: true, github_mergeable_state: 'clean', state: 'open', status: 'green' },
-      '#8': { action: 'mergeable', mergeable: false, github_mergeable: null, github_mergeable_state: 'unknown', state: 'open', status: null },
-      '#9': { action: 'mergeable', mergeable: false, github_mergeable: true, github_mergeable_state: 'blocked', state: 'open', status: null },
+    const answers: Record<number, unknown> = {
+      7: { action: 'mergeable', mergeable: true, github_mergeable: true, github_mergeable_state: 'clean', state: 'open', status: 'green' },
+      8: { action: 'mergeable', mergeable: false, github_mergeable: null, github_mergeable_state: 'unknown', state: 'open', status: null },
+      9: { action: 'mergeable', mergeable: false, github_mergeable: true, github_mergeable_state: 'blocked', state: 'open', status: null },
     }
     const pull = (number: number, author: string) => ({ ...record('alpha', number, 5), author })
     mocks.runFile.mockImplementation(async (command: string, args: string[]) => command === 'github-interface'
-      ? { stdout: JSON.stringify(answers[args[1]]), stderr: '' }
+      ? mergeableAnswer(args, (number) => answers[number])
       : { stdout: JSON.stringify(args[1] === '/alpha.sqlite' ? [pull(7, 'octocat'), pull(8, 'review-bot'), pull(9, 'octocat'), pull(10, 'someone-else')] : []), stderr: '' })
     expect(await readOwnPullRequests()).toEqual({
       pullRequests: [
@@ -276,9 +279,9 @@ describe('the accounts GitHub is read as', () => {
       read: ['alpha', 'beta'],
       tracked: ['alpha', 'beta'],
     })
-    // Someone else's pull request is not asked about. The checks run side by side.
-    const asked = mocks.runFile.mock.calls.filter(([command]) => command === 'github-interface').map(([, args]) => args[1])
-    expect(asked.sort()).toEqual(['#7', '#8', '#9'])
+    // Someone else's pull request is not asked about. One read covers the rest.
+    const asked = mocks.runFile.mock.calls.filter(([command]) => command === 'github-interface').map(([, args]) => mergeableNumbers(args))
+    expect(asked).toEqual([[7, 8, 9]])
     // Current colours only what is known. The held list covers every checked
     // pull request: the computing one is unknown, the blocked one with no
     // other evidence is blocked, and the datastore row the CLI never
@@ -350,7 +353,7 @@ describe('concurrent pull request status reads', () => {
   it('shares one GitHub read between simultaneous Current and ready-PR notification requests', async () => {
     mocks.meta = { me: 'octocat', agentAccount: 'review-bot' }
     mocks.runFile.mockImplementation(async (command: string, args: string[]) => command === 'github-interface'
-      ? { stdout: JSON.stringify({ mergeable: true, status: 'green' }), stderr: '' }
+      ? mergeableAnswer(args, () => ({ status: 'green' }))
       : datastoreResult(args, 21))
 
     const [current, notices, otherCurrent] = await Promise.all([
@@ -370,7 +373,7 @@ describe('concurrent pull request status reads', () => {
   it('keeps concurrent reads and cached results separate for different authenticated accounts', async () => {
     mocks.meta = { me: 'octocat', agentAccount: 'first-bot' }
     mocks.runFile.mockImplementation(async (command: string, args: string[]) => command === 'github-interface'
-      ? { stdout: JSON.stringify({ mergeable: true, status: args[3] === 'first-bot' ? 'green' : 'yellow' }), stderr: '' }
+      ? mergeableAnswer(args, () => ({ status: args[4] === 'first-bot' ? 'green' : 'yellow' }))
       : datastoreResult(args, 22))
 
     const first = handleGhBody({ operation: 'green_pr', org: 'alpha' })
@@ -380,7 +383,7 @@ describe('concurrent pull request status reads', () => {
 
     expect(firstResult.body).toEqual({ records: [{ repo: 'alpha/same', number: 22, status: 'green' }], held: [heldStatic(22, [])], errors: [] })
     expect(secondResult.body).toEqual({ records: [{ repo: 'alpha/same', number: 22, status: 'yellow' }], held: [heldStatic(22, [])], errors: [] })
-    expect(statusCalls().map(([, args]) => args[3]).sort()).toEqual(['first-bot', 'second-bot'])
+    expect(statusCalls().map(([, args]) => args[4]).sort()).toEqual(['first-bot', 'second-bot'])
     expect(await handleGhBody({ operation: 'green_pr', org: 'alpha' })).toEqual(secondResult)
     mocks.meta.agentAccount = 'first-bot'
     expect(await handleGhBody({ operation: 'green_pr', org: 'alpha' })).toEqual(firstResult)
@@ -395,7 +398,7 @@ describe('concurrent pull request status reads', () => {
     mocks.runFile.mockImplementation(async (command: string, args: string[]) => {
       if (command !== 'github-interface') return datastoreResult(args, number)
       if (failed && failure === 'transport') throw new Error('GitHub unavailable')
-      return { stdout: failed ? 'invalid JSON' : JSON.stringify({ mergeable: true, status: 'green' }), stderr: '' }
+      return failed ? { stdout: 'invalid JSON', stderr: '' } : mergeableAnswer(args, () => ({ status: 'green' }))
     })
 
     const [current, notices] = await Promise.all([

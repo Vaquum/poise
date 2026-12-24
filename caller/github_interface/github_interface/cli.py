@@ -47,6 +47,7 @@ behaviors:
   --create-pr-linked-issue PR --title TITLE --body BODY --token-user USER [--repository OWNER/REPO]
   --post-pr-comment PR --body BODY
   --mergeable PR
+  --mergeable --requests-json JSON --token-user USER
   --grey-ci-candidates --requests-json JSON --token-user USER
   --close-old-pr-if-ready PR --cutoff-ms TIMESTAMP --author USER --token-user USER [--repository OWNER/REPO]
   --rerun-grey-ci-if-ready PR --run-id ID --run-attempt N --expected-head SHA --author USER --token-user USER
@@ -93,7 +94,7 @@ def main() -> None:
     if len(argv) > 1 and argv[1] in ("-h", "--help"):
         _parser(argv[0]).print_help()
         return
-    batch = argv[0] in {"--requested-changes-addressed", "--review-activity-since"} and "--requests-json" in argv
+    batch = argv[0] in {"--requested-changes-addressed", "--review-activity-since", "--mergeable"} and "--requests-json" in argv
     if batch and len(argv) > 1 and not argv[1].startswith("-"):
         raise SystemExit("error: --requests-json cannot be combined with a pull request argument")
     if not batch and argv[0] not in {"--create-issue", "--current-pr", "--local-checkout-path", "--view-repos", "--list-test-files", "--review-context", "--merge-candidates", "--grey-ci-candidates", "--review-clearance"} and len(argv) < 2:
@@ -393,6 +394,7 @@ def _arguments(behavior: str) -> argparse.ArgumentParser:
 
     if behavior == "--mergeable":
         parser = argparse.ArgumentParser(prog="github-interface --mergeable PR")
+        parser.add_argument("--requests-json", default=argparse.SUPPRESS, help="batch requests; replaces the PR argument")
         parser.add_argument("--no-check-contexts", action="store_true",
                             help="skip check names; the rollup aggregate still decides")
         return parser
