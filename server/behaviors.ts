@@ -5608,20 +5608,25 @@ interface ApproveLaunch {
   dismissedRecovery?: boolean
 }
 
-// The approve-prs change gate (#488): --requested-changes-addressed costs
-// 2-5 core REST calls per PR per tick, which exhausts the bot's hourly
-// quota. A push, review, reply or comment moves the datastore's updated_at,
-// so a terminal no-op decision stays valid while updated_at and the local
-// inputs it consumed are unchanged. The ceiling bounds inputs the gate
-// cannot see, such as a thread resolution that leaves updated_at alone.
-const APPROVE_CHECK_CEILING_MS = 20 * 60_000
+// The change gate (#488): reading every open PR on every tick exhausts the
+// bot's hourly quota. --requested-changes-addressed costs 2-5 core REST calls
+// per PR, --review-activity-since a GraphQL point. A push, review, reply or
+// comment moves the datastore's updated_at, so a terminal no-op decision
+// stays valid while updated_at and the local inputs it consumed are
+// unchanged. The ceiling bounds inputs the gate cannot see, such as a thread
+// resolution that leaves updated_at alone.
+const CHECK_CEILING_MS = 20 * 60_000
+type GatedBehavior = 'approve-prs' | 'resolve-unblocking'
 
-interface ApproveCheckSnapshot {
+interface CheckSnapshot {
   reviewer: string
+  webhook: number
+}
+
+interface ApproveCheckSnapshot extends CheckSnapshot {
   basis: string | null
   dismissed: string | null
   packet: string | null
-  webhook: number
 }
 
 function approveCheckSnapshot(repo: string, number: number, reviewer: string): ApproveCheckSnapshot {
@@ -5634,23 +5639,19 @@ function approveCheckSnapshot(repo: string, number: number, reviewer: string): A
   }
 }
 
-function approveCheckGateKey(pr: DatastorePr): string {
-  return `${META_PREFIX}approve_prs_check:${pr.repo}#${pr.number}`
+function checkGateKey(behavior: GatedBehavior, pr: DatastorePr): string {
+  return `${META_PREFIX}${behavior.replace(/-/g, '_')}_check:${pr.repo}#${pr.number}`
 }
 
-function approveCheckFresh(pr: DatastorePr, snapshot: ApproveCheckSnapshot): boolean {
-  const raw = getMeta(approveCheckGateKey(pr))
+function checkFresh(behavior: GatedBehavior, pr: DatastorePr, snapshot: CheckSnapshot): boolean {
+  const raw = getMeta(checkGateKey(behavior, pr))
   if (!raw) return false
   try {
-    const watermark = JSON.parse(raw) as Partial<ApproveCheckSnapshot & { updated_at: unknown, at: unknown }>
+    const watermark = JSON.parse(raw) as Record<string, unknown>
     return typeof watermark.updated_at === 'string' && watermark.updated_at === pr.updated_at
       && typeof watermark.at === 'number' && Number.isFinite(watermark.at)
-      && Date.now() - watermark.at < APPROVE_CHECK_CEILING_MS
-      && watermark.reviewer === snapshot.reviewer
-      && (watermark.basis ?? null) === snapshot.basis
-      && (watermark.dismissed ?? null) === snapshot.dismissed
-      && (watermark.packet ?? null) === snapshot.packet
-      && (watermark.webhook ?? 0) === snapshot.webhook
+      && Date.now() - watermark.at < CHECK_CEILING_MS
+      && Object.entries(snapshot).every(([input, value]) => watermark[input] === value)
   } catch {
     return false
   }
@@ -5659,8 +5660,8 @@ function approveCheckFresh(pr: DatastorePr, snapshot: ApproveCheckSnapshot): boo
 // A watermark the gate can lose: a commit lost to a power cut only checks the
 // pull request again, so it never waits for the disk on the server's thread
 // (up to 0.8 s on production).
-function recordApproveCheck(pr: DatastorePr, snapshot: ApproveCheckSnapshot): void {
-  writeObservation(() => setMeta(approveCheckGateKey(pr), JSON.stringify({ ...snapshot, updated_at: pr.updated_at, at: Date.now() })))
+function recordCheck(behavior: GatedBehavior, pr: DatastorePr, snapshot: CheckSnapshot): void {
+  writeObservation(() => setMeta(checkGateKey(behavior, pr), JSON.stringify({ ...snapshot, updated_at: pr.updated_at, at: Date.now() })))
 }
 
 // A dismissed approval that never gets re-selected is invisible without a
@@ -5742,7 +5743,7 @@ async function tickApprovePrs(targets?: ReadonlySet<string>): Promise<void> {
         continue
       }
       if (readBehaviorFailure('approve-prs', `${key}:check`) !== null
-        || !approveCheckFresh(pr, snapshots.get(key)!)) {
+        || !checkFresh('approve-prs', pr, snapshots.get(key)!)) {
         clearApproveSkip(pr)
         stage1.push(pr)
       } else {
@@ -5759,7 +5760,7 @@ async function tickApprovePrs(targets?: ReadonlySet<string>): Promise<void> {
     const parkCheck = (pr: DatastorePr, reason: string) => {
       if (behaviorAborted()) return
       clearBehaviorFailure('approve-prs', `${pr.repo}#${pr.number}:check`, configuredReviewer(pr.author))
-      recordApproveCheck(pr, snapshots.get(`${pr.repo}#${pr.number}`)!)
+      recordCheck('approve-prs', pr, snapshots.get(`${pr.repo}#${pr.number}`)!)
       logApproveSkip(pr, `parked: ${reason}`)
     }
     progress.checksPending = stage1.length
@@ -6557,8 +6558,23 @@ async function tickResolveUnblocking(): Promise<void> {
   if (isPaused('resolve-unblocking')) return
   try {
     const prs = await listEligiblePrs('resolve-unblocking', author)
-    const ordered = orderByCursor(prs, 'behavior_resolve_unblocking_cursor').filter((pr) =>
-      behaviorRetryDue('resolve-unblocking', `${pr.repo}#${pr.number}:check`))
+    // The change gate leaves a PR with nothing to resolve unread until it
+    // changes. Snapshots are taken before the reads, so a webhook that lands
+    // during one opens the gate again.
+    const snapshots = new Map<string, CheckSnapshot>()
+    const park = (pr: DatastorePr) => {
+      if (!behaviorAborted()) recordCheck('resolve-unblocking', pr, snapshots.get(`${pr.repo}#${pr.number}`)!)
+    }
+    const ordered = orderByCursor(prs, 'behavior_resolve_unblocking_cursor').filter((pr) => {
+      const key = `${pr.repo}#${pr.number}`
+      const checkTarget = `${key}:check`
+      if (!behaviorRetryDue('resolve-unblocking', checkTarget)) return false
+      const snapshot = { reviewer: configuredReviewer(pr.author), webhook: latestPullWebhookSequence(pr.repo, pr.number) }
+      snapshots.set(key, snapshot)
+      return readBehaviorFailure('resolve-unblocking', checkTarget) !== null
+        || readResolveRecovery(checkTarget) !== null
+        || !checkFresh('resolve-unblocking', pr, snapshot)
+    })
     // A read cannot resolve anything. One batched pre-check per chunk finds
     // the PRs with unresolved conversations, so only those occupy the
     // mutation lock — and each chunk resolves before the next is read, so a
@@ -6603,6 +6619,7 @@ async function tickResolveUnblocking(): Promise<void> {
         if (activity.state !== 'OPEN' || activity.draft) {
           if (!retainResolveRecoveryUserAction(checkTarget, activity.draft ? 'pull request is draft' : 'pull request lifecycle is unknown')) {
             if (!behaviorAborted()) clearBehaviorFailure('resolve-unblocking', checkTarget, reviewer)
+            if (activity.draft) park(pr)
           }
           continue
         }
@@ -6611,6 +6628,7 @@ async function tickResolveUnblocking(): Promise<void> {
           // mutation never runs merely to clear the diagnostic.
           settleResolveRecoveryEndState(checkTarget, activity.headSha)
           if (!behaviorAborted()) clearBehaviorFailure('resolve-unblocking', checkTarget, reviewer)
+          park(pr)
           continue
         }
         // The resolve CLI re-verifies this gate itself and costs 3 core
@@ -6622,8 +6640,10 @@ async function tickResolveUnblocking(): Promise<void> {
           const reason = activity.activeChangeRequestAuthors.length > 0
             ? `changes requested by ${activity.activeChangeRequestAuthors.join(', ')} must be addressed before automatic resolution`
             : 'reviewer has not approved the current head'
-          if (!retainResolveRecoveryUserAction(checkTarget, reason)
-            && !behaviorAborted()) clearBehaviorFailure('resolve-unblocking', checkTarget, reviewer)
+          if (!retainResolveRecoveryUserAction(checkTarget, reason)) {
+            if (!behaviorAborted()) clearBehaviorFailure('resolve-unblocking', checkTarget, reviewer)
+            park(pr)
+          }
           continue
         }
         try { await requireOwnedHumanReviews(pr, reviewer, activity) }
@@ -7106,7 +7126,7 @@ async function tickMergePrs(): Promise<void> {
           : result.outcome === 'in_queue' ? 'waiting'
             : result.outcome as 'merged' | 'already_merged' | 'not_ready' | 'superseded'
         if (result.outcome === 'not_ready' && typeof result.review_context === 'string'
-          && result.review_context !== response.context_sha) setMeta(approveCheckGateKey(pr), '')
+          && result.review_context !== response.context_sha) setMeta(checkGateKey('approve-prs', pr), '')
         captureBehaviorOutcome({ nativeId: runId, state: result.outcome === 'superseded' ? 'superseded' : 'completed',
           activity: 'settled', stateSource: 'native', outcome: disposition,
           ...(result.outcome === 'enqueued'

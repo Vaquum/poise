@@ -25,6 +25,24 @@ function cliCalls(flag: string): unknown[][] {
   return mocks.runFile.mock.calls.filter(([, args]) => args[0] === flag)
 }
 
+// GitHub prices --review-activity-since at one GraphQL point per PR, batched or not.
+function activityReads(): number[] {
+  return cliCalls('--review-activity-since').flatMap(([, args]) => {
+    const list = args as string[]
+    return (JSON.parse(list[list.indexOf('--requests-json') + 1]!) as Array<{ number: number }>).map((request) => request.number)
+  })
+}
+
+async function deliverThreadWebhook(db: Awaited<ReturnType<typeof loadModules>>['database']): Promise<() => void> {
+  const webhooks = await import('../server/github-webhook-store')
+  const registration = webhooks.prepareWebhook(pr.repo)
+  db.db.prepare('UPDATE github_webhooks SET repository_id = 71 WHERE endpoint = ?').run(registration.endpoint)
+  const raw = Buffer.from(JSON.stringify({ repository: { id: 71, full_name: pr.repo }, pull_request: { number: pr.number } }))
+  const signature = 'sha256=' + createHmac('sha256', registration.secret).update(raw).digest('hex')
+  const delivery = randomUUID()
+  return () => { webhooks.receiveGithubWebhook(registration.endpoint, delivery, 'pull_request_review_thread', signature, raw) }
+}
+
 async function startApproving() {
   const { database: db, behaviors: runtime } = await loadModules()
   runtime.startBehaviorsRuntime()
@@ -156,21 +174,16 @@ describe('approve-prs change gate', () => {
     const other = pr.number + 1
     fixture.listedPrs = [pr, { ...pr, number: other, url: `https://github.com/${pr.repo}/pull/${other}` }]
     const { db, runtime } = await startApproving()
-    const webhooks = await import('../server/github-webhook-store')
-    const registration = webhooks.prepareWebhook(pr.repo)
-    db.db.prepare('UPDATE github_webhooks SET repository_id = 71 WHERE endpoint = ?').run(registration.endpoint)
+    const deliver = await deliverThreadWebhook(db)
     await runtime.runEnabledBehaviorsOnce()
     expect(coreRestCalls()).toBe(4)
 
-    const raw = Buffer.from(JSON.stringify({ repository: { id: 71, full_name: pr.repo }, pull_request: { number: pr.number } }))
-    const signature = 'sha256=' + createHmac('sha256', registration.secret).update(raw).digest('hex')
-    const delivery = randomUUID()
-    webhooks.receiveGithubWebhook(registration.endpoint, delivery, 'pull_request_review_thread', signature, raw)
+    deliver()
     await runtime.runEnabledBehaviorsOnce()
     expect(coreRestCalls()).toBe(6)
     const args = cliCalls('--requested-changes-addressed').at(-1)![1] as string[]
     expect(JSON.parse(args[args.indexOf('--requests-json') + 1])).toEqual([{ repository: pr.repo, number: pr.number }])
-    webhooks.receiveGithubWebhook(registration.endpoint, delivery, 'pull_request_review_thread', signature, raw)
+    deliver()
     await runtime.runEnabledBehaviorsOnce()
     expect(coreRestCalls()).toBe(6)
   })
@@ -245,6 +258,88 @@ describe('resolve-unblocking readiness precheck', () => {
       expect.any(Object),
     )
     expect(cliCalls('--head-sha')).toHaveLength(0)
+    expect(runtime.getBehaviorsRuntimeHealth().failures).toEqual([])
+  })
+
+  it.each<[string, Parameters<typeof arrangeCli>[2]]>([
+    ['nothing to resolve', {}],
+    ['a head without approval', { unresolvedConversationCount: 1 }],
+    ['a standing change request', { unresolvedConversationCount: 1, reviewerLatestState: 'APPROVED', reviewerLatestCommit: HEAD_SHA,
+      activeChangeRequestAuthors: ['person'] }],
+    ['a draft', { unresolvedConversationCount: 1, draft: true }],
+  ])('reads an unchanged PR with %s once, and again when its datastore row changes', async (_, activity) => {
+    arrangeCli(false, false, activity)
+    const { runtime } = await startResolving()
+
+    await runtime.runEnabledBehaviorsOnce()
+    await runtime.runEnabledBehaviorsOnce()
+    expect(activityReads()).toEqual([pr.number])
+    fixture.listedPrs = [{ ...pr, updated_at: '2026-07-15T12:01:00Z' }]
+    await runtime.runEnabledBehaviorsOnce()
+    expect(activityReads()).toEqual([pr.number, pr.number])
+    expect(cliCalls('--resolve-nonblocking-conversations-if-ready')).toHaveLength(0)
+    expect(runtime.getBehaviorsRuntimeHealth().failures).toEqual([])
+  })
+
+  it('resolves in the first tick after an approval reaches the datastore', async () => {
+    arrangeCli(false, false, { unresolvedConversationCount: 1 })
+    const { runtime } = await startResolving()
+    await runtime.runEnabledBehaviorsOnce()
+    expect(cliCalls('--resolve-nonblocking-conversations-if-ready')).toHaveLength(0)
+
+    arrangeCli(false, false, { unresolvedConversationCount: 1, reviewerLatestState: 'APPROVED', reviewerLatestCommit: HEAD_SHA,
+      resolveResolvedCount: 1, resolveUnresolvedCount: 0 })
+    fixture.listedPrs = [{ ...pr, updated_at: '2026-07-15T12:01:00Z' }]
+    await runtime.runEnabledBehaviorsOnce()
+    expect(cliCalls('--resolve-nonblocking-conversations-if-ready')).toHaveLength(1)
+    expect(runtime.getBehaviorsRuntimeHealth().failures).toEqual([])
+  })
+
+  it('reads again on every tick while an approved PR still waits for its checks', async () => {
+    arrangeCli(false, false, { unresolvedConversationCount: 1, reviewerLatestState: 'APPROVED', reviewerLatestCommit: HEAD_SHA,
+      resolveResolvedCount: 0, resolveUnresolvedCount: 1, resolveBlockers: ['checks are not green'] })
+    const { runtime } = await startResolving()
+
+    for (let tick = 0; tick < 3; tick++) await runtime.runEnabledBehaviorsOnce()
+    expect(activityReads()).toHaveLength(3)
+    expect(cliCalls('--resolve-nonblocking-conversations-if-ready')).toHaveLength(3)
+  })
+
+  it('reads again after a signed thread webhook without a datastore update', async () => {
+    arrangeCli(false)
+    const other = pr.number + 1
+    fixture.listedPrs = [pr, { ...pr, number: other, url: `https://github.com/${pr.repo}/pull/${other}` }]
+    const { db, runtime } = await startResolving()
+    const deliver = await deliverThreadWebhook(db)
+    await runtime.runEnabledBehaviorsOnce()
+    expect(activityReads().sort()).toEqual([pr.number, other])
+
+    deliver()
+    await runtime.runEnabledBehaviorsOnce()
+    expect(activityReads().slice(2)).toEqual([pr.number])
+  })
+
+  it('retries a failed check on unchanged input instead of gating it', async () => {
+    vi.useFakeTimers()
+    const start = Date.parse('2026-07-15T12:00:00Z')
+    vi.setSystemTime(start)
+    arrangeCli(false)
+    const { runtime } = await startResolving()
+    await runtime.runEnabledBehaviorsOnce()
+    expect(activityReads()).toHaveLength(1)
+
+    arrangeCli(false, false, { headSha: 'malformed' })
+    fixture.listedPrs = [{ ...pr, updated_at: '2026-07-15T12:01:00Z' }]
+    await runtime.runEnabledBehaviorsOnce()
+    expect(runtime.getBehaviorsRuntimeHealth().failures).toEqual([
+      expect.objectContaining({ behavior: 'resolve-unblocking', target: `${pr.repo}#17:check` }),
+    ])
+    // The row returns to the one the gate last accepted: a failure still wins.
+    fixture.listedPrs = [pr]
+    arrangeCli(false)
+    vi.setSystemTime(start + 61_000)
+    await runtime.runEnabledBehaviorsOnce()
+    expect(activityReads()).toHaveLength(3)
     expect(runtime.getBehaviorsRuntimeHealth().failures).toEqual([])
   })
 })
@@ -339,6 +434,8 @@ describe('hourly core REST budget', () => {
     }
 
     expect(coreRestCalls()).toBeLessThanOrEqual(1000)
+    // Three reads per PR in the hour, one per staleness ceiling, not sixty.
+    expect(activityReads()).toHaveLength(20 * 3)
     expect(runtime.getBehaviorsRuntimeHealth().failures).toEqual([])
   }, 120_000)
 })
