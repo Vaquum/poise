@@ -302,6 +302,13 @@ is `CLEAN`, has no merge queue and has no check rollup. Its successful receipt
 records `checks_not_required: true` alongside `checks_present: false`. The
 native chain continues to require checks.
 
+Its sweep reads a pull request's review state from GitHub only when an earlier
+answer may no longer hold. Once a read finds nothing to resolve, that pull
+request stays unread until its index row changes, a webhook names it, its
+reviewer changes or 20 minutes pass. A failed check, a retained recovery and an
+approved pull request with conversations left to resolve are read on every sweep.
+`approve-prs` parks its no-op decisions the same way.
+
 Before Caller starts, an admitted resolution persists its target,
 actor, head and shared direct-run/firing/diagnostic identity. Every post-admission exit,
 including deadline cancellation, disable and access holds, retains recovery
