@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { behaviorErrorMessage, behaviorIncidentDiagnostics } from '../server/behavior-diagnostics'
 import type { LogEntry } from '../server/agent'
+import { behaviorDiagnosticGroups } from '../src/behavior-diagnostics'
+import type { BehaviorDiagnostics } from '../src/behaviors'
 import type { BehaviorDeadLetter, BehaviorLaunchClaim } from '../server/db'
 
 afterEach(() => vi.unstubAllEnvs())
@@ -182,5 +184,52 @@ describe('retained incident actionability', () => {
       { ...launch, launchCallId: null, launchCorrelationId: 'unrelated-launch', launchQuarantine: 'invalid_result', launchError: 'Unrelated fault' },
     ])
     expect(result[0]).toMatchObject({ error: incident.error, diagnostic: { severity: 'warning', code: 'held_result' } })
+  })
+
+  describe('of a first review that stopped for good', () => {
+    const link = { root_call: 'e'.repeat(32), generation: 3, basis: 'b'.repeat(64), slot: 'primary' }
+    const next = 'Push a commit, or replay the run in Observe, to review it again.'
+    const stop = (error: string, changes: Partial<LogEntry> = {}): LogEntry => ({ ...call, outcome: 'incomplete',
+      error_code: 'review_continuation_held', error, artifact: { phase: 'reviewing', review_resume: link }, ...changes })
+    const saved = (progress: Record<string, unknown>): LogEntry => stop('', { id: link.root_call, correlation_id: 'first-launch',
+      artifact: { phase: 'reviewing', review_resume: link, review_progress: { phase: 'held', owner: null, generation: 3, ...progress } } })
+    const status = (failed: LogEntry, ...others: LogEntry[]) =>
+      behaviorIncidentDiagnostics([{ ...incident, error: failed.error }], { entries: [failed, ...others], quarantined: [] })[0]!
+    const refusal = `saved review already exists; resume ${link.root_call}:3`
+
+    it('names the cause and the way to get it reviewed', () => {
+      const result = status(stop('a source line exceeds the unit by 812 bytes.'))
+      expect(result).toMatchObject({ error: `Review stopped: a source line exceeds the unit by 812 bytes. ${next}`,
+        diagnostic: { severity: 'warning', code: 'review_stopped' } })
+      // The app shows that sentence as it is, once.
+      expect(behaviorDiagnosticGroups({ status: 'ok', agentLogsError: null, failures: [], holds: [], deadLetters: [result],
+        datastore: { status: 'healthy', checkedAt: '', ageSeconds: 1, lastSuccessAt: '', error: null },
+        identity: { status: 'valid', actor: 'review-bot', error: null } } as unknown as BehaviorDiagnostics))
+        .toEqual([expect.objectContaining({ code: 'review_stopped', scope: 'acme/repo#18', message: result.error })])
+    })
+    it('names what stopped the saved review, not the refused launch', () => {
+      expect(status(stop(refusal), saved({ reason: 'cumulative review time exhausted; needs attention' })).error)
+        .toBe(`Review stopped: cumulative review time exhausted; needs attention. ${next}`)
+    })
+    it('keeps the way out when the cause is long, and redacts it', () => {
+      vi.stubEnv('GH_TOKEN', 'stopped-secret-value')
+      const { error } = status(stop(`stopped-secret-value ${'x'.repeat(400)}`))
+      expect(error).toMatch(/^Review stopped: \[redacted\] x+…\. Push a commit/)
+      expect(error).not.toContain('stopped-secret-value')
+      expect(error.length).toBeLessThanOrEqual(300)
+    })
+    it.each([
+      ['Poise restarts it itself', stop('material review basis changed before submission; inspect the current review inputs')],
+      ['Poise retries its checkpoint', stop('review checkpoint validation failed: inspection checkpoint is incomplete')],
+      ['it may have been published', stop('publication outcome is unknown', { review_id: 91 })],
+      ['the saved review may still publish', stop(refusal), saved({ phase: 'finalizing', owner: 'f'.repeat(32), reason: 'publishing' })],
+      ['the saved review cannot be read', stop(refusal)],
+      ['it is an approval', stop('a source line exceeds the unit by 812 bytes', { behavior: 'pr_approve' })],
+      ['the evidence belongs to another launch', stop('a source line exceeds the unit by 812 bytes', { correlation_id: 'other' })],
+    ] as Array<[string, LogEntry, LogEntry?]>)('does not call it stopped when %s', (_name, failed, other) => {
+      const result = status(failed, ...other ? [other] : [])
+      expect(result.error).toBe(failed.error)
+      expect(result.diagnostic).toEqual({ severity: 'warning', code: 'held_result' })
+    })
   })
 })

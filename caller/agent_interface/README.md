@@ -737,13 +737,15 @@ An immediate SQLite transaction claims the generation before work. A previous
 claimant must have settled its native resources; stale generations cannot spend,
 checkpoint, finalize or publish.
 
-For a released budget hold, a bounded read-only probe compares the current
+For a released hold, a bounded read-only probe compares the current
 packet, policy, priority, instructions, scope and round with the original
-analysis identity. A changed input can be admitted on the next observation;
-an unchanged input does not start a provider. Legacy holds can use their
-retained analysis hash even when their original packet is unavailable; that
+analysis identity. It covers a standalone review or approval whatever stopped
+it, and a behavior chain's budget holds. A changed input can be admitted on the
+next observation; an unchanged input does not start a provider. Legacy holds
+can use their retained analysis hash even when their original packet is unavailable; that
 evidence gap is reported separately. A changed head uses the normal new-head
-admission. Stops, unproven resource release and uncertain publication remain held.
+admission. Operator stops, unproven resource release and uncertain publication
+remain held.
 
 `github-interface --pr-review PR --manifest-only` returns bounded context and the
 required file inventory, separately from declared exclusions, with incomplete
