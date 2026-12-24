@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { parseBehaviorLedgerArguments, runBehaviorLedgerCli } from '../server/behavior-ledger-cli'
 import { computePrBlocker, parsePrStatusRead, type BlockerInput } from '../server/behavior-pr-status'
 import { REVIEW_BUDGET_STOPPED } from '../server/behavior-diagnostics'
-import { HEAD_SHA, NEXT_HEAD_SHA, agentLog, arrangeCli, fixture, loadModules, mocks, pr, recordCompletedInitialReview } from './behaviors-runtime-fixture'
+import { HEAD_SHA, NEXT_HEAD_SHA, agentLog, arrangeCli, fixture, loadModules, mocks, pr, recordCompletedInitialReview, type ReviewActivityFixture } from './behaviors-runtime-fixture'
 import { prGroup } from '../src/ui/places/overview/entries'
 import { phaseOf, toItem } from '../src/ui/places/board/model'
 
@@ -398,20 +398,41 @@ describe('readPrStatus', () => {
     expect(mocks.spawnDetached).not.toHaveBeenCalled()
   })
 
-  it('shows a wait for the author only where one was chosen and only until it ends', async () => {
+  it('shows a wait for the author only while the approval sweep keeps one', async () => {
     const { db, runtime, status } = await setup()
-    const now = Date.now()
-    const reviewed = now - 60_000
-    recordCompletedInitialReview(db, { headSha: HEAD, completedAt: new Date(reviewed).toISOString(), deferredFindings: AUTHOR_WAIT.filed })
-    await (await import('../server/agent')).fetchAgentLogSnapshot()
-    seedCache(runtime, new Date(now).toISOString(), { reviewDecision: 'REVIEW_REQUIRED' })
-    const line = async (at: number) => (await status.readPrStatus(50, at)).rows[0].blocker.line
-
-    expect(await line(now)).toMatch(/^awaiting review of /)
+    const activity: ReviewActivityFixture = {}
+    arrangeCli(false, false, activity)
+    db.setMeta('behavior_approve_prs_enabled', '1')
     runtime.setAwaitAuthorRepositories([pr.repo])
-    const ends = `${new Date(reviewed + runtime.AUTHOR_ANSWER_WAIT_MS).toISOString().slice(11, 16)}Z`
-    expect(await line(now)).toBe(`approval waits until ${ends} for the author to answer issue #18`)
-    expect(await line(reviewed + runtime.AUTHOR_ANSWER_WAIT_MS)).toMatch(/^awaiting review of /)
+    const now = Date.now()
+    const iso = (at: number) => new Date(at).toISOString()
+    const ends = now - 60_000 + runtime.AUTHOR_ANSWER_WAIT_MS
+    recordCompletedInitialReview(db, { headSha: HEAD, completedAt: iso(now - 60_000), deferredFindings: AUTHOR_WAIT.filed })
+    seedCache(runtime, iso(now), { reviewDecision: 'REVIEW_REQUIRED' })
+    const line = async (at = now) => {
+      status.resetPrStatusCaches()
+      return (await status.readPrStatus(50, at)).rows[0].blocker.line
+    }
+    const waits = `approval waits until ${iso(ends).slice(11, 16)}Z for the author to answer issue #18`
+    const reviewed = /^awaiting review of /
+
+    expect(await line()).toMatch(reviewed)
+    await runtime.runEnabledBehaviorsOnce()
+    expect(await line()).toBe(waits)
+    expect(await line(ends)).toMatch(reviewed)
+
+    // Something happened: only the next check can tell whether it was the answer.
+    fixture.listedPrs = [{ ...pr, updated_at: iso(now + 1_000) }]
+    expect(await line()).toMatch(reviewed)
+    await runtime.runEnabledBehaviorsOnce()
+    expect(await line()).toBe(waits)
+
+    // Answered, but another reviewer's change request still holds the approval.
+    fixture.listedPrs = [{ ...pr, updated_at: iso(now + 2_000) }]
+    Object.assign(activity, { authorLatestReplyAt: iso(now + 2_000), activeChangeRequestAuthors: ['someone'] })
+    await runtime.runEnabledBehaviorsOnce()
+    expect(await line()).toMatch(reviewed)
+    expect(mocks.spawnDetached).not.toHaveBeenCalled()
   })
 
   it('shows an approval check failure alongside changes requested and clears it after a successful no-op', async () => {
