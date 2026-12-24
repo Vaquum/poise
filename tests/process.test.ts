@@ -18,6 +18,7 @@ import {
   type CallerAccounts,
 } from '../server/process'
 import { spawnWorker } from '../server/chat/worker'
+import { tightestGraphqlWindow } from '../server/github-graphql-quota'
 
 function processExists(pid: number): boolean {
   try {
@@ -1120,6 +1121,44 @@ describe('GitHub accounts for Caller', () => {
   it('still lets a call name an account explicitly', async () => {
     setCallerAccounts(() => ({ GITHUB_INTERFACE_USER: 'octocat', GITHUB_INTERFACE_AGENT_USER: 'review-bot' }))
     expect(await accountsOf('agent-interface', { GITHUB_INTERFACE_AGENT_USER: 'named-bot' })).toEqual({ person: 'octocat', agent: 'named-bot' })
+  })
+})
+
+describe('GraphQL quota windows from Caller', () => {
+  let root = ''
+  beforeEach(async () => { root = await mkdtemp(join(tmpdir(), 'poise-caller-quota-')) })
+  afterEach(async () => {
+    vi.unstubAllEnvs()
+    await rm(root, { recursive: true, force: true })
+  })
+
+  it('takes the window from every run that knows its account and keeps it out of the stderr', async () => {
+    const reset = Math.floor(Date.now() / 1000) + 600
+    const program = (account: string, code: number) => ['-e', `
+      if (process.env.POISE_REPORT_GITHUB_USAGE === '1') process.stderr.write('POISE_GRAPHQL_QUOTA ${account} 5000 7 ${reset}\\n')
+      process.stderr.write('kept\\n')
+      process.exitCode = ${code}`]
+    const datastore = await namedNode(root, 'github-datastore')
+    const cli = await namedNode(root, 'github-interface')
+
+    await runFile(cli, program('local', 0))
+    expect(tightestGraphqlWindow('local')).toBeNull()
+
+    vi.stubEnv('POISE_MODE', 'service')
+    expect((await runFile(cli, program('poller', 0))).stderr).toBe('kept\n')
+    expect(tightestGraphqlWindow('poller')).toEqual({ limit: 5000, remaining: 7, reset })
+    expect((await runFile(datastore, program('-', 0), { githubAccount: 'Syncer' })).stderr).toBe('kept\n')
+    expect(tightestGraphqlWindow('syncer')).toEqual({ limit: 5000, remaining: 7, reset })
+    // The refused run is the one that finds the budget empty.
+    await expect(runFile(datastore, program('-', 1), { githubAccount: 'refused', reportFailure: false })).rejects.toMatchObject({ stderr: 'kept\n' })
+    expect(tightestGraphqlWindow('refused')).toEqual({ limit: 5000, remaining: 7, reset })
+  })
+
+  it('asks nothing of a datastore run that names no account', async () => {
+    vi.stubEnv('POISE_MODE', 'service')
+    const datastore = await namedNode(root, 'github-datastore')
+    const { stdout } = await runFile(datastore, ['-e', 'process.stdout.write(String(process.env.POISE_REPORT_GITHUB_USAGE))'])
+    expect(stdout).toBe('undefined')
   })
 })
 

@@ -1,8 +1,10 @@
+import io
 import json
 import os
 import subprocess
 import sys
 import unittest
+from contextlib import redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from unittest.mock import call, patch
@@ -156,6 +158,40 @@ class PooledGraphQLTest(unittest.TestCase):
             with self.assertRaises(json.JSONDecodeError):
                 GitHubClient(http=http).graphql(QUERY)
         sleep.assert_not_called()
+
+    def test_reports_the_quota_windows_its_reads_were_charged_to_when_asked(self) -> None:
+        # GitHub alternates between windows; a refused read names the empty one.
+        script = [(200, "40", "2000000000"), (200, "4900", "2000001800"), (200, "41", "2000000000"), (403, "0", "2000000000")]
+        for asked, expected in (("1", "POISE_GRAPHQL_QUOTA - 5000 0 2000000000\nPOISE_GRAPHQL_QUOTA - 5000 4900 2000001800\n"), ("", "")):
+            replies = iter(script)
+
+            def reply(_request):
+                status, remaining, reset = next(replies)
+                payload = {"data": DATA} if status == 200 else {"message": "API rate limit exceeded for user"}
+                return httpx.Response(status, json=payload, headers={
+                    "X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": remaining, "X-RateLimit-Reset": reset})
+
+            errors = io.StringIO()
+            http = httpx.Client(transport=httpx.MockTransport(reply))
+            with self.subTest(asked=asked), patch.dict(os.environ, {**ENV, "POISE_REPORT_GITHUB_USAGE": asked}, clear=True), \
+                    patch("github_datastore.github_api._uses_cli_transport", return_value=False), \
+                    patch("httpx.Client", return_value=http), redirect_stderr(errors):
+                with self.assertRaises(GitHubRateLimitError), datastore_github_client() as client:
+                    for _ in script:
+                        client.graphql(QUERY)
+            self.assertEqual(errors.getvalue(), expected)
+
+    def test_reports_quota_windows_through_the_cli_transport(self) -> None:
+        answer = subprocess.CompletedProcess(["gh"], 0, stderr="", stdout=(
+            "HTTP/2.0 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 12\r\nX-RateLimit-Reset: 2000000000\r\n\r\n"
+            + json.dumps({"data": DATA})))
+        errors = io.StringIO()
+        with patch.dict(os.environ, {**ENV, "POISE_REPORT_GITHUB_USAGE": "1"}, clear=True), \
+                patch("github_datastore.github_api._uses_cli_transport", return_value=True), \
+                patch("github_datastore.github_api.subprocess.run", return_value=answer), redirect_stderr(errors):
+            with datastore_github_client() as client:
+                self.assertEqual(client.graphql(QUERY), DATA)
+        self.assertEqual(errors.getvalue(), "POISE_GRAPHQL_QUOTA - 5000 12 2000000000\n")
 
     def test_rate_limit_stops_requests_and_denials_do_not_retry(self) -> None:
         for status, payload, error in [

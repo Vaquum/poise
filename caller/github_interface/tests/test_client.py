@@ -80,6 +80,22 @@ class TestClientRetrySemantics(IsolatedAsyncioTestCase):
         await self.client.graphql("query {}", {})
         self.assertEqual(self.client.successful_core_requests, 1)
 
+    async def test_keeps_the_fewest_points_left_in_each_graphql_window(self):
+        self.client.report_core_usage = True
+        for remaining, reset in (("40", "2000000000"), ("4900", "2000001800"), ("38", "2000000000"), ("39", "2000000000")):
+            reply = _response(200, {"data": {}})
+            reply.headers.update({"x-ratelimit-resource": "graphql", "x-ratelimit-limit": "5000",
+                                  "x-ratelimit-remaining": remaining, "x-ratelimit-reset": reset})
+            self.script.append(reply)
+        core = _response(200, {})
+        core.headers.update({"x-ratelimit-resource": "core", "x-ratelimit-limit": "5000",
+                             "x-ratelimit-remaining": "1", "x-ratelimit-reset": "2000000000"})
+        self.script.append(core)
+        for _ in range(4):
+            await self.client.graphql("query {}", {})
+        await self.client.get("/repos/o/r/pulls/1")
+        self.assertEqual(self.client.graphql_windows, {"2000000000": (5000, 38), "2000001800": (5000, 4900)})
+
     async def test_conditional_polling_leaves_modeled_quota_for_unrelated_traffic(self):
         # Twenty active reviews, a one-minute window, 54 changes and 300
         # unrelated REST calls. The 304 control consumes secondary points but

@@ -6,6 +6,7 @@ import { GH_STORED_ACCOUNTS_ENV } from './accounts/clis'
 import { observeApprovalDiscovery, quotaRiskKey as riskKey } from './quota-risk'
 import { openAlerts, raiseAlert, resolveAlert, updateAlertDetails } from './alerts/store'
 import { getMeta, setMeta, writeObservation } from './db'
+import { tightestGraphqlWindow } from './github-graphql-quota'
 import { runFile } from './process'
 import { getNotificationSettings, getSettings, knownTimeZone } from './settings'
 import { zonedTime } from '../src/clock'
@@ -40,17 +41,25 @@ function object(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>
 }
 
+function quotaRow(value: unknown, label: string): { limit: number, used: number, remaining: number, reset: number } {
+  const { limit, used, remaining, reset } = object(value)
+  if (![limit, used, remaining, reset].every((n) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0)
+    || typeof limit !== 'number' || typeof used !== 'number' || typeof remaining !== 'number' || typeof reset !== 'number'
+    || limit > 1_000_000 || used + remaining !== limit || reset > 8_640_000_000_000) throw new Error(`Invalid GitHub ${label} quota`)
+  return { limit, used, remaining, reset }
+}
+
 export function quotaBuckets(value: unknown, login: string, now: number): GithubQuotaBucket[] {
   const resources = object(object(value).resources)
   if (!resources.core) throw new Error('GitHub quota response is missing REST API limits')
   const histories: Array<[string, string]> = []
   const buckets = Object.entries(RESOURCES).flatMap(([resource, label]): GithubQuotaBucket[] => {
     if (resources[resource] === undefined) return []
-    const row = object(resources[resource])
-    const { limit, used, remaining, reset } = row
-    if (![limit, used, remaining, reset].every((n) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0)
-      || typeof limit !== 'number' || typeof used !== 'number' || typeof remaining !== 'number' || typeof reset !== 'number'
-      || limit > 1_000_000 || used + remaining !== limit || reset > 8_640_000_000_000) throw new Error(`Invalid GitHub ${label} quota`)
+    const reported = quotaRow(resources[resource], label)
+    // The endpoint reports one GraphQL window; the one with fewest points left blocks first.
+    const window = resource === 'graphql' ? tightestGraphqlWindow(login, now) : null
+    const { limit, used, remaining, reset } = window && window.remaining < reported.remaining
+      ? { ...window, used: window.limit - window.remaining } : reported
     const key = `${PREFIX}samples:${login}:${resource}`
     const stored = getMeta(key)
     const history = stored ? JSON.parse(stored) as Sample[] : []

@@ -414,6 +414,16 @@ and the browser tab is visible. The server shares concurrent reads and a
 `GET /rate_limit` does not consume GitHub's primary API quota; it can count
 toward secondary limits. See [GitHub's rate-limit documentation](https://docs.github.com/en/rest/rate-limit/rate-limit).
 
+GitHub charges an account's GraphQL points to more than one hourly window, and
+`GET /rate_limit` reports only one of them. It can show thousands of points left
+while another window refuses every query. Caller's `github-interface` and
+`github-datastore` read the window from the headers of each GraphQL answer they
+already receive and hand it to the server on stderr. The GraphQL budget, its
+reset, rate, risk and alerts follow the live window with the fewest points left,
+whichever source reported it. This adds no GitHub request. The server keeps these
+windows in memory: after a restart the endpoint's window stands until the next
+GraphQL answer.
+
 Each budget shows 24 stacked hourly columns (including this hour) for used
 and remaining quota, normalized to its limit. The latest observation in each
 hour is retained for seven days across restarts. Missing hours are empty, never
