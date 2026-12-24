@@ -19,6 +19,7 @@ export const DIAGNOSTIC_PLACEMENT = {
   approval_blocked_unresolved_conversations: { rail: 'warning', logging: 'warning' },
   review_packet_too_large: { rail: 'warning', logging: 'error' }, model_output_limit: { rail: 'warning', logging: 'error' },
   review_contract_violation: { rail: 'warning', logging: 'error' }, review_recovery_failed: { rail: 'warning', logging: 'error' }, review_budget_exhausted: { rail: 'warning', logging: 'error' },
+  review_stopped: { rail: 'warning', logging: 'source' },
   runtime_status_unknown: { rail: 'warning', logging: 'warning' },
   datastore_stale: { rail: 'warning', logging: 'warning' },
 } as const satisfies Record<string, { rail: DiagnosticSeverity; logging: 'excluded' | 'source' | 'warning' | 'error' }>
@@ -84,7 +85,7 @@ export function isRepoAccessDenied(error: string): boolean {
 
 export function classifyBehaviorDiagnostic(error: string, options: DiagnosticOptions = {}): DiagnosticClassification {
   const blockingCode = ['invalid_agent_result', 'review_provider_blocked', 'review_packet_too_large',
-    'review_contract_violation', 'review_recovery_failed', 'review_budget_exhausted', 'model_output_limit',
+    'review_contract_violation', 'review_recovery_failed', 'review_budget_exhausted', 'review_stopped', 'model_output_limit',
     'approval_blocked_unresolved_conversations']
     .includes(options.errorCode ?? '')
   if (options.held || blockingCode) return diagnosticClassification(blockingCode ? options.errorCode! : 'held_result')

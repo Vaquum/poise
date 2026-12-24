@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { agentLog, arrangeCli, fixture, HEAD_SHA, loadModules, mocks, pr, recordCompletedInitialReview, resetLogCache, restartModules } from './behaviors-runtime-fixture'
+import { agentLog, arrangeCli, fixture, HEAD_SHA, loadModules, mocks, NEXT_HEAD_SHA, pr, recordCompletedInitialReview, resetLogCache, restartModules } from './behaviors-runtime-fixture'
 
 const model = 'gpt-6-astra-ultra'
 const mismatch = 'material review basis changed; saved analysis and repair verifications are invalid'
@@ -237,6 +237,181 @@ describe('verified replacement of a stale continuation', () => {
       expect(mocks.spawnDetached).toHaveBeenCalledTimes(3)
       expect(mocks.spawnDetached.mock.lastCall![1]).toContain('--pr-approve')
       expect(mocks.spawnDetached.mock.lastCall![1]).not.toContain('--resume-review')
+    } finally { vi.unstubAllEnvs() }
+  })
+})
+
+describe('a stopped first review', () => {
+  const other = 'muse-spark-1.3-contributor-max'
+  const noProgress = 'same immutable review unit made no validated advancement in two attempts'
+  const launches = () => mocks.spawnDetached.mock.calls.map(([, args]) => (args as string[])[(args as string[]).indexOf('--model') + 1])
+
+  async function start() {
+    vi.stubEnv('POISE_NATIVE_CONTROL', 'fixture')
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date(times.firstStarted))
+    arrangeCli(false, false, { headSha: HEAD_SHA, reviewerReviewIdsSince: [] })
+    mocks.spawnDetached.mockResolvedValue(undefined)
+    const { database, behaviors } = await loadModules()
+    database.setMeta('me', pr.author)
+    database.setMeta('models', JSON.stringify({ slots: { primary: model, secondary: other },
+      places: { pr_review: { slot: 'primary' }, pr_approve: { slot: 'primary' } } }))
+    database.setMeta('behavior_review_new_prs_keyver', '3')
+    database.setMeta('behavior_review_new_prs_enabled', '1')
+    database.recordSeen('review-new-prs', '__snapshot_v3__')
+    const sweep = async (minutes = 0) => {
+      vi.setSystemTime(Date.now() + minutes * 60_000)
+      await resetLogCache()
+      await behaviors.runEnabledBehaviorsOnce()
+    }
+    // Ends the running review the way Caller does when it stops one and keeps it.
+    const stop = (id: string, call: Record<string, unknown>, progress: Record<string, unknown> = {}) => {
+      const claim = database.listBehaviorLaunchClaims('review-new-prs')[0]
+      vi.setSystemTime(Date.now() + 1_000)
+      const ended = new Date().toISOString()
+      const link = { root_call: id, generation: 3, basis: id.slice(0, 1).repeat(64), slot: claim.launchReviewSlot }
+      const row = agentLog({ id, model: launches().at(-1), correlation_id: claim.launchCorrelationId, actor: claim.launchActor,
+        source: claim.launchSource, status: 'failed', action: 'not_started', outcome: 'incomplete',
+        started_at: claim.launchRequestedAt, started_at_precise: claim.launchRequestedAt, completed_at: ended,
+        resources_settled_at: ended, resource_ownership: ownership, ...call,
+        artifact: { phase: 'reviewing', review_resume: link, review_progress: { phase: 'held', owner: null, generation: 3,
+          basis: link.basis, last_call: id, reason: call.error, ...progress } } })
+      fixture.agentLogs.push(row)
+      return row
+    }
+    return { database, behaviors, sweep, stop }
+  }
+
+  // The first reviewer's provider fails, the second one's review stops, and
+  // then the first reviewer is due for its recovery probe.
+  async function alternate(progress?: Record<string, unknown>) {
+    const run = await start()
+    await run.sweep()
+    const first = run.stop('a'.repeat(32), { outcome: 'preflight_failed', error_code: 'review_provider_exit', error: 'codex review failed: exit status 1' }, progress)
+    await run.sweep()
+    await run.sweep()
+    expect(launches()).toEqual([model, other])
+    run.stop('b'.repeat(32), { error_code: 'review_continuation_held', error: noProgress })
+    await run.sweep()
+    let changed = false
+    const probes: string[] = []
+    const previous = mocks.runFile.getMockImplementation()!
+    mocks.runFile.mockImplementation(async (command: string, args: string[], options?: { cwd?: string }) => {
+      if (command !== 'agent-interface' || args[0] !== '--probe-held-review') return previous(command, args, options)
+      const held = fixture.agentLogs.find(row => row.id === args[args.indexOf('--root') + 1])!
+      const link = (held.artifact as { review_resume: Record<string, unknown> }).review_resume
+      probes.push(String(held.model))
+      return { stdout: JSON.stringify({ root: held.id, last_call: held.id, generation: link.generation, basis: link.basis, slot: link.slot,
+        actor: held.actor, behavior: held.behavior, repository: held.repo, number: held.pr_id, head: HEAD_SHA, model: held.model,
+        source: held.source, changed, old_input_sha: 'd'.repeat(64), input_sha: (changed ? 'e' : 'd').repeat(64), basis_available: true }), stderr: '' }
+    })
+    return { ...run, first, probes, change: () => { changed = true } }
+  }
+
+  it('is not launched again on the same inputs when another reviewer comes due', async () => {
+    const { database, sweep, probes } = await alternate()
+    try {
+      await sweep(5)
+      for (let minute = 0; minute < 25; minute += 5) await sweep(5)
+      expect(launches()).toEqual([model, other])
+      expect(probes).toEqual([model])
+      expect(database.getFailedBehaviorLaunch('review-new-prs', `${pr.repo}#${pr.number}`)?.launchCallId).toBe('b'.repeat(32))
+      // An updated pull request is checked at once, an untouched one every hour.
+      fixture.listedPrs = [{ ...pr, updated_at: '2026-11-20T11:30:00Z' }]
+      await sweep(1)
+      expect(probes).toHaveLength(2)
+      await sweep(1)
+      expect(probes).toHaveLength(2)
+      await sweep(61)
+      expect(probes).toHaveLength(3)
+      expect(launches()).toEqual([model, other])
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  it('starts fresh once when its inputs changed', async () => {
+    const { sweep, change } = await alternate()
+    try {
+      change()
+      await sweep(5)
+      await sweep()
+      await sweep()
+      expect(launches()).toEqual([model, other, model])
+      expect(mocks.spawnDetached.mock.lastCall![1]).not.toContain('--resume-review')
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  it('starts fresh on a new commit without waiting for the input check', async () => {
+    const { sweep } = await alternate()
+    try {
+      const previous = mocks.runFile.getMockImplementation()!
+      arrangeCli(false, false, { headSha: NEXT_HEAD_SHA, reviewerReviewIdsSince: [] })
+      const pushed = mocks.runFile.getMockImplementation()!
+      mocks.runFile.mockImplementation((command: string, args: string[], options?: { cwd?: string }) =>
+        args[0] === '--probe-held-review' ? previous(command, args, options) : pushed(command, args, options))
+      await sweep(5)
+      await sweep()
+      expect(launches()).toEqual([model, other, model])
+      expect(mocks.spawnDetached.mock.lastCall![1]).toContain(NEXT_HEAD_SHA)
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  it.each([
+    ['kept no review', { phase: 'analyzing', owner: 'a'.repeat(32) }],
+    ['may still be publishing', { phase: 'finalizing', owner: 'a'.repeat(32), finalization: { step: 'ready' } }],
+    ['can continue on the same inputs', { reason: 'material review basis changed before submission; inspect the current review inputs' }],
+  ])('leaves a reviewer that %s to its own launch', async (_name, progress) => {
+    const { sweep, probes } = await alternate(progress)
+    try {
+      await sweep(5)
+      await sweep()
+      expect(launches()).toEqual([model, other, model])
+      expect(probes).toEqual([])
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  it('leaves the recovery probe to a pull request that can use it', async () => {
+    const { database, sweep, stop } = await start()
+    try {
+      await sweep()
+      stop('a'.repeat(32), { error_code: 'review_continuation_held', error: noProgress })
+      await sweep()
+      database.setMeta(`behavior_review_new_prs_failure:reviewer:${model}`, JSON.stringify({ kind: 'operation', consecutiveFailures: 1,
+        lastFailureAtMs: Date.now(), nextRetryAtMs: Date.now() + 60_000, error: 'its provider failed before the verdict' }))
+      fixture.listedPrs = [pr, { ...pr, number: 18, url: 'https://github.com/Vaquum/poise-test/pull/18' }]
+      // The held pull request is prepared first, so it is also claimed first.
+      const previous = mocks.runFile.getMockImplementation()!
+      let ready = () => {}
+      const held = new Promise<void>(resolve => { ready = resolve })
+      mocks.runFile.mockImplementation(async (command: string, args: string[], options?: { cwd?: string }) => {
+        if (args[0] === '--head-sha' && String(args[1]).endsWith('18')) await Promise.race([held, new Promise(resolve => setTimeout(resolve, 2_000))])
+        const result = await previous(command, args, options)
+        if (args[0] === '--requested-changes-addressed') ready()
+        return result
+      })
+      await sweep(2)
+      expect(launches()).toEqual([model, model])
+      expect(database.listBehaviorLaunchClaims('review-new-prs')[0].launchPr).toBe(18)
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  it('is finished by a replay from whichever reviewer runs it', async () => {
+    const { database, sweep, stop } = await start()
+    try {
+      await sweep()
+      const held = stop('a'.repeat(32), { error_code: 'review_continuation_held', error: noProgress })
+      await sweep()
+      expect(database.listBehaviorDeadLetters()).toHaveLength(1)
+      vi.setSystemTime(Date.now() + 60_000)
+      const now = new Date().toISOString()
+      fixture.agentLogs.push(agentLog({ id: 'c'.repeat(32), model: other, actor: held.actor, status: 'completed', action: 'reviewed_clean',
+        outcome: 'clean', head_sha: HEAD_SHA, source: 'poise:replay', correlation_id: 'explicit-replay', review_id: 91,
+        started_at: now, started_at_precise: now, completed_at: now }))
+      arrangeCli(false, false, { headSha: HEAD_SHA, reviewerReviewIdsSince: [91] })
+      await sweep()
+      expect(database.getFailedBehaviorLaunch('review-new-prs', `${pr.repo}#${pr.number}`)).toBeNull()
+      expect(database.latestApprovalBasisLaunch(pr.repo, pr.number)).toMatchObject({ callId: 'c'.repeat(32), headSha: HEAD_SHA })
+      expect(database.listBehaviorDeadLetters()).toEqual([])
+      expect(launches()).toEqual([model])
     } finally { vi.unstubAllEnvs() }
   })
 })
