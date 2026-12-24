@@ -38,9 +38,12 @@ class FakeClient:
         if "reviewRequests" in query:
             pull.update({"state": "OPEN", "isDraft": False, "headRefOid": HEAD, "baseRefOid": 'b' * 40,
                          "title": 'Review ordering', "body": '', "updatedAt": "2026-09-17T10:00:00Z", "reviewRequests": {**PAGE, "nodes": []}})
-        if "comments(last: 100)" in query:
+        if "comments(last: 100" in query:
+            end = int(variables.get("cursor", len(self._comments)))
+            start = max(0, end - 100)
             pull["author"] = {"login": "Author"}
-            pull["comments"] = {"nodes": [{"author": {"login": login}, "createdAt": at} for login, at in self._comments]}
+            pull["comments"] = {"pageInfo": {"hasPreviousPage": start > 0, "startCursor": str(start)},
+                                "nodes": [{"author": {"login": login}, "createdAt": at} for login, at in self._comments[start:end]]}
         if "reviewThreads" in query:
             pull["reviewThreads"] = {**PAGE, "nodes": []}
         if "reviews(" in query:
@@ -102,16 +105,18 @@ class TestReviewActivitySince(IsolatedAsyncioTestCase):
         early, late = "2026-09-17T09:10:00Z", "2026-09-17T09:30:00Z"
         reviewed = review(90, "COMMENTED", "2026-09-17T09:40:00Z")
         others = [("bit-mis", "2026-09-17T09:50:00Z"), ("someone-else", "2026-09-17T09:55:00Z")]
-        for name, reviews, comments, expected in (
-            ("a comment", [reviewed], [("author", early), ("author", late), *others], late),
-            ("an inline reply", [review(89, "COMMENTED", late, login="author"), reviewed], [("author", early), *others], late),
-            ("nothing", [reviewed], others, None),
+        for name, reviews, comments, expected, reads in (
+            ("a comment", [reviewed], [("author", early), ("author", late), *others], late, 1),
+            ("an inline reply", [review(89, "COMMENTED", late, login="author"), reviewed], [("author", early), *others], late, 1),
+            ("nothing", [reviewed], others, None, 1),
+            ("a comment before 250 others", [reviewed], [("author", early), ("author", late), *others * 125], late, 3),
+            ("nothing in 250 comments", [reviewed], others * 125, None, 3),
         ):
             with self.subTest(name):
                 client = FakeClient(reviews, comments)
                 facts = await review_activity_since.run(client, {**payload("1970-01-01T00:00:00Z"), "author_replies": True})
                 self.assertEqual(facts["author_latest_reply_at"], expected)
-                self.assertEqual(len(client.calls), 1)
+                self.assertEqual(len(client.calls), reads)
                 unasked = FakeClient(reviews)
                 facts = await review_activity_since.run(unasked, payload("1970-01-01T00:00:00Z"))
                 self.assertNotIn("author_latest_reply_at", facts)

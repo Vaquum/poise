@@ -398,8 +398,9 @@ query($owner: String!, $repo: String!, $number: Int!) {{
 """
 
 
-# The author's latest comments, read with the activity only when asked for.
-AUTHOR_COMMENTS_FIELDS = "author { login } comments(last: 100) { nodes { author { login } createdAt } }"
+# The newest comments, read with the activity only when the author's are asked for.
+COMMENT_PAGE_FIELDS = "pageInfo { hasPreviousPage startCursor } nodes { author { login } createdAt }"
+AUTHOR_COMMENTS_FIELDS = f"author {{ login }} comments(last: 100) {{ {COMMENT_PAGE_FIELDS} }}"
 
 
 async def get_review_activity(
@@ -419,7 +420,7 @@ async def get_review_activity(
     pull = {key: first[key] for key in ("state", "isDraft", "headRefOid", "baseRefOid", "title", "body", "updatedAt")}
     if author_replies:
         pull["author"] = first["author"]
-        pull["comments"] = first["comments"]["nodes"]
+        pull["comments"] = await _comments_back_to_author(client, owner, repo, pull_number, first)
     pull["reviewRequests"] = await _pull_nodes(
         client, owner, repo, pull_number, "reviewRequests", REVIEW_REQUEST_FIELDS, first["reviewRequests"],
     )
@@ -430,6 +431,32 @@ async def get_review_activity(
         client, owner, repo, pull_number, first["reviewThreads"],
     )
     return pull
+
+
+async def _comments_back_to_author(
+    client: GitHubClient, owner: str, repo: str, pull_number: int, pull: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """The newest comments, read back to the author's latest one."""
+    query = f"""
+    query($owner: String!, $repo: String!, $number: Int!, $cursor: String!) {{
+      repository(owner: $owner, name: $repo) {{
+        pullRequest(number: $number) {{
+          comments(last: 100, before: $cursor) {{ {COMMENT_PAGE_FIELDS} }}
+        }}
+      }}
+    }}
+    """
+    author = ((pull["author"] or {}).get("login") or "").lower()
+    page = pull["comments"]
+    nodes = list(page["nodes"])
+    while author and page["pageInfo"]["hasPreviousPage"] \
+            and author not in {((node["author"] or {}).get("login") or "").lower() for node in page["nodes"]}:
+        data = await client.graphql(
+            query, {"owner": owner, "repo": repo, "number": pull_number, "cursor": page["pageInfo"]["startCursor"]},
+        )
+        page = _required_pull(data, pull_number)["comments"]
+        nodes.extend(page["nodes"])
+    return nodes
 
 
 async def _pull_nodes(
