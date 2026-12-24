@@ -118,8 +118,9 @@ export const SAVED_REVIEW_REFUSAL = /^saved review already exists; resume ([a-f0
 /** A stop that a fresh launch continues from on the same inputs. */
 export const CHANGED_BEFORE_SUBMISSION = 'material review basis changed before submission; inspect the current review inputs'
 // Another one: only the provider cut the review off. Older Caller versions
-// saved that as stopped, newer ones save it as paused.
-const PROVIDER_OUTAGE = /^(?:authentication_failed|review_provider_(?:blocked|error|exit)): (?!.*safeguards flagged this message)/s
+// saved that as stopped, a stuck provider even without its code; newer ones
+// save it as paused.
+const PROVIDER_OUTAGE = /^(?:(?:authentication_failed|review_provider_(?:blocked|error|exit)): |Provider (?:rate-limited|kept reconnecting))(?!.*safeguards flagged this message)/s
 
 // Caller keeps a stopped review on its first Call. An owner, a finalization or
 // a publisher means it may still be running or publishing.

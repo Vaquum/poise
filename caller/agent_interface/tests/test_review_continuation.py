@@ -656,18 +656,27 @@ class TestReviewContinuation(TestCase):
         self.assertEqual(self.posts, [])
 
     def test_a_review_held_on_an_outage_by_an_older_version_continues(self):
-        node = packet(24)
-        root, _ = self.cut_off(node, "sign-in")
-        with sqlite3.connect(api.DB) as conn:
-            artifact = self.artifact(root)
-            artifact["review_progress"]["phase"] = "held"
-            conn.execute("update calls set artifact=?,action='not_started',outcome='preflight_failed' where id=?",
-                         (json.dumps(artifact), root))
-            self.assertEqual(review_evidence.retire_idle(conn, now=time()), 1)
-        call_id, error = self.standalone(node, lambda *args: verdict(args[3]))
-        self.assertIsNone(error)
-        self.assertEqual(self.artifact(call_id)["review_resume"]["root_call"], root)
-        self.assertEqual(len(self.posts), 1)
+        stuck = "for over a minute (codex); handing off so the next model can run instead"
+        for files, reason in enumerate(("authentication_failed: codex review failed: refresh token was already used",
+                                        # A stuck provider was saved without its code.
+                                        f"Provider rate-limited this run {stuck}",
+                                        f"Provider kept reconnecting {stuck}"), 24):
+            with self.subTest(reason):
+                self.posts.clear()
+                node = packet(files)
+                root, _ = self.cut_off(node, "sign-in")
+                with sqlite3.connect(api.DB) as conn:
+                    artifact = self.artifact(root)
+                    artifact["review_progress"].update(phase="held", reason=reason)
+                    conn.execute("update calls set artifact=?,action='not_started',outcome='preflight_failed' where id=?",
+                                 (json.dumps(artifact), root))
+                    self.assertEqual(review_evidence.retire_idle(conn, now=time()), 1)
+                call_id, error = self.standalone(node, lambda *args: verdict(args[3]))
+                self.assertIsNone(error)
+                self.assertEqual(self.artifact(call_id)["review_resume"]["root_call"], root)
+                self.assertEqual(len(self.posts), 1)
+                with sqlite3.connect(api.DB) as conn:
+                    conn.execute("delete from calls")
 
     def test_only_an_outage_lets_a_stopped_review_continue(self):
         node = packet(24)
