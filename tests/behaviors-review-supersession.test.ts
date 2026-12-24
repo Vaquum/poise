@@ -111,6 +111,29 @@ describe('verified replacement of a stale continuation', () => {
     } finally { vi.unstubAllEnvs() }
   })
 
+  it.each([
+    ['continues', 'review-new-prs', 'Grok Build usage balance exhausted', 3],
+    ['continues', 'approve-prs', 'Grok Build usage balance exhausted', 3],
+    ['keeps', 'review-new-prs', 'safeguards flagged this message', 2],
+    ['keeps', 'approve-prs', 'safeguards flagged this message', 2],
+  ] as const)('%s a %s that an older Caller refused after "%s"', async (_name, behavior, cause, launches) => {
+    const { yielded, rejection, link } = await interruptReview(behavior)
+    try {
+      // The outage cut the first Call off, and Caller kept its review stopped.
+      Object.assign(yielded, { error_code: 'review_provider_blocked', error: cause, outcome: 'preflight_failed',
+        artifact: { phase: 'reviewing', review_resume: link, review_progress: { phase: 'held', owner: null, generation: link.generation,
+          basis: link.basis, last_call: yielded.id, reason: `review_provider_blocked: grok review failed: ${cause}` } } })
+      fixture.agentLogs.push({ ...rejection, diagnostic: null, error: `saved review already exists; resume ${link.root_call}:${link.generation}` })
+      vi.setSystemTime(new Date(times.resumeEnded))
+      const { behaviors, database } = await restartModules()
+      for (let sweep = 0; sweep < 3; sweep++) await behaviors.runEnabledBehaviorsOnce()
+      expect(mocks.spawnDetached).toHaveBeenCalledTimes(launches)
+      // Its incident ends with the refusal.
+      expect(database.listBehaviorDeadLetters()).toHaveLength(launches === 3 ? 0 : 1)
+      if (launches === 3) expect(mocks.spawnDetached.mock.lastCall![1]).not.toContain('--resume-review')
+    } finally { vi.unstubAllEnvs() }
+  })
+
   it('restarts an already held review on the same commit and only then admits approval', async () => {
     const { behaviors, database, rejection, resumed } = await interruptReview()
     try {
@@ -262,6 +285,7 @@ describe('verified replacement of a stale continuation', () => {
 describe('a stopped first review', () => {
   const other = 'muse-spark-1.3-contributor-max'
   const noProgress = 'same immutable review unit made no validated advancement in two attempts'
+  const outage = 'review_provider_exit: codex review failed: exit status 1'
   const launches = () => mocks.spawnDetached.mock.calls.map(([, args]) => (args as string[])[(args as string[]).indexOf('--model') + 1])
 
   async function start() {
@@ -297,15 +321,19 @@ describe('a stopped first review', () => {
       fixture.agentLogs.push(row)
       return row
     }
-    return { database, behaviors, sweep, stop }
+    // Another pull request's review failed at the first reviewer's provider.
+    const pause = () => database.setMeta(`behavior_review_new_prs_failure:reviewer:${model}`, JSON.stringify({ kind: 'operation',
+      consecutiveFailures: 1, lastFailureAtMs: Date.now(), nextRetryAtMs: Date.now() + 60_000, error: 'its provider failed before the verdict' }))
+    return { database, behaviors, sweep, stop, pause }
   }
 
-  // The first reviewer's provider fails, the second one's review stops, and
-  // then the first reviewer is due for its recovery probe.
+  // The first reviewer's review stops and its provider fails elsewhere, the
+  // second one's review stops, and then the first is due for its recovery probe.
   async function alternate(progress?: Record<string, unknown>) {
     const run = await start()
     await run.sweep()
-    const first = run.stop('a'.repeat(32), { outcome: 'preflight_failed', error_code: 'review_provider_exit', error: 'codex review failed: exit status 1' }, progress)
+    const first = run.stop('a'.repeat(32), { error_code: 'review_continuation_held', error: noProgress }, progress)
+    run.pause()
     await run.sweep()
     await run.sweep()
     expect(launches()).toEqual([model, other])
@@ -377,6 +405,7 @@ describe('a stopped first review', () => {
     ['kept no review', { phase: 'analyzing', owner: 'a'.repeat(32) }],
     ['may still be publishing', { phase: 'finalizing', owner: 'a'.repeat(32), finalization: { step: 'ready' } }],
     ['can continue on the same inputs', { reason: 'material review basis changed before submission; inspect the current review inputs' }],
+    ['was only cut off by its provider', { reason: outage }],
   ])('leaves a reviewer that %s to its own launch', async (_name, progress) => {
     const { sweep, probes } = await alternate(progress)
     try {
@@ -387,14 +416,32 @@ describe('a stopped first review', () => {
     } finally { vi.unstubAllEnvs() }
   })
 
+  it('goes back on hold, without a launch, each time the reviewer that can continue fails', async () => {
+    const { database, sweep, stop } = await alternate({ reason: outage })
+    try {
+      const incidents = database.listBehaviorDeadLetters().length
+      for (const [index, id] of ['c', 'd'].entries()) {
+        await sweep(5)
+        await sweep()
+        expect(launches()).toEqual([model, other, ...Array(index + 1).fill(model)])
+        stop(id.repeat(32), { outcome: 'preflight_failed', error_code: 'review_provider_exit', error: 'codex review failed: exit status 1' },
+          { phase: 'paused', reason: outage })
+        for (let again = 0; again < 4; again++) await sweep()
+        // Caller would refuse the second reviewer, whose own review stopped.
+        expect(launches()).toEqual([model, other, ...Array(index + 1).fill(model)])
+        expect(database.getFailedBehaviorLaunch('review-new-prs', `${pr.repo}#${pr.number}`)?.launchCallId).toBe('b'.repeat(32))
+      }
+      expect(database.listBehaviorDeadLetters()).toHaveLength(incidents)
+    } finally { vi.unstubAllEnvs() }
+  })
+
   it('leaves the recovery probe to a pull request that can use it', async () => {
-    const { database, sweep, stop } = await start()
+    const { database, sweep, stop, pause } = await start()
     try {
       await sweep()
       stop('a'.repeat(32), { error_code: 'review_continuation_held', error: noProgress })
       await sweep()
-      database.setMeta(`behavior_review_new_prs_failure:reviewer:${model}`, JSON.stringify({ kind: 'operation', consecutiveFailures: 1,
-        lastFailureAtMs: Date.now(), nextRetryAtMs: Date.now() + 60_000, error: 'its provider failed before the verdict' }))
+      pause()
       fixture.listedPrs = [pr, { ...pr, number: 18, url: 'https://github.com/Vaquum/poise-test/pull/18' }]
       // The held pull request is prepared first, so it is also claimed first.
       const previous = mocks.runFile.getMockImplementation()!

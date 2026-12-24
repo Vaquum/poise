@@ -115,14 +115,21 @@ export function reviewContinuationNoWrite(call: { behavior: unknown, status: unk
 
 /** Caller's answer to a fresh launch on the inputs of a review it kept. */
 export const SAVED_REVIEW_REFUSAL = /^saved review already exists; resume ([a-f0-9]{32}):([1-9]\d*)$/
-/** The one stop a fresh launch continues from on the same inputs. */
+/** A stop that a fresh launch continues from on the same inputs. */
 export const CHANGED_BEFORE_SUBMISSION = 'material review basis changed before submission; inspect the current review inputs'
+// Another one: only the provider cut the review off. Older Caller versions
+// saved that as stopped, newer ones save it as paused.
+const PROVIDER_OUTAGE = /^(?:authentication_failed|review_provider_(?:blocked|error|exit)): (?!.*safeguards flagged this message)/s
 
 // Caller keeps a stopped review on its first Call. An owner, a finalization or
 // a publisher means it may still be running or publishing.
 function stoppedReview(root: LogEntry | undefined): Record<string, unknown> | null {
   const progress = record(root?.artifact?.review_progress)
   return progress?.phase === 'held' && progress.owner == null && !progress.finalization && !progress.publisher ? progress : null
+}
+
+function cutOffByProvider(progress: Record<string, unknown>): boolean {
+  return typeof progress.reason === 'string' && PROVIDER_OUTAGE.test(progress.reason)
 }
 
 /** The last Call of the stopped review that a fresh launch by this reviewer
@@ -132,7 +139,14 @@ export function stoppedReviewCall(history: LogEntry[], slot: string): LogEntry |
   const link = record(last?.artifact?.review_resume)
   const progress = stoppedReview(history.find(call => call.id === link?.root_call))
   return last && progress?.last_call === last.id && progress.generation === link?.generation
-    && progress.reason !== CHANGED_BEFORE_SUBMISSION && reviewContinuationNoWrite(last) ? last : null
+    && progress.reason !== CHANGED_BEFORE_SUBMISSION && !cutOffByProvider(progress) && reviewContinuationNoWrite(last) ? last : null
+}
+
+/** An older Caller refused to continue a review that only its provider had cut off. */
+export function refusedAfterOutage(call: LogEntry, entries: LogEntry[]): boolean {
+  const refused = SAVED_REVIEW_REFUSAL.exec(call.error)
+  const progress = refused && stoppedReview(entries.find(entry => entry.id === refused[1]))
+  return !!progress && cutOffByProvider(progress)
 }
 
 /** What stopped a first review that cannot continue on its own. A refused

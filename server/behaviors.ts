@@ -18,7 +18,7 @@ import { resourceReleaseProven } from './behavior-resource-receipt'
 import { invalidateNativeCleanup, nativeCleanupSupport, nativeReviewContinuationSupported, requireNativeCleanup } from './native-cleanup-support'
 import { callReviewResponse } from './review-response'
 import { reviewClearanceConfigured, runReviewClearance } from './review-clearance'
-import { CHANGED_BEFORE_SUBMISSION, DEFAULT_PR_REVIEW_CAP, legacyPacketFinalization, legacyQuotaHoldNoWrite, reviewRoundArgs, reviewContinuationArgs, reviewContinuationCode, reviewContinuationNoWrite, reviewFinalizationQuotaReset, SAVED_REVIEW_REFUSAL, stoppedReviewCall, yieldedFinalization, yieldedReview, type ReviewCheckpoint } from './review-continuation'
+import { CHANGED_BEFORE_SUBMISSION, DEFAULT_PR_REVIEW_CAP, legacyPacketFinalization, legacyQuotaHoldNoWrite, refusedAfterOutage, reviewRoundArgs, reviewContinuationArgs, reviewContinuationCode, reviewContinuationNoWrite, reviewFinalizationQuotaReset, SAVED_REVIEW_REFUSAL, stoppedReviewCall, yieldedFinalization, yieldedReview, type ReviewCheckpoint } from './review-continuation'
 import { requestHeldReviewInput } from './held-review-probe'
 import { chainBasis, type ChainBehavior } from './behavior-chain-store'
 import { addReviewBasis } from './behavior-chain-review-basis'
@@ -4103,6 +4103,15 @@ async function tickReviewNewPrs(fresh = false, targets?: ReadonlySet<string>): P
                 bundle.actor, bundle.model, target, stopSnapshot)
               releaseLeases(null); continue
             }
+            // Another reviewer's outage freed this pull request. Caller still
+            // refuses this one while its own stopped review matches the inputs.
+            const stopped = bundle.reviewSlot
+              ? stoppedReviewCall(retry.calls.filter(call => call.model === bundle.model), bundle.reviewSlot) : null
+            if (stopped && await heldReviewInput(stopped, pr.repo, pr.number, bundle.actor, 'poise:review-new-prs',
+              bundle.expectedHead, pr.updated_at) !== 'changed') {
+              retainFailedReview('review-new-prs', pr.repo, pr.number, bundle.expectedHead, bundle.actor, target, stopped, stopped.error)
+              releaseLeases(null); continue
+            }
             bundle.operatorRetryKey = retry.operatorRetryKey ?? undefined
             bundle.checkpoint = legacyReviewCheckpoint(stopSnapshot, retry.calls.filter(call => call.model === bundle.model), legacyReviewSlotId(slot, target))
             if (bundle.checkpoint && !bundle.reviewSlot) {
@@ -4756,9 +4765,23 @@ function ensureBudgetStopHold(
     && (reviewerTripKind(call) === 'budget' || isFileGroupBudgetExhaustion(call) || isLocalInspectionBudgetExhaustion(call))
     && (call.action === null && call.outcome === null || call.action === 'not_started' && call.outcome === 'preflight_failed'))
     .sort((a, b) => Date.parse(agentCallStartedAt(b)) - Date.parse(agentCallStartedAt(a)))
-  const latest = timeouts[0]
-  if (!latest?.correlation_id || !latest.id) return
-  const requestedAt = agentCallStartedAt(latest)
+  if (timeouts[0]) retainFailedReview(behavior, repo, number, head, actor, target, timeouts[0], REVIEW_BUDGET_STOPPED, activeClaimId)
+}
+
+// Holds a target on a review that ended earlier, as when its launch failed.
+function retainFailedReview(
+  behavior: 'review-new-prs' | 'approve-prs',
+  repo: string,
+  number: number,
+  head: string,
+  actor: string,
+  target: string,
+  call: LogEntry,
+  error: string,
+  activeClaimId?: string,
+): void {
+  if (!call.correlation_id || !call.id) return
+  const requestedAt = agentCallStartedAt(call)
   if (!Number.isFinite(Date.parse(requestedAt))) return
   const launchBehavior = upstreamBehavior(behavior)
   const source = `poise:${behavior}` as const
@@ -4773,13 +4796,13 @@ function ensureBudgetStopHold(
         launch_quarantine = NULL, launch_quarantine_may_run = 1
       WHERE key = ? AND target = ? AND claim_id = ? AND launch_requested_at IS NULL
     `).run(new Date().toISOString(), launchBehavior, repo, number, requestedAt,
-      latest.id, REVIEW_BUDGET_STOPPED, head, actor, source, latest.correlation_id,
+      call.id, error, head, actor, source, call.correlation_id,
       behavior, target, activeClaimId)
     if (converted.changes === 1) {
       const claim = getFailedBehaviorLaunch(behavior, target)
       if (claim && !listBehaviorDeadLetters(500).some((row) => row.behavior === behavior
         && row.target === target && row.correlationId === claim.launchCorrelationId && row.callId === claim.launchCallId)) {
-        databaseRecordBehaviorDeadLetter(claim, REVIEW_BUDGET_STOPPED, claim.launchCallId)
+        databaseRecordBehaviorDeadLetter(claim, error, claim.launchCallId)
       }
       return
     }
@@ -4815,11 +4838,11 @@ function ensureBudgetStopHold(
       launch_quarantine_may_run = 1
     WHERE behavior_seen.claim_id = '' AND behavior_seen.launch_error IS NULL
   `).run(behavior, target, new Date().toISOString(), launchBehavior, repo, number, requestedAt,
-    latest.id, REVIEW_BUDGET_STOPPED, head, actor, source, latest.correlation_id)
+    call.id, error, head, actor, source, call.correlation_id)
   const claim = getFailedBehaviorLaunch(behavior, target)
   if (claim && !listBehaviorDeadLetters(500).some((row) => row.behavior === behavior
     && row.target === target && row.correlationId === claim.launchCorrelationId && row.callId === claim.launchCallId)) {
-    databaseRecordBehaviorDeadLetter(claim, REVIEW_BUDGET_STOPPED, claim.launchCallId)
+    databaseRecordBehaviorDeadLetter(claim, error, claim.launchCallId)
   }
 }
 
@@ -5063,7 +5086,7 @@ async function releaseFailedBehaviorIfNoAction(
   const rejectedSlot = call.error === 'material review basis changed; saved analysis and repair verifications are invalid'
     && call.diagnostic?.context.submission === 'none' ? failed.launchReviewSlot : null
   if (call.error_code === 'review_continuation_held'
-    && (call.error === CHANGED_BEFORE_SUBMISSION || rejectedSlot)
+    && (call.error === CHANGED_BEFORE_SUBMISSION || rejectedSlot || refusedAfterOutage(call, logs))
     && unambiguousAgentCall(snapshot, call)
     && reviewContinuationNoWrite(call)
     && resourceReleaseProven({ ...call, completedAt: Date.parse(call.completed_at ?? '') }, true)) {
