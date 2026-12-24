@@ -71,7 +71,7 @@ _READINESS_QUERY = """
 # head commit so they always describe the head the reasons describe. Both
 # node kinds: CheckRun carries name/status/conclusion, the legacy commit
 # StatusContext carries context/state.
-_CHECK_CONTEXTS_SELECTION = """
+CHECK_CONTEXTS_SELECTION = """
               contexts(first: 100) {
                 pageInfo { hasNextPage }
                 nodes {
@@ -90,7 +90,7 @@ def readiness_query(include_contexts: bool = False) -> str:
     anchor = "statusCheckRollup { state }"
     if _READINESS_QUERY.count(anchor) != 1:
         raise RuntimeError("readiness query no longer carries the rollup anchor for check contexts")
-    return _READINESS_QUERY.replace(anchor, "statusCheckRollup { state" + _CHECK_CONTEXTS_SELECTION + " }")
+    return _READINESS_QUERY.replace(anchor, "statusCheckRollup { state" + CHECK_CONTEXTS_SELECTION + " }")
 
 
 async def get_pr_readiness_state(

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { mergeableAnswer, mergeableNumbers } from './mergeable-fixture'
 
 const mocks = vi.hoisted(() => ({
   runFile: vi.fn(),
@@ -58,15 +59,18 @@ beforeEach(() => {
 async function greenPr(answers: Record<string, unknown>, numbers: number[]) {
   mocks.runFile.mockImplementation(async (command: string, args: string[]) => {
     if (command !== 'github-interface') return { stdout: JSON.stringify(numbers.map((number) => record(number))), stderr: '' }
-    const answer = answers[args[1]]
-    if (answer instanceof Error) throw answer
-    return { stdout: JSON.stringify(answer), stderr: '' }
+    return mergeableAnswer(args, (number) => answers[`#${number}`])
   })
   return handleGhBody({ operation: 'green_pr', org: 'alpha' })
 }
 
 function mergeableCalls() {
   return mocks.runFile.mock.calls.filter(([command, args]) => command === 'github-interface' && args[0] === '--mergeable')
+}
+
+/** The pull requests each read asked about, one list for each read. */
+function readNumbers() {
+  return mergeableCalls().map(([, args]) => mergeableNumbers(args))
 }
 
 function heldOf(body: unknown, number: number) {
@@ -187,7 +191,9 @@ describe('why a pull request is held', () => {
       resetAt: new Date(Date.now() + 3_600_000).toISOString(), since: Date.now() - 60_000, lastAt: Date.now(), warned: true,
     })
     const result = await greenPr({ '#44': evidence({ checks_state: 'FAILURE', status: 'yellow', check_contexts: null }) }, [44])
-    expect(mergeableCalls().map(([, args]) => args)).toEqual([['--mergeable', '#44', '--token-user', 'review-bot', '--no-check-contexts']])
+    expect(mergeableCalls().map(([, args]) => args)).toEqual([[
+      '--mergeable', '--requests-json', JSON.stringify([{ repository: 'alpha/same', number: 44 }]), '--token-user', 'review-bot', '--no-check-contexts',
+    ]])
     expect(heldOf(result.body, 44).held).toEqual({
       reasons: ['checks_failing'],
       checks: { failing: [], failingCount: 0, runningCount: 0, partial: true },
@@ -197,7 +203,9 @@ describe('why a pull request is held', () => {
 
   it('reads check names in full while the quota observation shows no pressure', async () => {
     const result = await greenPr({ '#47': evidence({ status: 'green' }) }, [47])
-    expect(mergeableCalls().map(([, args]) => args)).toEqual([['--mergeable', '#47', '--token-user', 'review-bot']])
+    expect(mergeableCalls().map(([, args]) => args)).toEqual([[
+      '--mergeable', '--requests-json', JSON.stringify([{ repository: 'alpha/same', number: 47 }]), '--token-user', 'review-bot',
+    ]])
     expect(heldOf(result.body, 47)).toEqual({
       repo: 'alpha/same', number: 47, head: HEAD,
       held: { reasons: [], checks: emptyChecks(), threadsChecked: true },
@@ -226,16 +234,23 @@ describe('why a pull request is held', () => {
     expect(heldOf(result.body, 49).held.reasons).toEqual(['conflict', 'checks_failing', 'changes_requested', 'conversation_open'])
   })
 
-  it('makes no more GitHub reads than one per open pull request', async () => {
-    const numbers = [51, 52, 53]
-    mocks.runFile.mockImplementation(async (command: string, _args: string[]) => {
-      if (command !== 'github-interface') return { stdout: JSON.stringify(numbers.map((number) => record(number))), stderr: '' }
-      return { stdout: JSON.stringify(evidence({ status: 'green' })), stderr: '' }
+  it('asks about fifteen pull requests in one read, and keeps their answers in order', async () => {
+    const numbers = Array.from({ length: 17 }, (_, index) => 501 + index)
+    const colour = (number: number) => number % 2 ? 'green' : 'yellow'
+    const result = await greenPr(Object.fromEntries(numbers.map((number) => [`#${number}`, evidence({ status: colour(number) })])), numbers)
+    expect(readNumbers()).toEqual([numbers.slice(0, 15), numbers.slice(15)])
+    expect((result.body as any).records).toEqual(numbers.map((number) => ({ repo: 'alpha/same', number, status: colour(number) })))
+    expect((result.body as any).held.map((entry: any) => entry.number)).toEqual(numbers)
+  })
+
+  it('keeps the other answers when GitHub could not read one of the pull requests', async () => {
+    const result = await greenPr({ '#51': evidence({ status: 'green' }), '#52': new Error('GitHub unavailable'), '#53': evidence({ status: 'yellow' }) }, [51, 52, 53])
+    expect(readNumbers()).toEqual([[51, 52, 53]])
+    expect((result.body as any).records).toEqual([{ repo: 'alpha/same', number: 51, status: 'green' }, { repo: 'alpha/same', number: 53, status: 'yellow' }])
+    expect(heldOf(result.body, 52)).toEqual({
+      repo: 'alpha/same', number: 52, head: null,
+      held: { reasons: ['unknown'], checks: emptyChecks(), threadsChecked: false },
     })
-    const result = await handleGhBody({ operation: 'green_pr', org: 'alpha' })
-    expect(mergeableCalls()).toHaveLength(3)
-    expect((result.body as any).held).toHaveLength(3)
-    expect((result.body as any).records).toHaveLength(3)
   })
 
   it('drops a malformed head instead of reporting it', async () => {
@@ -250,20 +265,21 @@ describe('reading the checks again', () => {
   function gatedRead(numbers: number[]) {
     let release!: () => void
     const gate = new Promise<void>((resolve) => { release = resolve })
-    mocks.runFile.mockImplementation(async (command: string) => {
+    mocks.runFile.mockImplementation(async (command: string, args: string[]) => {
       if (command !== 'github-interface') return { stdout: JSON.stringify(numbers.map((number) => record(number))), stderr: '' }
       await gate
-      return { stdout: JSON.stringify(evidence({ status: 'green' })), stderr: '' }
+      return mergeableAnswer(args, () => evidence({ status: 'green' }))
     })
     return { read: handleGhBody({ operation: 'green_pr', org: 'alpha' }), release }
   }
   const statuses = (body: unknown) => (body as any).records.map((entry: any) => entry.status)
 
-  it('answers with checks past their minute and reads them again behind the answer, five at a time', async () => {
-    const numbers = [61, 62, 63, 64, 65, 66, 67]
+  it('answers with checks past their minute and reads them again behind the answer, fifteen at a time', async () => {
+    const numbers = Array.from({ length: 17 }, (_, index) => 601 + index)
+    const reads = [numbers.slice(0, 15), numbers.slice(15)]
     expect(statuses((await greenPr(Object.fromEntries(numbers.map((number) => [`#${number}`, evidence({ status: 'yellow' })])), numbers)).body))
-      .toEqual(Array(7).fill('yellow'))
-    expect(mergeableCalls()).toHaveLength(7)
+      .toEqual(Array(17).fill('yellow'))
+    expect(readNumbers()).toEqual(reads)
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2 * 60_000)
     try {
       const { read, release } = gatedRead(numbers)
@@ -271,14 +287,14 @@ describe('reading the checks again', () => {
         const answer = await Promise.race([read, new Promise<never>((_resolve, reject) => {
           setTimeout(() => reject(new Error('the read waited for GitHub')), 2_000)
         })])
-        expect(statuses(answer.body)).toEqual(Array(7).fill('yellow'))
-        await vi.waitFor(() => expect(mergeableCalls()).toHaveLength(7 + 5))
+        expect(statuses(answer.body)).toEqual(Array(17).fill('yellow'))
+        await vi.waitFor(() => expect(readNumbers()).toEqual([...reads, reads[0]]))
       } finally {
         release()
       }
-      await vi.waitFor(() => expect(mergeableCalls()).toHaveLength(7 + 7))
-      await vi.waitFor(async () => expect(statuses((await handleGhBody({ operation: 'green_pr', org: 'alpha' })).body)).toEqual(Array(7).fill('green')))
-      expect(mergeableCalls()).toHaveLength(7 + 7)
+      await vi.waitFor(() => expect(readNumbers()).toEqual([...reads, ...reads]))
+      await vi.waitFor(async () => expect(statuses((await handleGhBody({ operation: 'green_pr', org: 'alpha' })).body)).toEqual(Array(17).fill('green')))
+      expect(readNumbers()).toEqual([...reads, ...reads])
     } finally {
       clock.mockRestore()
     }
@@ -298,7 +314,7 @@ describe('reading the checks again', () => {
       await second.read
       first.release()
       second.release()
-      await vi.waitFor(() => expect(mergeableCalls().map(([, args]) => args[1])).toEqual(['#81', '#82', '#81', '#82']))
+      await vi.waitFor(() => expect(readNumbers()).toEqual([[81], [82], [81], [82]]))
     } finally {
       clock.mockRestore()
     }
