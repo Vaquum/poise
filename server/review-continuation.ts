@@ -113,6 +113,56 @@ export function reviewContinuationNoWrite(call: { behavior: unknown, status: unk
     && call.artifact?.phase === 'reviewing' && call.artifact.review_response == null
 }
 
+/** Caller's answer to a fresh launch on the inputs of a review it kept. */
+export const SAVED_REVIEW_REFUSAL = /^saved review already exists; resume ([a-f0-9]{32}):([1-9]\d*)$/
+/** A stop that a fresh launch continues from on the same inputs. */
+export const CHANGED_BEFORE_SUBMISSION = 'material review basis changed before submission; inspect the current review inputs'
+// Another one: only the provider cut the review off. Older Caller versions
+// saved that as stopped, a stuck provider even without its code; newer ones
+// save it as paused.
+const PROVIDER_OUTAGE = /^(?:(?:authentication_failed|review_provider_(?:blocked|error|exit)): |Provider (?:rate-limited|kept reconnecting))(?!.*safeguards flagged this message)/s
+
+// Caller keeps a stopped review on its first Call. An owner, a finalization or
+// a publisher means it may still be running or publishing.
+function stoppedReview(root: LogEntry | undefined): Record<string, unknown> | null {
+  const progress = record(root?.artifact?.review_progress)
+  return progress?.phase === 'held' && progress.owner == null && !progress.finalization && !progress.publisher ? progress : null
+}
+
+function cutOffByProvider(progress: Record<string, unknown>): boolean {
+  return typeof progress.reason === 'string' && PROVIDER_OUTAGE.test(progress.reason)
+}
+
+/** The last Call of the stopped review that a fresh launch by this reviewer
+ * would be refused for. `history` is that reviewer's Calls, newest first. */
+export function stoppedReviewCall(history: LogEntry[], slot: string): LogEntry | null {
+  const last = history.find(call => record(call.artifact?.review_resume)?.slot === slot)
+  const link = record(last?.artifact?.review_resume)
+  const progress = stoppedReview(history.find(call => call.id === link?.root_call))
+  return last && progress?.last_call === last.id && progress.generation === link?.generation
+    && progress.reason !== CHANGED_BEFORE_SUBMISSION && !cutOffByProvider(progress) && reviewContinuationNoWrite(last) ? last : null
+}
+
+/** An older Caller refused to continue a review that only its provider had cut off. */
+export function refusedAfterOutage(call: LogEntry, entries: LogEntry[]): boolean {
+  const refused = SAVED_REVIEW_REFUSAL.exec(call.error)
+  const progress = refused && stoppedReview(entries.find(entry => entry.id === refused[1]))
+  return !!progress && cutOffByProvider(progress)
+}
+
+/** What stopped a first review that cannot continue on its own. A refused
+ * launch names only the saved review, so its cause is read there. Null when
+ * Poise retries the stop itself or the review may have been published. */
+export function stoppedReviewCause(call: LogEntry, entries: LogEntry[]): string | null {
+  if (call.behavior !== 'pr_review' || call.error_code !== 'review_continuation_held' || !reviewContinuationNoWrite(call)
+    || call.error.startsWith('material review basis changed')
+    || call.error.startsWith('review checkpoint validation failed: inspection checkpoint ')) return null
+  const refused = SAVED_REVIEW_REFUSAL.exec(call.error)
+  if (!refused) return call.error
+  const reason = stoppedReview(entries.find(entry => entry.id === refused[1]))?.reason
+  return typeof reason === 'string' && reason ? reason : null
+}
+
 /** A checkpoint written before a worker died is usable only after Caller
  * proves the failed Call never reached the submission reservation. */
 export function yieldedReview(call: LogEntry): ReviewCheckpoint | null {

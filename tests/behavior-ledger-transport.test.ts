@@ -7,7 +7,7 @@ import { mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { BehaviorLedgerObserver, captureBehaviorAdmission, captureBehaviorOutcome, readBehaviorLedger, startBehaviorLedger, stopBehaviorLedger } from '../server/behavior-ledger'
+import { BehaviorLedgerObserver, LEDGER_CALLER_BACKLOG, captureBehaviorAdmission, captureBehaviorOutcome, readBehaviorLedger, startBehaviorLedger, stopBehaviorLedger } from '../server/behavior-ledger'
 import { handleBehaviorLedger } from '../server/behavior-ledger-http'
 import { BehaviorLedgerStore } from '../server/behavior-ledger-store'
 import * as logging from '../server/logging'
@@ -371,6 +371,62 @@ describe('bounded behavior ledger transport', () => {
       expect((await observer.read({ operation: 'health' })).body.health.pending).toBe(0)
     }, { timeout: 1500, interval: 25 })
     expect(await captures()).toBe(2)
+  })
+
+  it('loses no admission while a restart repeats the evidence of every unsettled attempt', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
+    // As after the restart of 2026-12-24 16:43 UTC: 1,299 unsettled attempts
+    // under a load that kept the worker on its first write past the stall budget.
+    const attempts = Array.from({ length: 1299 }, (_, index) => `attempt-${index}`)
+    const observer = await fixture(`
+      import { appendFileSync, existsSync, watch } from 'node:fs';
+      let blocked=false;
+      const pending=${JSON.stringify(attempts)}.map(nativeId=>({nativeId,callId:null}));
+      port.postMessage({ready:true,captureBatch:true,health,pending});
+      port.on('message',request=>{
+        const reply=()=>{
+          for(const item of request.observations ?? (request.observation ? [request.observation] : [])) {
+            if(item.type==='loss') health.dropped+=item.count;
+            else appendFileSync(new URL('./stored',import.meta.url),item.nativeId+'\\n');
+          }
+          port.postMessage({id:request.id,status:200,body:{version:1,health},pending});
+        };
+        if(request.operation!=='capture'||blocked) { reply(); return; }
+        blocked=true;
+        const release=new URL('./release',import.meta.url);
+        let released=false;
+        const watcher=watch(new URL('.',import.meta.url),()=>check());
+        function check() {
+          if(released||!existsSync(release)) return;
+          released=true; watcher.close(); reply();
+        }
+        check();
+      });`)
+    const directory = directories.at(-1)!
+    // A complete history lists the newest Call first.
+    const history = { quarantined: [], entries: attempts.map((nativeId, index): LogEntry => ({
+      id: index.toString(16).padStart(32, '0'), pr_id: '1', repo: 'owner/repo', actor: 'agent', model: 'fixture',
+      behavior: 'pr_review', correlation_id: nativeId, session_id: null, prompt: '', started_at: new Date(index * 60_000).toISOString(),
+      time_elapsed: '1s', status: 'failed', outcome: null, head_sha: null, expected_head: admission.head,
+      source: 'poise:review-new-prs', action: null, response: null, error: '' })).reverse() }
+    try {
+      observer.observe(history, 'complete')
+      clock.mockReturnValue(1_011_000)
+      expect(observer.capture(admission)).toBe(true)
+      expect(observer.snapshot()).toMatchObject({ pending: LEDGER_CALLER_BACKLOG + 1, unreportedLoss: 0 })
+      await writeFile(join(directory, 'release'), '')
+      // The histories that follow bring the rest and repeat nothing.
+      const drained = () => vi.waitFor(() => expect(observer.snapshot().pending).toBe(0), { timeout: 5000, interval: 5 })
+      for (let turn = 0; turn < Math.ceil(attempts.length / LEDGER_CALLER_BACKLOG) + 1; turn++) {
+        await drained()
+        observer.observe(history, 'complete')
+      }
+      await drained()
+      const stored = (await readFile(join(directory, 'stored'), 'utf8')).trim().split('\n')
+      expect(stored.filter((nativeId) => nativeId !== admission.nativeId)).toEqual([...attempts].reverse())
+      expect(stored).toHaveLength(attempts.length + 1)
+      expect(observer.snapshot().health.dropped).toBe(0)
+    } finally { await writeFile(join(directory, 'release'), ''); clock.mockRestore() }
   })
 
   it('drains a burst larger than the queue cap without dropping while storage is healthy', async () => {

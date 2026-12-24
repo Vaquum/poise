@@ -1073,6 +1073,13 @@ describe('collaborator reconciliation during release teardown', () => {
 
   beforeEach(async () => {
     stateRoot = await mkdtemp(join(tmpdir(), 'poise-collaborator-stop-'))
+    // What the account's last sync listed: one repository confirmed, one not.
+    vi.stubEnv('XDG_DATA_HOME', join(stateRoot, 'data'))
+    await mkdir(join(stateRoot, 'data', 'github-datastore'), { recursive: true })
+    const datastore = new Database(join(stateRoot, 'data', 'github-datastore', 'github_datastore.sqlite'))
+    datastore.exec(`CREATE TABLE repos (repo_id INTEGER PRIMARY KEY, full_name TEXT NOT NULL UNIQUE, archived INTEGER NOT NULL);
+      INSERT INTO repos VALUES (101, 'acme/existing', 0), (102, 'acme/site', 0)`)
+    datastore.close()
     vi.stubEnv('POISE_DB', join(stateRoot, 'cache.db'))
     vi.stubEnv('AGENT_INTERFACE_DATA_DIR', join(stateRoot, 'caller'))
     vi.resetModules()
@@ -1088,9 +1095,6 @@ describe('collaborator reconciliation during release teardown', () => {
     inviteStarted = false
     const invite = new Promise<void>((resolve) => { finishInvite = resolve })
     vi.spyOn(processes, 'runFile').mockImplementation(async (command, args, options) => {
-      if (command === 'github-interface' && args[0] === '--view-repos') return { stdout: JSON.stringify({ repos: [
-        { full_name: 'acme/existing', id: 101 }, { full_name: 'acme/site', id: 102 },
-      ] }), stderr: '' }
       if (command === 'gh' && args[0] === 'auth' && args[1] === 'token') return { stdout: 'fixture-token', stderr: '' }
       if (command === 'gh' && args[0] === 'api') {
         if (args[1] === 'repos/acme/site/collaborators/agent-x') {

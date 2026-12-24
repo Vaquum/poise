@@ -737,13 +737,15 @@ An immediate SQLite transaction claims the generation before work. A previous
 claimant must have settled its native resources; stale generations cannot spend,
 checkpoint, finalize or publish.
 
-For a released budget hold, a bounded read-only probe compares the current
+For a released hold, a bounded read-only probe compares the current
 packet, policy, priority, instructions, scope and round with the original
-analysis identity. A changed input can be admitted on the next observation;
-an unchanged input does not start a provider. Legacy holds can use their
-retained analysis hash even when their original packet is unavailable; that
+analysis identity. It covers a standalone review or approval whatever stopped
+it, and a behavior chain's budget holds. A changed input can be admitted on the
+next observation; an unchanged input does not start a provider. Legacy holds
+can use their retained analysis hash even when their original packet is unavailable; that
 evidence gap is reported separately. A changed head uses the normal new-head
-admission. Stops, unproven resource release and uncertain publication remain held.
+admission. Operator stops, unproven resource release and uncertain publication
+remain held.
 
 `github-interface --pr-review PR --manifest-only` returns bounded context and the
 required file inventory, separately from declared exclusions, with incomplete
@@ -789,8 +791,18 @@ at the same immutable unit without new validated evidence reach a target hold;
 heartbeats, provider prose and identical inspection results do not reset it.
 `review_continuation_required` returns an actionable `continuation_required`
 result; `review_continuation_held` returns `held` with the precise limiting reason.
-Both are incomplete, with no review action. Genuine provider failures retain
-their existing error types.
+Both are incomplete, with no review action.
+
+Provider failures before a verdict retain their existing error types:
+`authentication_failed`, `review_provider_blocked`, `review_provider_error` and
+`review_provider_exit`. They leave the checkpoint `paused` with that cause, and
+the next standalone launch of the same reviewer on the same inputs continues it.
+The failed Call is charged only the time its provider ran, without its
+preparation or the rest of its reservation, and doesn't count as an attempt at
+the unit. A checkpoint that an older version held for such a failure continues
+the same way. A provider that refuses the content (`safeguards flagged this
+message`) stops the review as `held`. Behavior chains still name the checkpoint
+they resume.
 
 Only the claimant that finishes every source and integration unit can reserve
 finalization. Its checkpoint retains the complete verdict, the original response

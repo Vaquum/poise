@@ -244,7 +244,9 @@ const GH_INTERFACE_CWD_ROOT = join(tmpdir(), 'poise-gh-interface')
 // here means we do real work on each user-driven tick but skip duplicate
 // checks within the tick.
 const GREEN_TTL_MS = 60_000
-const GREEN_CONCURRENCY = 5
+// One query asks about this many pull requests for the point a single one
+// costs. It takes GitHub under 3 s, well inside the 10 s it allows a query.
+const GREEN_BATCH = 15
 // green_pr answers with a check this far past its minute and reads it again
 // behind the answer: Overview reads every 60 s, so it found every check just
 // expired and waited for GitHub on each open pull request, every time.
@@ -265,9 +267,9 @@ const greenCache = new Map<string, { check: PrCheck, expiry: number }>()
 const greenReads = new Map<string, Promise<PrCheck>>()
 let greenRefresh: Promise<void> | null = null
 /** Expired checks the running refresh has still to read, by key: a later read adds its own. */
-const greenStale = new Map<string, [agent: string, owner: string, repo: string, number: number]>()
-const greenKey = (agent: string, owner: string, repo: string, number: number): string =>
-  `${agent.toLowerCase()}:${owner}/${repo}#${number}`
+const greenStale = new Map<string, PullRef & { agent: string }>()
+interface PullRef { repo: string, number: number }
+const greenKey = (agent: string, { repo, number }: PullRef): string => `${agent.toLowerCase()}:${repo}#${number}`
 
 // Subset of fields the datastore returns. Pr-only and issue-only fields
 // are optional; the user-footprint view adds `item_type` and `reasons`.
@@ -827,62 +829,56 @@ function unknownHeld(): HeldInfo {
   return { reasons: ['unknown'], checks: { failing: [], failingCount: 0, runningCount: 0, partial: false }, threadsChecked: false }
 }
 
-// Ask github-interface whether a single PR is "green" (mergeable, open,
-// not draft, mergeable_state == clean). Cached per PR for ~60s so the
-// once-a-minute frontend poll doesn't refire the whole fanout every tick.
-//
-// github-interface infers the repo from cwd when no `--repository` flag
-// or git remote is available. We just point cwd at a tmp directory whose
-// last two parts are `<owner>/<repo>` and the CLI picks it up.
-async function checkPrStatus(owner: string, repo: string, number: number, agent: string): Promise<PrCheck> {
-  const key = greenKey(agent, owner, repo, number)
-  const now = Date.now()
-  const cached = greenCache.get(key)
-  if (cached && cached.expiry > now) return cached.check
-  const pending = greenReads.get(key)
-  if (pending) return pending
+/** What github-interface says of each pull request, in order. One it could not
+ *  read is unknown, and so is every one of them when the read itself fails:
+ *  better to under-show green than to over-show it. */
+async function readPrChecks(prs: PullRef[], agent: string): Promise<PrCheck[]> {
+  const answers = new Map<string, PrCheck>()
+  try {
+    // Under GraphQL pressure on the agent account the check names are left
+    // out; the rollup aggregate the same query returns still decides.
+    const slim = isRiskPressured(getMeta(quotaRiskKey(agent, 'graphql')))
+    const { stdout } = await runFile(GH_INTERFACE, [
+      '--mergeable', '--requests-json', JSON.stringify(prs.map(({ repo, number }) => ({ repository: repo, number }))),
+      '--token-user', agent, ...(slim ? ['--no-check-contexts'] : []),
+    ], { timeoutMs: 30_000, maxOutputBytes: 1 * 1024 * 1024 })
+    for (const record of JSON.parse(stdout).records) {
+      if (record.error === null) answers.set(`${record.repository}#${record.pull_number}`, prCheck(record))
+    }
+  } catch (error) {
+    console.error(`[gh] could not read the merge status of ${prs.length} pull requests:`, error instanceof Error ? error.message : error)
+  }
+  return prs.map(({ repo, number }) => answers.get(`${repo}#${number}`) ?? { status: undefined, held: unknownHeld(), head: null })
+}
 
+function prCheck(result: MergeableEvidence & { status?: unknown }): PrCheck {
+  // GitHub works out whether an open pull request can merge after a push to it
+  // or its base; until it has, nothing is known.
+  const computing = result.state === 'open' && (result.github_mergeable === null || result.github_mergeable_state === 'unknown')
+  const status: PrStatus = computing ? undefined : result.status === 'green' || result.status === 'yellow' ? result.status : null
+  return { status, ...heldFromEvidence(result) }
+}
+
+// Ask github-interface which of these PRs are "green" (see its --mergeable).
+// Cached per PR for ~60s so the once-a-minute frontend poll doesn't refire
+// the whole read every tick; a failure is cached too, so we don't hammer.
+async function checkPrStatuses(prs: PullRef[], agent: string): Promise<PrCheck[]> {
+  const now = Date.now()
+  const keys = prs.map((pr) => greenKey(agent, pr))
   // Current and ready-PR notifications can miss the cache together. Share
   // their read only when it uses the same authenticated account.
-  const read = (async (): Promise<PrCheck> => {
-    const cwd = join(GH_INTERFACE_CWD_ROOT, owner, repo)
-    try {
-      await mkdir(cwd, { recursive: true })
-      // Under GraphQL pressure on the agent account the check names are left
-      // out; the rollup aggregate the same query returns still decides.
-      const slim = isRiskPressured(getMeta(quotaRiskKey(agent, 'graphql')))
-      const { stdout } = await runFile(GH_INTERFACE, slim
-        ? ['--mergeable', `#${number}`, '--token-user', agent, '--no-check-contexts']
-        : ['--mergeable', `#${number}`, '--token-user', agent], {
-        cwd,
-        timeoutMs: 30_000,
-        maxOutputBytes: 1 * 1024 * 1024,
-      })
-      const result = JSON.parse(stdout)
-      // GitHub works out whether an open pull request can merge after a push to it
-      // or its base; until it has, nothing is known. A github-interface that
-      // reports no status says only whether the PR is clean: green.
-      const computing = result.state === 'open' && (result.github_mergeable === null || result.github_mergeable_state === 'unknown')
-      const status: PrStatus = computing
-        ? undefined
-        : result.status === 'green' || result.status === 'yellow'
-          ? result.status
-          : result.status === undefined && result.mergeable ? 'green' : null
-      const { held, head } = heldFromEvidence(result && typeof result === 'object' ? result : {})
-      const check = { status, held, head }
-      greenCache.set(key, { check, expiry: now + GREEN_TTL_MS })
-      return check
-    } catch {
-      // Network blip / API error / parse failure — cache it so we don't hammer
-      // on every retry. Current shows such a PR uncoloured: better to
-      // under-show green than to over-show it.
-      const check: PrCheck = { status: undefined, held: unknownHeld(), head: null }
-      greenCache.set(key, { check, expiry: now + GREEN_TTL_MS })
-      return check
-    }
-  })().finally(() => { greenReads.delete(key) })
-  greenReads.set(key, read)
-  return read
+  const unread = new Map(prs.map((pr, i): [string, PullRef] => [keys[i], pr])
+    .filter(([key]) => !greenReads.has(key) && !((greenCache.get(key)?.expiry ?? 0) > now)))
+  for (let i = 0; i < unread.size; i += GREEN_BATCH) {
+    const batch = [...unread].slice(i, i + GREEN_BATCH)
+    const read = readPrChecks(batch.map(([, pr]) => pr), agent)
+    batch.forEach(([key], index) => greenReads.set(key, read.then((checks) => {
+      greenCache.set(key, { check: checks[index], expiry: now + GREEN_TTL_MS })
+      greenReads.delete(key)
+      return checks[index]
+    })))
+  }
+  return Promise.all(keys.map((key) => greenReads.get(key) ?? greenCache.get(key)!.check))
 }
 
 /** One of the person's own open pull requests: authored by their GitHub
@@ -909,15 +905,9 @@ export async function readOwnPullRequests(): Promise<{ pullRequests: OwnPullRequ
   const read = await fetchKind('pr', { record_state: 'open', count_only: true }, me, orgs)
   const authors = new Set([me.toLowerCase(), agent.toLowerCase()])
   const own = read.records.filter((pr) => pr.state === 'open' && pr.repo.includes('/') && authors.has(String(pr.author || '').toLowerCase()))
-  const pullRequests: OwnPullRequest[] = []
-  for (let i = 0; i < own.length; i += GREEN_CONCURRENCY) {
-    const chunk = own.slice(i, i + GREEN_CONCURRENCY)
-    pullRequests.push(...await Promise.all(chunk.map(async (pr) => {
-      const [owner, name] = pr.repo.split('/', 2)
-      const check = await checkPrStatus(owner, name, pr.number, agent)
-      return { repo: pr.repo, number: pr.number, title: pr.title, status: check.status, held: check.held }
-    })))
-  }
+  const checks = await checkPrStatuses(own, agent)
+  const pullRequests = own.map((pr, i): OwnPullRequest =>
+    ({ repo: pr.repo, number: pr.number, title: pr.title, status: checks[i].status, held: checks[i].held }))
   const failed = new Set(read.errors.map((error) => error.org.toLowerCase()))
   return { pullRequests, read: orgs.map((org) => org.login).filter((login) => !failed.has(login.toLowerCase())), tracked }
 }
@@ -949,53 +939,44 @@ export async function readInvolvedPullRequests(): Promise<{ pullRequests: Involv
   return { pullRequests, read: orgs.map((org) => org.login).filter((login) => !failed.has(login.toLowerCase())), tracked }
 }
 
-// Resolve mergeable-true PRs across the user's open-PR set. Concurrency
-// capped to be polite to GitHub's REST endpoint — typical involvement
-// only has a handful of open PRs at once.
+// Resolve mergeable-true PRs across the user's open-PR set.
 async function fetchGreenPrs(me: string, body: any, orgs: Organization[]): Promise<{ records: { repo: string, number: number, status: PrColour }[], held: HeldEntry[], errors: OrganizationReadError[] }> {
   // Checked up front: each check below fails quietly to "not green", which
   // would hide a missing agent account behind an empty result.
   const agent = requireAgentAccount()
   const read = await fetchKind('pr', { ...body, record_state: 'open', count_only: true }, me, orgs)
-  const openPrs = read.records
+  const openPrs = read.records.filter((pr) => pr.repo.includes('/'))
   const now = Date.now()
-  const expired: Array<[owner: string, repo: string, number: number]> = []
-
-  const results: { repo: string, number: number, status: PrColour }[] = []
-  const held: HeldEntry[] = []
-  for (let i = 0; i < openPrs.length; i += GREEN_CONCURRENCY) {
-    const chunk = openPrs.slice(i, i + GREEN_CONCURRENCY)
-    const checks = await Promise.all(chunk.map(async (pr) => {
-      if (!pr.repo.includes('/')) return null
-      const [owner, repoName] = pr.repo.split('/', 2)
-      const cached = greenCache.get(greenKey(agent, owner, repoName, pr.number))
-      if (cached && cached.expiry <= now && now - cached.expiry < GREEN_STALE_MS) {
-        expired.push([owner, repoName, pr.number])
-        return { pr, check: cached.check }
-      }
-      return { pr, check: await checkPrStatus(owner, repoName, pr.number, agent) }
-    }))
-    for (const entry of checks) {
-      if (!entry) continue
-      if (entry.check.status) results.push({ repo: entry.pr.repo, number: entry.pr.number, status: entry.check.status })
-      held.push({ repo: entry.pr.repo, number: entry.pr.number, head: entry.check.head, held: entry.check.held })
-    }
-  }
+  const stale = openPrs.map((pr) => {
+    const cached = greenCache.get(greenKey(agent, pr))
+    return cached && cached.expiry <= now && now - cached.expiry < GREEN_STALE_MS ? cached.check : null
+  })
+  const fresh = await checkPrStatuses(openPrs.filter((_pr, i) => !stale[i]), agent)
+  const checks = stale.map((check) => check ?? fresh.shift()!)
+  const expired = openPrs.filter((_pr, i) => stale[i])
   if (expired.length) refreshGreenPrs(expired, agent)
-  return { records: results, held, errors: read.errors }
+  return {
+    records: openPrs.flatMap(({ repo, number }, i) => {
+      const { status } = checks[i]
+      return status ? [{ repo, number, status }] : []
+    }),
+    held: openPrs.map(({ repo, number }, i) => ({ repo, number, head: checks[i].head, held: checks[i].held })),
+    errors: read.errors,
+  }
 }
 
-// The expired checks green_pr answered with, read again five at a time.
+// The expired checks green_pr answered with, read again a batch at a time.
 // One refresh runs at a time and also reads what later reads add, from any
 // organization. A check never rejects: a failed read is cached as unknown.
-function refreshGreenPrs(prs: Array<[owner: string, repo: string, number: number]>, agent: string): void {
-  for (const [owner, repo, number] of prs) greenStale.set(greenKey(agent, owner, repo, number), [agent, owner, repo, number])
+function refreshGreenPrs(prs: PullRef[], agent: string): void {
+  for (const { repo, number } of prs) greenStale.set(greenKey(agent, { repo, number }), { agent, repo, number })
   greenRefresh ??= (async () => {
     try {
       while (greenStale.size) {
-        const batch = [...greenStale].slice(0, GREEN_CONCURRENCY)
+        const [{ agent: reader }] = greenStale.values()
+        const batch = [...greenStale].filter(([, pr]) => pr.agent === reader).slice(0, GREEN_BATCH)
         for (const [key] of batch) greenStale.delete(key)
-        await Promise.all(batch.map(([, [reader, owner, repo, number]]) => checkPrStatus(owner, repo, number, reader)))
+        await checkPrStatuses(batch.map(([, pr]) => pr), reader)
       }
     } finally {
       greenRefresh = null

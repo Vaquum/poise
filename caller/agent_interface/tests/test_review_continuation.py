@@ -545,6 +545,164 @@ class TestReviewContinuation(TestCase):
         self.assertEqual(len(self.posts), 1)
         self.assertNotIn("--partial-note", self.posts[0][0])
 
+    STANDALONE = (("pr_review", "poise:review-new-prs"), ("pr_approve", "poise:approve-prs"))
+
+    def outage(self, kind):
+        """Fail the way each provider path fails, through its own classifier."""
+        if kind == "rate-limited run":
+            raise review_budget.ReviewLimitError(
+                "Provider rate-limited this run for over a minute (codex); handing off so the next model can run instead",
+                "review_provider_error")
+        if kind == "retries exhausted":
+            structured_review.provider_error("codex", "exceeded retry limit, last status: 429 Too Many Requests")
+        structured_review.provider_failure({
+            "balance": "Error: API error (status 402 Payment Required): Grok Build usage balance exhausted",
+            "sign-in": "Your access token could not be refreshed because your refresh token was already used",
+            "client exit": "muse: workspace root: /tmp/work",
+            "content refusal": "safeguards flagged this message",
+        }[kind], provider="codex", exit_code=1)
+
+    def standalone(self, node, ask, behavior="pr_review", source="poise:review-new-prs", *, prepared=0.0):
+        """One launch as Poise makes it: a slot, a unit limit and no saved review."""
+        with self.call(node, behavior=behavior, source=source, units_per_call=6) as call_id, \
+                patch.object(atoms, "packet", return_value=json.dumps(node)):
+            self.clock.now += prepared
+            try:
+                self.run_review(node, ask, behavior=behavior)
+            except (atoms.AgentPreflightError, review_budget.ReviewLimitError) as error:
+                return call_id, error
+        return call_id, None
+
+    def cut_off(self, node, kind, behavior="pr_review", source="poise:review-new-prs", *, after=1, ran=3.0, prepared=0.0):
+        """Launch a review whose provider goes down in its next file group."""
+        asked = []
+
+        def ask(*args):
+            asked.append(args[3])
+            if len(asked) <= after:
+                return self.clean(args[3], behavior)
+            self.clock.now += ran
+            self.outage(kind)
+
+        return self.standalone(node, ask, behavior, source, prepared=prepared)
+
+    @staticmethod
+    def clean(prompt, behavior="pr_review"):
+        return verdict(prompt).replace("reviewed_clean", "approve" if behavior == "pr_approve" else "reviewed_clean")
+
+    def test_a_review_cut_off_by_its_provider_continues_from_its_saved_group(self):
+        node = packet(24)
+        kinds = {"balance": "review_provider_blocked", "sign-in": "authentication_failed", "client exit": "review_provider_exit",
+                 "retries exhausted": "review_provider_error", "rate-limited run": "review_provider_error"}
+        for behavior, source in self.STANDALONE:
+            for kind, code in kinds.items():
+                with self.subTest(source=source, kind=kind):
+                    self.posts.clear()
+                    root, error = self.cut_off(node, kind, behavior, source)
+                    # Poise pauses the reviewer on the provider's own error.
+                    self.assertEqual(error.code, code)
+                    saved = self.saved(root)
+                    self.assertEqual((saved["phase"], saved["owner"], saved["unit"]), ("paused", None, 1))
+                    self.assertTrue(saved["reason"].startswith(f"{code}: "))
+                    self.assertEqual(self.posts, [])
+                    reviewed = []
+
+                    def ask(*args):
+                        value = supplied(args[3])
+                        if "required_cross_unit_evidence" not in value:
+                            reviewed.extend(file["filename"] for file in value["files"])
+                        return self.clean(args[3], behavior)
+
+                    call_id, error = self.standalone(node, ask, behavior, source)
+                    self.assertIsNone(error)
+                    self.assertEqual(self.artifact(call_id)["review_resume"]["root_call"], root)
+                    self.assertEqual(reviewed, [f"src/f{index:03d}.py" for index in range(8, 24)])
+                    self.assertEqual(len(self.posts), 1)
+                with sqlite3.connect(api.DB) as conn:
+                    conn.execute("delete from calls")
+
+    def test_provider_outages_use_up_neither_review_time_nor_retries(self):
+        node = packet(24)
+        root, _ = self.cut_off(node, "balance", prepared=30)
+        before = self.saved(root)["spent_ms"]
+        for _ in range(20):
+            call_id, error = self.cut_off(node, "balance", after=0, prepared=40)
+            self.assertEqual(error.code, "review_provider_blocked")
+            self.assertEqual(self.artifact(call_id)["review_resume"]["root_call"], root)
+        # Twenty failed launches cost the seconds the provider ran, not their preparation.
+        self.assertEqual(self.saved(root)["spent_ms"] - before, 20 * 3_000)
+
+        def timed_out(*_args):
+            raise review_budget.ReviewLimitError("Review file-group time limit reached", "review_budget_exhausted")
+
+        # A first real timeout still has its second attempt.
+        _, error = self.standalone(node, timed_out)
+        self.assertEqual(error.result["outcome"], "continuation_required")
+        _, error = self.standalone(node, lambda *args: verdict(args[3]))
+        self.assertIsNone(error)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_a_provider_that_dies_late_on_every_run_exhausts_the_review(self):
+        node = packet(24)
+        for launches in range(1, 8):
+            _, error = self.cut_off(node, "client exit", after=0, ran=600)
+            if isinstance(error, continuation.Continuation):
+                break
+        self.assertEqual(launches, 5)
+        self.assertRegex(str(error), "^cumulative review time allowance exhausted")
+        self.assertEqual(error.result["outcome"], "held")
+        _, error = self.standalone(node, lambda *_: self.fail("an exhausted review launched its provider"))
+        self.assertEqual(error.code, "review_continuation_held")
+        self.assertEqual(self.posts, [])
+
+    def test_a_review_held_on_an_outage_by_an_older_version_continues(self):
+        stuck = "for over a minute (codex); handing off so the next model can run instead"
+        for files, reason in enumerate(("authentication_failed: codex review failed: refresh token was already used",
+                                        # A stuck provider was saved without its code.
+                                        f"Provider rate-limited this run {stuck}",
+                                        f"Provider kept reconnecting {stuck}"), 24):
+            with self.subTest(reason):
+                self.posts.clear()
+                node = packet(files)
+                root, _ = self.cut_off(node, "sign-in")
+                with sqlite3.connect(api.DB) as conn:
+                    artifact = self.artifact(root)
+                    artifact["review_progress"].update(phase="held", reason=reason)
+                    conn.execute("update calls set artifact=?,action='not_started',outcome='preflight_failed' where id=?",
+                                 (json.dumps(artifact), root))
+                    self.assertEqual(review_evidence.retire_idle(conn, now=time()), 1)
+                call_id, error = self.standalone(node, lambda *args: verdict(args[3]))
+                self.assertIsNone(error)
+                self.assertEqual(self.artifact(call_id)["review_resume"]["root_call"], root)
+                self.assertEqual(len(self.posts), 1)
+                with sqlite3.connect(api.DB) as conn:
+                    conn.execute("delete from calls")
+
+    def test_only_an_outage_lets_a_stopped_review_continue(self):
+        node = packet(24)
+        unused = lambda *_: self.fail("a refused launch started its provider")
+        refused = "saved review already exists"
+        with self.subTest("the provider refused the content"):
+            root, error = self.cut_off(node, "content refusal")
+            self.assertEqual((error.code, self.saved(root)["phase"]), ("review_provider_blocked", "held"))
+            self.assertRegex(str(self.standalone(node, unused)[1]), refused)
+        with self.subTest("the reviewer returned no valid verdict"):
+            other = packet(25)
+            root, error = self.standalone(other, lambda *_: "not a verdict")
+            self.assertEqual((error.code, self.saved(root)["phase"]), ("review_contract_violation", "held"))
+            self.assertRegex(str(self.standalone(other, unused)[1]), refused)
+        with self.subTest("the cut-off Call may still be running"):
+            other = packet(26)
+            root, _ = self.cut_off(other, "balance")
+            with sqlite3.connect(api.DB) as conn:
+                conn.execute("update calls set resources_settled_at=null where id=?", (root,))
+            self.assertRegex(str(self.standalone(other, unused)[1]), "has not released its resources")
+        with self.subTest("a behavior chain names the review it continues"):
+            other, chain = packet(27), {"source": "poise:behavior-chain"}
+            root, _ = self.cut_off(other, "balance", **chain)
+            self.assertRegex(str(self.standalone(other, unused, **chain)[1]), refused)
+        self.assertEqual(self.posts, [])
+
     def test_source_outage_retries_the_checkpoint_admitted_before_context_moved(self):
         original, changed = packet(12), packet(12)
         changed["pull"]["body"] = "Updated context while the review was paused"
@@ -1554,6 +1712,52 @@ class TestReviewContinuation(TestCase):
                     conn.execute("update calls set expected_head=? where id=?", ("d" * 40, root))
                 else:
                     conn.execute("delete from review_evidence_inputs where root=? and kind='basis'", (root,))
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                continuation.probe_held(api.DB, root, self.saved(root)["generation"], lambda _: self.fail("unsafe probe fetched GitHub"))
+
+    def test_a_standalone_stop_of_any_cause_reports_whether_its_inputs_changed(self):
+        original = packet()
+        changed = json.loads(json.dumps(original))
+        changed["linked_issues"] = [{"number": 7, "title": "New context"}]
+        for behavior, source, code in (("pr_review", "poise:review-new-prs", "authentication_failed"),
+                                       ("pr_approve", "poise:approve-prs", "review_continuation_held")):
+            launch = {"slot": source, "source": source, "behavior": behavior, "units_per_call": 6}
+            with self.subTest(source=source):
+                with self.call(original, **launch) as root:
+                    session = continuation.Session(json.dumps(original), MODEL.identity)
+                    with self.assertRaises(continuation.Continuation):
+                        session.pause("the provider refused this review", terminal=True)
+                with sqlite3.connect(api.DB) as conn:
+                    conn.execute("update calls set action='not_started',outcome='preflight_failed',error_code=? where id=?", (code, root))
+                generation = self.saved(root)["generation"]
+                self.assertFalse(continuation.probe_held(api.DB, root, generation, lambda _: original)["changed"])
+                self.assertTrue(continuation.probe_held(api.DB, root, generation, lambda _: changed)["changed"])
+                # The probe agrees with admission: only changed inputs start again.
+                with self.call(original, **launch), \
+                        self.assertRaisesRegex(continuation.Continuation, "saved review already exists"):
+                    continuation.Session(json.dumps(original), MODEL.identity)
+                with self.call(changed, **launch) as fresh:
+                    continuation.Session(json.dumps(changed), MODEL.identity)
+                self.assertEqual(self.saved(fresh)["phase"], "analyzing")
+                # A chain probes only its budget holds.
+                with sqlite3.connect(api.DB) as conn:
+                    conn.execute("update calls set source='poise:behavior-chain' where id=?", (root,))
+                with self.assertRaisesRegex(ValueError, "not a released budget hold"):
+                    continuation.probe_held(api.DB, root, generation, lambda _: self.fail("unsafe probe fetched GitHub"))
+
+    def test_a_standalone_stop_that_may_still_write_is_not_probed(self):
+        original, source = packet(), "poise:review-new-prs"
+        with self.call(original, source=source, units_per_call=6) as root:
+            session = continuation.Session(json.dumps(original), MODEL.identity)
+            with self.assertRaises(continuation.Continuation):
+                session.pause("the provider refused this review", terminal=True)
+        with sqlite3.connect(api.DB) as conn:
+            conn.execute("update calls set action='not_started',outcome='preflight_failed',error_code='review_provider_exit' where id=?", (root,))
+            row = conn.execute("select artifact,resource_ownership,resources_settled_at from calls where id=?", (root,)).fetchone()
+        for case, column, value in (("running", "resources_settled_at", None), ("published", "review_id", "91"), ("wrong head", "expected_head", "d" * 40)):
+            with sqlite3.connect(api.DB) as conn:
+                conn.execute("update calls set artifact=?,resource_ownership=?,resources_settled_at=?,review_id=null,expected_head=? where id=?", (*row, HEAD, root))
+                conn.execute(f"update calls set {column}=? where id=?", (value, root))
             with self.subTest(case=case), self.assertRaises(ValueError):
                 continuation.probe_held(api.DB, root, self.saved(root)["generation"], lambda _: self.fail("unsafe probe fetched GitHub"))
 

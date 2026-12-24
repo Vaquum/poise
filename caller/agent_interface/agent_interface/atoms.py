@@ -55,10 +55,11 @@ class PacketQuotaError(AgentPreflightError):
 
 # A provider that refused the work or an account it cannot use: running the
 # same input again cannot succeed until a person acts.
+CONTENT_REFUSAL = "safeguards flagged this message"
 PROVIDER_BLOCKS = (
     "MUSE GUARD: Muse provider access is latched off locally",
     "Grok Build usage balance exhausted",
-    "safeguards flagged this message",
+    CONTENT_REFUSAL,
 )
 
 

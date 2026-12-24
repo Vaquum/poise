@@ -651,6 +651,29 @@ describe('behavior firing ledger store', () => {
     expect(db.health().gaps).toEqual([])
   })
 
+  it('finds expired firings without reading the unresolved ones that outlive retention', () => {
+    const db = store({ retentionMs: 1000 })
+    db.capture(admission('unresolved', { admissionKey: 'unresolved' }))
+    db.capture(admission('settled', { admissionKey: 'settled' })); complete(db, 'settled')
+    clock += 1001
+    const prepared = vi.spyOn(Database.prototype, 'prepare')
+    db.capture({ type: 'heartbeat' })
+    const sql = prepared.mock.calls.map(([sql]) => sql)
+      .find((sql) => sql.startsWith('SELECT * FROM ledger_instances') && sql.includes('terminal=1 AND updated_at < ?'))
+    prepared.mockRestore()
+    expect(records(db).flatMap((record) => record.refs).map((ref) => ref.identity)).toEqual(['unresolved'])
+    expect(sql).toBeDefined()
+    const check = new Database(db.path, { readonly: true })
+    try {
+      // Every write runs this query. Production kept 1,327 unresolved firings
+      // past retention, and reading them took most of each write.
+      const plan = check.prepare<unknown[], { detail: string }>(`EXPLAIN QUERY PLAN ${sql}`).all(stamp())
+      expect(plan.map((row) => row.detail)).toEqual(['SEARCH ledger_instances USING INDEX ledger_expiry (updated_at<?)'])
+      expect(check.prepare("SELECT sql FROM sqlite_master WHERE name='ledger_expiry'").pluck().get())
+        .toMatch(/WHERE parent_id IS NULL AND terminal=1$/)
+    } finally { check.close() }
+  })
+
   it('separates capture freshness from old source evidence without polling Caller', () => {
     const db = store()
     db.capture(admission())

@@ -18,7 +18,7 @@ import { resourceReleaseProven } from './behavior-resource-receipt'
 import { invalidateNativeCleanup, nativeCleanupSupport, nativeReviewContinuationSupported, requireNativeCleanup } from './native-cleanup-support'
 import { callReviewResponse } from './review-response'
 import { reviewClearanceConfigured, runReviewClearance } from './review-clearance'
-import { DEFAULT_PR_REVIEW_CAP, legacyPacketFinalization, legacyQuotaHoldNoWrite, reviewRoundArgs, reviewContinuationArgs, reviewContinuationCode, reviewContinuationNoWrite, reviewFinalizationQuotaReset, yieldedFinalization, yieldedReview, type ReviewCheckpoint } from './review-continuation'
+import { CHANGED_BEFORE_SUBMISSION, DEFAULT_PR_REVIEW_CAP, legacyPacketFinalization, legacyQuotaHoldNoWrite, refusedAfterOutage, reviewRoundArgs, reviewContinuationArgs, reviewContinuationCode, reviewContinuationNoWrite, reviewFinalizationQuotaReset, SAVED_REVIEW_REFUSAL, stoppedReviewCall, yieldedFinalization, yieldedReview, type ReviewCheckpoint } from './review-continuation'
 import { requestHeldReviewInput } from './held-review-probe'
 import { chainBasis, type ChainBehavior } from './behavior-chain-store'
 import { addReviewBasis } from './behavior-chain-review-basis'
@@ -1074,6 +1074,14 @@ function reviewerTripped(identity: string): boolean {
   return trips.some(trip => trip && Date.now() < trip.nextRetryAtMs) && !authTripRecovery(identity, trips)
 }
 
+/** What a failed run's reviewer needs before it can review again; null once it can. */
+export function pausedReviewerCause(call: LogEntry): string | null {
+  const identity = reviewerTripKind(call) ? tripIdentity(call) : null
+  if (!identity) return null
+  const trips = TRIP_BEHAVIORS.map(behavior => readBehaviorFailure(behavior, reviewerTripTarget(identity)))
+  return authTripRecovery(identity, trips) ? null : trips.find(trip => trip?.error)?.error ?? null
+}
+
 // Claims this launch as the backoff window's probe: reserves every due trip's
 // retry window without recording a failure, so waiting targets in the same
 // tick resolve the substitute instead of launching a wave of probes. The
@@ -1529,7 +1537,7 @@ function onCheckSlotReleased(): void {
     behaviorOrganization.exit(() => {
       behaviorOperationSignal.exit(() => {
         if (!tickerStarted || releaseBackgroundPaused()) return
-        void runEnabledBehaviorsOnce({ skipBusy: true, stagger: true }).then(
+        void runEnabledBehaviorsOnce({ skipBusy: true, stagger: true, slotRetry: true }).then(
           () => undefined,
           (error) => console.error('[behaviors] check-slot retry sweep failed:', error),
         )
@@ -1818,10 +1826,10 @@ function settleSupersededApprovalFirings(results: DeadLetterReconcileResult[]): 
 function settleOneClosedTargetFiring(
   behavior: string, target: string,
   nativeId: string | null, callId: string | null, completedAt: string,
-): void {
-  if (!nativeId || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(nativeId)) return
-  if (!callId || !/^[0-9a-f]{32}$/.test(callId)) return
-  if (!Number.isFinite(Date.parse(completedAt))) return
+): boolean {
+  if (!nativeId || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(nativeId)) return false
+  if (!callId || !/^[0-9a-f]{32}$/.test(callId)) return false
+  if (!Number.isFinite(Date.parse(completedAt))) return false
   // Guarded by the original launch contract: only the retained failed
   // launch this incident was recorded against settles its firing, and a
   // quarantined launch stays held for its own evidence to resolve.
@@ -1829,8 +1837,8 @@ function settleOneClosedTargetFiring(
   if (!failed || failed.launchCallId !== callId || failed.launchCorrelationId !== nativeId
     || failed.launchQuarantine
     || !failed.launchBehavior || !failed.launchRepo || !Number.isSafeInteger(failed.launchPr)
-    || !failed.launchActor || !failed.launchSource || !failed.launchExpectedHead) return
-  captureBehaviorOutcome({ nativeId, callId, state: 'superseded', activity: 'unknown', stateSource: 'native',
+    || !failed.launchActor || !failed.launchSource || !failed.launchExpectedHead) return false
+  return captureBehaviorOutcome({ nativeId, callId, state: 'superseded', activity: 'unknown', stateSource: 'native',
     outcome: 'review_target_closed', completedAt,
     refs: [{ kind: 'caller', identity: callId, availability: 'available' }] })
 }
@@ -1845,13 +1853,17 @@ function settleClosedTargetFirings(results: DeadLetterReconcileResult[]): void {
   }
 }
 
+/** Closed firings the ledger took, by launch: the retirement stamp they settled with. */
+const settledClosedFirings = new Map<string, string>()
+
 // Firings whose closed-PR incidents retired before this settlement existed:
 // the reconcile pass excludes retired rows, so those firings never reach
 // the fresh path above. Failed launches drive the scan — at most one row
 // per behavior target — so every pass examines each without a LIMIT that
 // could starve a backlog, and only rows still holding a matching failed
 // launch are read. A reopened PR skips. The incident's retirement stamp is
-// the stable completion time so repeats settle to the same record.
+// the stable completion time: every sweep passes here, and once the ledger
+// took an outcome, repeating it would only cost writes.
 function settleClosedTargetHistoricalFirings(closed: ReadonlySet<string>): void {
   // Read from each closed pull request's own launches (idx_behavior_seen_target)
   // to their superseded dead letters (idx_behavior_dead_letters_superseded);
@@ -1883,9 +1895,12 @@ function settleClosedTargetHistoricalFirings(closed: ReadonlySet<string>): void 
     return match ? select.all(match[1], Number(match[2])) : []
   }) as Array<{
     behavior: string, target: string, repo: string | null, pr: number | null,
-    correlation_id: string | null, call_id: string | null,
+    correlation_id: string, call_id: string,
     resolution_evidence: string, retired_at: string,
   }>
+  // A launch held again after its incident retired has several, oldest first:
+  // the last one stands.
+  const lastClosure = new Map<string, typeof rows[number]>()
   for (const row of rows) {
     let evidence: { open?: unknown, replacedBy?: unknown } | null = null
     try {
@@ -1895,8 +1910,13 @@ function settleClosedTargetHistoricalFirings(closed: ReadonlySet<string>): void 
     }
     if (evidence?.open !== false || evidence?.replacedBy) continue
     if (row.repo === null || row.pr === null || !closed.has(`${row.repo}#${row.pr}`)) continue
-    settleOneClosedTargetFiring(row.behavior, row.target,
-      row.correlation_id, row.call_id, row.retired_at)
+    lastClosure.set(row.correlation_id, row)
+  }
+  for (const [nativeId, row] of lastClosure) {
+    if (settledClosedFirings.get(nativeId) === row.retired_at) continue
+    if (settleOneClosedTargetFiring(row.behavior, row.target, nativeId, row.call_id, row.retired_at)) {
+      settledClosedFirings.set(nativeId, row.retired_at)
+    }
   }
 }
 
@@ -3645,7 +3665,11 @@ async function prepareReviewTarget(
       }
       // Recovery probe only: release a dead no-action launch so the claim
       // phase can reclaim this target. Its own writes are claim-guarded.
-      await releaseFailedBehaviorIfNoAction('review-new-prs', pr.repo, pr.number, target, { slot })
+      await releaseFailedBehaviorIfNoAction('review-new-prs', pr, target, { slot })
+      // A launch that is still held cannot be claimed: preparing it further only
+      // spends GitHub reads. The claim phase keeps a budget stop's dead letter.
+      const held = getFailedBehaviorLaunch('review-new-prs', target)
+      if (held && held.launchError !== REVIEW_BUDGET_STOPPED) return null
       const m = pr.url.match(/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/)
       if (!m) throw new Error('not a github PR url: ' + pr.url)
       const [, owner, repo, num] = m
@@ -4162,12 +4186,24 @@ async function tickReviewNewPrs(fresh = false, targets?: ReadonlySet<string>): P
                 bundle.actor, bundle.model, target, stopSnapshot)
               releaseLeases(null); continue
             }
+            // Another reviewer's outage freed this pull request. Caller still
+            // refuses this one while its own stopped review matches the inputs.
+            const stopped = bundle.reviewSlot
+              ? stoppedReviewCall(retry.calls.filter(call => call.model === bundle.model), bundle.reviewSlot) : null
+            if (stopped && await heldReviewInput(stopped, pr.repo, pr.number, bundle.actor, 'poise:review-new-prs',
+              bundle.expectedHead, pr.updated_at) !== 'changed') {
+              retainFailedReview('review-new-prs', pr.repo, pr.number, bundle.expectedHead, bundle.actor, target, stopped, stopped.error)
+              releaseLeases(null); continue
+            }
             bundle.operatorRetryKey = retry.operatorRetryKey ?? undefined
             bundle.checkpoint = legacyReviewCheckpoint(stopSnapshot, retry.calls.filter(call => call.model === bundle.model), legacyReviewSlotId(slot, target))
             if (bundle.checkpoint && !bundle.reviewSlot) {
               recordBehaviorFailure('review-new-prs', 'operation', `Review Call ${bundle.checkpoint.root_call} awaits Caller continuation support`, checkTarget, { noBackoff: true })
               releaseLeases(null); continue
             }
+            // A retained launch cannot be claimed. It must not use up the
+            // recovery probe another waiting pull request could launch with.
+            if (getFailedBehaviorLaunch('review-new-prs', target)) { releaseLeases(null); continue }
             // A full shared budget stops here, before the probe and the
             // claim: the candidate retries on the next tick instead of
             // consuming a recovery probe for a launch that cannot run.
@@ -4650,10 +4686,11 @@ function isHeldReviewBudget(call: LogEntry): boolean {
     || call.error === 'cumulative retained review storage allowance exhausted')
 }
 
-async function heldReviewInputChanged(call: LogEntry, repo: string, number: number, actor: string, source: string, head: string): Promise<boolean> {
+async function heldReviewInput(call: LogEntry, repo: string, number: number, actor: string, source: string, head: string,
+  revision: string): Promise<'changed' | 'unchanged' | 'pending' | 'unavailable'> {
   const link = call.artifact?.review_resume as Record<string, unknown> | undefined
   if (typeof link?.root_call !== 'string' || typeof link.basis !== 'string' || typeof link.slot !== 'string'
-    || !Number.isSafeInteger(link.generation) || !call.model || call.behavior !== 'pr_review' && call.behavior !== 'pr_approve') return false
+    || !Number.isSafeInteger(link.generation) || !call.model || call.behavior !== 'pr_review' && call.behavior !== 'pr_approve') return 'unavailable'
   try {
     const result = requestHeldReviewInput({ root: link.root_call, generation: Number(link.generation), basis: link.basis,
       last_call: call.id, actor, behavior: call.behavior, repository: repo, number: String(number), head, model: call.model,
@@ -4661,11 +4698,11 @@ async function heldReviewInputChanged(call: LogEntry, repo: string, number: numb
       note: noteArgs(call.behavior === 'pr_review' ? 'review-new-prs' : 'approve-prs')[1] ?? '', scope: '',
       cap: getReviewCap() ?? DEFAULT_PR_REVIEW_CAP,
       round: Math.min(countReviewRounds(repo, number, call.behavior === 'pr_review' ? head : undefined) + 1,
-        getReviewCap() ?? DEFAULT_PR_REVIEW_CAP) }, () => { checkSlotRetryPending = true; onCheckSlotReleased() })
-    if (result.status === 'pending') return false
+        getReviewCap() ?? DEFAULT_PR_REVIEW_CAP) }, () => { checkSlotRetryPending = true; onCheckSlotReleased() }, revision)
+    if (result.status === 'pending') return 'pending'
     if (result.status === 'error') throw result.error
     heldReviewProbeFailures.delete(call.id)
-    return result.proof.changed
+    return result.proof.changed ? 'changed' : 'unchanged'
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     if (heldReviewProbeFailures.get(call.id) !== message) {
@@ -4673,7 +4710,7 @@ async function heldReviewInputChanged(call: LogEntry, repo: string, number: numb
       heldReviewProbeFailures.set(call.id, message)
       diagnosticFailure('caller.review-input-probe', error, { callId: call.id }, { level: 'warning' })
     }
-    return false
+    return 'unavailable'
   }
 }
 
@@ -4818,9 +4855,23 @@ function ensureBudgetStopHold(
     && (reviewerTripKind(call) === 'budget' || isFileGroupBudgetExhaustion(call) || isLocalInspectionBudgetExhaustion(call))
     && (call.action === null && call.outcome === null || call.action === 'not_started' && call.outcome === 'preflight_failed'))
     .sort((a, b) => Date.parse(agentCallStartedAt(b)) - Date.parse(agentCallStartedAt(a)))
-  const latest = timeouts[0]
-  if (!latest?.correlation_id || !latest.id) return
-  const requestedAt = agentCallStartedAt(latest)
+  if (timeouts[0]) retainFailedReview(behavior, repo, number, head, actor, target, timeouts[0], REVIEW_BUDGET_STOPPED, activeClaimId)
+}
+
+// Holds a target on a review that ended earlier, as when its launch failed.
+function retainFailedReview(
+  behavior: 'review-new-prs' | 'approve-prs',
+  repo: string,
+  number: number,
+  head: string,
+  actor: string,
+  target: string,
+  call: LogEntry,
+  error: string,
+  activeClaimId?: string,
+): void {
+  if (!call.correlation_id || !call.id) return
+  const requestedAt = agentCallStartedAt(call)
   if (!Number.isFinite(Date.parse(requestedAt))) return
   const launchBehavior = upstreamBehavior(behavior)
   const source = `poise:${behavior}` as const
@@ -4835,13 +4886,13 @@ function ensureBudgetStopHold(
         launch_quarantine = NULL, launch_quarantine_may_run = 1
       WHERE key = ? AND target = ? AND claim_id = ? AND launch_requested_at IS NULL
     `).run(new Date().toISOString(), launchBehavior, repo, number, requestedAt,
-      latest.id, REVIEW_BUDGET_STOPPED, head, actor, source, latest.correlation_id,
+      call.id, error, head, actor, source, call.correlation_id,
       behavior, target, activeClaimId)
     if (converted.changes === 1) {
       const claim = getFailedBehaviorLaunch(behavior, target)
       if (claim && !listBehaviorDeadLetters(500).some((row) => row.behavior === behavior
         && row.target === target && row.correlationId === claim.launchCorrelationId && row.callId === claim.launchCallId)) {
-        databaseRecordBehaviorDeadLetter(claim, REVIEW_BUDGET_STOPPED, claim.launchCallId)
+        databaseRecordBehaviorDeadLetter(claim, error, claim.launchCallId)
       }
       return
     }
@@ -4877,11 +4928,11 @@ function ensureBudgetStopHold(
       launch_quarantine_may_run = 1
     WHERE behavior_seen.claim_id = '' AND behavior_seen.launch_error IS NULL
   `).run(behavior, target, new Date().toISOString(), launchBehavior, repo, number, requestedAt,
-    latest.id, REVIEW_BUDGET_STOPPED, head, actor, source, latest.correlation_id)
+    call.id, error, head, actor, source, call.correlation_id)
   const claim = getFailedBehaviorLaunch(behavior, target)
   if (claim && !listBehaviorDeadLetters(500).some((row) => row.behavior === behavior
     && row.target === target && row.correlationId === claim.launchCorrelationId && row.callId === claim.launchCallId)) {
-    databaseRecordBehaviorDeadLetter(claim, REVIEW_BUDGET_STOPPED, claim.launchCallId)
+    databaseRecordBehaviorDeadLetter(claim, error, claim.launchCallId)
   }
 }
 
@@ -5012,7 +5063,7 @@ function settleRecoveredReview(behavior: 'review-new-prs' | 'approve-prs', claim
 async function recoverLegacyApprovalCheckpoint(claim: BehaviorLaunchClaim, call: LogEntry, snapshot: AgentLogSnapshot): Promise<boolean> {
   if (claim.key !== 'approve-prs' || call.error_code !== 'review_continuation_held' || !reviewContinuationNoWrite(call)
     || !settledOriginalReview(claim, call, snapshot)) return false
-  const refused = /^saved review already exists; resume ([a-f0-9]{32}):([1-9]\d*)$/.exec(call.error)
+  const refused = SAVED_REVIEW_REFUSAL.exec(call.error)
   if (!refused) return false
   const original = snapshot.entries.find(row => row.id === refused[1])
   if (!original || original.behavior !== call.behavior || original.source !== call.source || original.repo !== call.repo
@@ -5031,8 +5082,7 @@ async function recoverLegacyApprovalCheckpoint(claim: BehaviorLaunchClaim, call:
 
 async function releaseFailedBehaviorIfNoAction(
   behavior: 'review-new-prs' | 'approve-prs',
-  repo: string,
-  number: number,
+  { repo, number, updated_at: revision }: DatastorePr,
   target: string,
   headProbe?: { slot: ReviewerSlot },
 ): Promise<boolean> {
@@ -5083,13 +5133,16 @@ async function releaseFailedBehaviorIfNoAction(
     : (await slotModel(reviewSlotOfTarget(target), panelSeedKey(repo, number, 'pr_review')))?.model
   // An explicit replay is a separate Caller run. Reconcile its verified
   // receipt into the held launch so approval sees the recovered decision.
-  if (boundedReviewFailure(call) && call.model === configuredModel
+  // Replay runs the reviewer configured now, and any reviewer's verdict
+  // finishes a first review that its own reviewer cannot continue.
+  const stoppedFirstReview = behavior === 'review-new-prs' && call.error_code === 'review_continuation_held' && reviewContinuationNoWrite(call)
+  if (stoppedFirstReview || boundedReviewFailure(call) && call.model === configuredModel
     && call.action === 'not_started' && call.outcome === 'preflight_failed') {
     const after = Date.parse(call.completed_at || agentCallStartedAt(call))
     const replays = logs.filter((row) => row.status === 'completed'
       && row.behavior === launchBehavior && row.repo === repo && String(row.pr_id) === String(number)
       && row.actor?.toLowerCase() === failed.launchActor.toLowerCase()
-      && row.model === call.model && row.source === 'poise:replay'
+      && (stoppedFirstReview || row.model === call.model) && row.source === 'poise:replay'
       && row.expected_head === failed.launchExpectedHead && row.head_sha === failed.launchExpectedHead
       && Number.isFinite(after) && Date.parse(agentCallStartedAt(row)) > after
       && Number.isFinite(Date.parse(row.completed_at || ''))
@@ -5123,7 +5176,7 @@ async function releaseFailedBehaviorIfNoAction(
   const rejectedSlot = call.error === 'material review basis changed; saved analysis and repair verifications are invalid'
     && call.diagnostic?.context.submission === 'none' ? failed.launchReviewSlot : null
   if (call.error_code === 'review_continuation_held'
-    && (call.error === 'material review basis changed before submission; inspect the current review inputs' || rejectedSlot)
+    && (call.error === CHANGED_BEFORE_SUBMISSION || rejectedSlot || refusedAfterOutage(call, logs))
     && unambiguousAgentCall(snapshot, call)
     && reviewContinuationNoWrite(call)
     && resourceReleaseProven({ ...call, completedAt: Date.parse(call.completed_at ?? '') }, true)) {
@@ -5152,12 +5205,23 @@ async function releaseFailedBehaviorIfNoAction(
     return releaseFailedBehaviorLaunch(behavior, target, failed.launchCallId, failed.launchExpectedHead)
   }
   let observedHead: string | null = null
-  if (prReviewRetryState(snapshot, behavior, repo, number, failed.launchExpectedHead,
-    failed.launchActor, configuredModel ?? call.model, target).stopped
-    && (observedHead = await currentHead()) === failed.launchExpectedHead) return false
+  const retry = prReviewRetryState(snapshot, behavior, repo, number, failed.launchExpectedHead,
+    failed.launchActor, configuredModel ?? call.model, target)
+  if (retry.stopped && (observedHead = await currentHead()) === failed.launchExpectedHead) return false
   if (boundedReviewFailure(call) && !isHeldReviewBudget(call) && !budgetExhaustedProvenNoAction(call)
     && (configuredModel == null || call.model === configuredModel)
     && (observedHead = await currentHead()) === failed.launchExpectedHead) return false
+  // Caller refuses the reviewer that would run now while its own stopped
+  // review matches the current inputs, whichever reviewer failed here last.
+  // A changed PR row is checked at once; a merge into the base branch or an
+  // edited linked issue is noticed on the clock of any hard failure.
+  const stopped = headProbe && configuredModel && nativeReviewContinuationSupported() && !isHeldReviewBudget(call)
+    ? stoppedReviewCall(retry.calls.filter((row) => row.model === configuredModel), legacyReviewSlotId(headProbe.slot, target)) : null
+  if (headProbe && stopped && resourceReleaseProven({ ...stopped, completedAt: Date.parse(stopped.completed_at ?? '') }, true)) {
+    const input = await heldReviewInput(stopped, repo, number, failed.launchActor, failed.launchSource, failed.launchExpectedHead, revision)
+    if (input === 'unchanged'
+      || input !== 'changed' && (observedHead ?? await currentHead()) === failed.launchExpectedHead) return false
+  }
   if (call.error_code === 'review_continuation_held' && reviewContinuationNoWrite(call)
     && resourceReleaseProven({ ...call, completedAt: Date.parse(call.completed_at ?? '') }, true)) {
     // A substituted model cannot clear an exhausted initial-review slot.
@@ -5166,7 +5230,7 @@ async function releaseFailedBehaviorIfNoAction(
       if (await currentHead() !== failed.launchExpectedHead) {
         return releaseFailedBehaviorLaunch(behavior, target, failed.launchCallId, failed.launchExpectedHead)
       }
-      if (!await heldReviewInputChanged(call, repo, number, failed.launchActor, failed.launchSource, failed.launchExpectedHead)) {
+      if (await heldReviewInput(call, repo, number, failed.launchActor, failed.launchSource, failed.launchExpectedHead, revision) !== 'changed') {
         return false
       }
     }
@@ -5467,7 +5531,7 @@ async function dismissedApprovalHeld(pr: DatastorePr, head: string, model: strin
       || Date.parse(agentCallStartedAt(call)) < Date.parse(claim.launchRequestedAt)) return true
     if (isHeldReviewBudget(call) && call.model === model && reviewContinuationNoWrite(call)
       && resourceReleaseProven({ ...call, completedAt: Date.parse(call.completed_at ?? '') }, true)) {
-      if (!await heldReviewInputChanged(call, pr.repo, pr.number, claim.launchActor, claim.launchSource, head)) return true
+      if (await heldReviewInput(call, pr.repo, pr.number, claim.launchActor, claim.launchSource, head, pr.updated_at) !== 'changed') return true
       continue
     }
     if ((!budgetExhaustedProvenNoAction(call)
@@ -6126,7 +6190,7 @@ async function tickApprovePrs(targets?: ReadonlySet<string>): Promise<void> {
               claimId = operationId
             } else {
               const recovered = await releaseFailedBehaviorIfNoAction(
-                'approve-prs', pr.repo, pr.number, seenTarget,
+                'approve-prs', pr, seenTarget,
               )
               if (!recovered) return
               claimId = claimSeenOwnedAs('approve-prs', seenTarget, operationId)
@@ -8993,6 +9057,8 @@ export interface RunEnabledBehaviorsOptions {
   skipBusy?: boolean
   /** Scheduled ticks start each organization apart, spreading CLI bursts. */
   stagger?: boolean
+  /** A freed check slot retries only the work that waits for one. */
+  slotRetry?: boolean
 }
 
 const behaviorChains = new Map<string, BehaviorChainRuntime>()
@@ -9562,6 +9628,12 @@ export async function runEnabledBehaviorsOnce(
           return listBehaviorLaunchClaims('review-new-issues').length === 0
         })
       }))
+    }
+    // The behaviors below take no check slot, and each reads GitHub for every
+    // open pull request: they keep the minute cadence however often slots free.
+    if (options.slotRetry) {
+      await Promise.all(operations)
+      return
     }
     if (isEnabled('resolve-unblocking')
       && (!options.skipBusy || !behaviorOperationTails.has(operationKey('resolve-unblocking')))) {

@@ -388,7 +388,7 @@ describe('Answer here’s entries', () => {
     expect(diagnosticGroup('github_access', 'x')).toBe('fault')
     for (const code of ['rate_limit', 'provider_capacity', 'network_interruption', 'upstream_unavailable', 'head_changed', 'approval_blocked_unresolved_conversations', 'datastore_stale', 'runtime_status_unknown']) expect(diagnosticGroup(code, 'x')).toBe('auto')
     expect(diagnosticGroup('unknown', STALLED_MESSAGE)).toBe('auto')
-    for (const code of ['held_result', 'invalid_agent_result', 'runtime_unhealthy', 'review_contract_violation', 'review_budget_exhausted', 'unknown']) expect(diagnosticGroup(code, 'Command failed (1)')).toBe('fault')
+    for (const code of ['held_result', 'invalid_agent_result', 'runtime_unhealthy', 'review_contract_violation', 'review_budget_exhausted', 'review_stopped', 'unknown']) expect(diagnosticGroup(code, 'Command failed (1)')).toBe('fault')
     expect(diagnosticGroup(undefined, 'x')).toBe('fault')
     // A notice joined with a diagnostic takes the diagnostic's group.
     const joined = itemEntries([{ ...pullNotice('pr_ready'), code: 'held_result', body: 'The review outcome needs verification before retry.',

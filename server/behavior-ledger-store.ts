@@ -139,7 +139,8 @@ export class BehaviorLedgerStore {
         CREATE INDEX IF NOT EXISTS ledger_parent ON ledger_instances(parent_id,creation_seq);
         CREATE INDEX IF NOT EXISTS ledger_target ON ledger_instances(json_extract(payload,'$.target.repository') COLLATE NOCASE,json_extract(payload,'$.target.number'));
         CREATE INDEX IF NOT EXISTS ledger_updated ON ledger_instances(updated_at);
-        CREATE INDEX IF NOT EXISTS ledger_retention ON ledger_instances(parent_id,updated_at);
+        DROP INDEX IF EXISTS ledger_retention;
+        CREATE INDEX IF NOT EXISTS ledger_expiry ON ledger_instances(updated_at) WHERE parent_id IS NULL AND terminal=1;
         CREATE INDEX IF NOT EXISTS ledger_sourced ON ledger_instances(source_at);
         CREATE INDEX IF NOT EXISTS ledger_pressure ON ledger_instances(no_write DESC,terminal DESC,creation_seq ASC) WHERE parent_id IS NULL;
         CREATE TABLE IF NOT EXISTS ledger_changes(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL,op TEXT NOT NULL,payload TEXT NOT NULL,created_at TEXT NOT NULL,bytes INTEGER NOT NULL);
@@ -667,7 +668,9 @@ export class BehaviorLedgerStore {
   }
   private prune(): void {
     const cutoff = new Date(this.now() - this.policy.retentionMs).toISOString()
-    for (const row of this.budgetScan(() => this.rows('SELECT * FROM ledger_instances WHERE parent_id IS NULL AND terminal=1 AND updated_at < ?', cutoff))) this.remove(row)
+    // Every observation prunes, and unresolved firings outlive the cutoff: only
+    // an index of the settled ones keeps a write from reading all the others.
+    for (const row of this.budgetScan(() => this.rows('SELECT * FROM ledger_instances INDEXED BY ledger_expiry WHERE parent_id IS NULL AND terminal=1 AND updated_at < ?', cutoff))) this.remove(row)
     this.trimChanges()
     let usage = this.usage()
     while (usage.instances > this.policy.maxInstances || usage.bytes > this.policy.maxBytes) {

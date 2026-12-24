@@ -697,6 +697,21 @@ class GitHubRepositoryBatchTest(unittest.TestCase):
         self.assertEqual([row["number"] for row in result[name]], [2, 4])
         client.assert_exhausted()
 
+    def test_batch_stops_when_only_settled_prs_are_out_of_update_order(self) -> None:
+        name = "owner/repo"
+        older, old = "2026-08-27T07:36:21Z", "2026-08-27T15:20:06Z"
+        client = ScriptedClient([
+            {"repo_0": self.batch_result(name, [], [pull_stub(3, WATERMARK), pull_stub(1, older), pull_stub(2, old)],
+                                          pull_has_next=True, pull_cursor="old", pull_total_count=4)},
+        ])
+
+        result = GitHubOrgReader(client).list_repos_changed_items(
+            [name], WATERMARK, {name: {101: older, 102: old, 103: older, 104: older}},
+        )
+
+        self.assertEqual([row["number"] for row in result[name]], [3])
+        client.assert_exhausted()
+
     def test_changed_batch_restarts_after_mid_page_pr_creation(self) -> None:
         name = "Vaquum/design-system"
         before = [pull_stub(number, WATERMARK) for number in range(1, 110)]
