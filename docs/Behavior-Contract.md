@@ -126,7 +126,9 @@ exit Error; missing, unreadable or mismatched evidence and independent process
 failures remain visible. Normal reconciliation reconsiders the current revision.
 
 Managed accounts interleave ordinary refreshes with resumable daily
-reconciliation chunks (20-second work budget, plus in-flight GraphQL work).
+reconciliation chunks (20-second work budget, plus the listing or graph batch in
+flight). A chunk either works through the listing an earlier chunk saved or takes
+a fresh one, so a repository whose listing alone outlasts the budget still finishes.
 Partial maintenance is not a completed daily reconciliation and does not
 advance freshness. Scheduling resumes only after an ordinary sync passes the
 unchanged 120-second datastore health gate.

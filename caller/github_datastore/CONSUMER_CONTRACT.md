@@ -249,7 +249,8 @@ Backward timestamps trigger a fresh graph instead of aborting the account.
 previous graph atomically when the refreshed timestamp is earlier.
 
 Poise runs daily reconciliation in resumable 20-second work chunks between
-ordinary syncs. A chunk may finish its in-flight GraphQL work beyond the budget.
+ordinary syncs. A chunk may finish its in-flight listing or graph batch beyond
+the budget. Later chunks reuse a repository's listing; a fresh one completes it.
 Partial reconciliation does not advance either success watermark or invalidate
 the last complete snapshot. `sync --reconcile --reconcile-max-seconds 20` returns
 JSON with a boolean `reconcile_complete`; only `true` completes the daily cycle.

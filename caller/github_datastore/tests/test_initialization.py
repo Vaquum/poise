@@ -575,6 +575,7 @@ class InitializationTest(unittest.TestCase):
         reader = self.reader([expansion(self.repo, 100, 1), expansion(self.repo, 101, 2)])
         self.initialize(reader)
         with patch("github_datastore.store.GitHubOrgReader", return_value=reader), \
+                patch("github_datastore.store.ITEM_GRAPH_BATCH_SIZE", 1), \
                 patch("github_datastore.store.time.monotonic", side_effect=[0, 2]), \
                 patch.object(reader, "expand_issue_or_pr", side_effect=ItemGraphError("bad graph")) as expand:
             self.assertFalse(sync_once(self.path, workers=1, reconcile=True, reconcile_max_seconds=1))

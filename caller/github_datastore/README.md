@@ -110,14 +110,18 @@ REST and Search APIs are not used.
 `sync` refreshes changed items. `sync --reconcile` performs full repo/item reconciliation.
 Reconciliation resumes durable repository/item checkpoints after interruption.
 `sync --reconcile --reconcile-max-seconds 20` yields after the work budget
-(checked after item expansions and repositories) and emits
-`{"reconcile_complete": false}` until the full cycle finishes. In-flight
-GraphQL work can overrun the budget. A partial chunk leaves both sync and
-reconciliation success watermarks unchanged; ordinary delta syncs can run
-between chunks. The last complete snapshot remains available under the normal
-freshness gate. Re-enumeration discovers additions/removals and re-expands changed
-items; a new completed cycle discards its checkpoints. Legacy full-build retry
-markers also resume item expansion after a timeout.
+(checked between batches of 20 item graphs and between repositories) and emits
+`{"reconcile_complete": false}` until the full cycle finishes. A listing or batch
+in flight can overrun the budget, and every fetched batch is stored. A partial
+chunk leaves both sync and reconciliation success watermarks unchanged; ordinary
+delta syncs can run between chunks. The last complete snapshot remains available
+under the normal freshness gate. A chunk that needs a repository's item listing
+saves it, and later chunks finish that listing instead of requesting it again.
+Only a fresh listing, taken by a chunk of its own, completes the repository: it
+discovers additions/removals and re-expands changed items. A cycle attempts each
+listed version of an item once; ordinary syncs retry the ones that fail. A
+completed cycle discards its checkpoints. Legacy full-build retry markers also
+resume item expansion after a timeout.
 `--include-repos` and `--exclude-repos` are mutually exclusive.
 
 `init-org --resume` retains valid completed item expansions from an interrupted
