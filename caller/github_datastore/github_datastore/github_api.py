@@ -6,6 +6,7 @@ import os
 import re
 import ssl
 import subprocess
+import sys
 import time
 from collections import Counter
 from collections.abc import Iterator, Mapping
@@ -491,17 +492,32 @@ def datastore_github_client() -> Iterator[GitHubClient]:
     token = environment.get("GH_TOKEN", "").strip()
     proxy = _github_proxy(environment)
     if not token or (proxy and not proxy.startswith(("http://", "https://"))) or _uses_cli_transport(environment):
-        yield GitHubClient()
+        with _reporting_graphql_windows(GitHubClient()) as client:
+            yield client
         return
     try:
         import httpx
     except ImportError:  # Test harnesses run the datastore on a bare system python.
-        yield GitHubClient()
+        with _reporting_graphql_windows(GitHubClient()) as client:
+            yield client
         return
 
     with httpx.Client(proxy=proxy, trust_env=False, verify=ssl.create_default_context(),
-                      timeout=httpx.Timeout(None, connect=30.0)) as http:
-        yield GitHubClient(http=http, token=token)
+                      timeout=httpx.Timeout(None, connect=30.0)) as http, \
+            _reporting_graphql_windows(GitHubClient(http=http, token=token)) as client:
+        yield client
+
+
+@contextmanager
+def _reporting_graphql_windows(client: GitHubClient) -> Iterator[GitHubClient]:
+    """Tell a service that asked which quota windows this run's reads were charged to."""
+    try:
+        yield client
+    finally:
+        if os.environ.get("POISE_REPORT_GITHUB_USAGE") == "1":
+            # The reader is known only by its token; the service knows the account.
+            for reset, (limit, remaining) in client.graphql_windows.items():
+                print(f"POISE_GRAPHQL_QUOTA - {limit} {remaining} {reset}", file=sys.stderr)
 
 
 class GitHubClient:
@@ -516,6 +532,14 @@ class GitHubClient:
         self._http = http
         self._token = token
         self._rate_limit_error: GitHubRateLimitError | None = None
+        self.graphql_windows: dict[str, tuple[int, int]] = {}
+
+    def _note_graphql_window(self, headers: Mapping[str, str]) -> None:
+        """Keep the fewest points left in each window GitHub charged, by its reset."""
+        limit, remaining, reset = (headers.get(f"x-ratelimit-{name}", "") for name in ("limit", "remaining", "reset"))
+        if limit.isdecimal() and remaining.isdecimal() and reset.isdecimal():
+            _, fewest = self.graphql_windows.get(reset, (0, int(remaining)))
+            self.graphql_windows[reset] = (int(limit), min(fewest, int(remaining)))
 
     def graphql(self, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
         last_error = ""
@@ -534,6 +558,7 @@ class GitHubClient:
                 headers, body, failure, retryable = self._cli_request(query, fields, environment)
             else:
                 headers, body, failure, retryable = self._http_request(self._http, query, fields, token)
+            self._note_graphql_window(headers)
             if failure is None:
                 try:
                     payload = json.loads(body)

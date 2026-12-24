@@ -70,6 +70,7 @@ class GitHubClient:
         self.base_url = base_url.rstrip("/")
         self.user = user
         self.successful_core_requests = 0
+        self.graphql_windows: dict[str, tuple[int, int]] = {}
         self.report_core_usage = os.environ.get("POISE_REPORT_GITHUB_USAGE") == "1"
 
     async def _request(
@@ -97,6 +98,7 @@ class GitHubClient:
                             and 200 <= reply.status_code < 400 and reply.status_code != 304
                             for reply in (*response.history, response)
                         )
+                        self._note_graphql_window(response.headers)
                     if response.status_code not in _TRANSIENT_STATUS_CODES:
                         return response
                 except httpx.TransportError as error:
@@ -106,6 +108,13 @@ class GitHubClient:
                 if attempt + 1 < attempts:
                     await asyncio.sleep(_RETRY_DELAY_SECONDS)
             return response
+
+    def _note_graphql_window(self, headers: httpx.Headers) -> None:
+        """Keep the fewest points left in each window GitHub charged, by its reset."""
+        limit, remaining, reset = (headers.get(f"x-ratelimit-{name}", "") for name in ("limit", "remaining", "reset"))
+        if headers.get("x-ratelimit-resource") == "graphql" and limit.isdecimal() and remaining.isdecimal() and reset.isdecimal():
+            _, fewest = self.graphql_windows.get(reset, (0, int(remaining)))
+            self.graphql_windows[reset] = (int(limit), min(fewest, int(remaining)))
 
     async def request(
         self,

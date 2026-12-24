@@ -53,9 +53,12 @@ async def run_behavior(name: str, payload: dict[str, Any]) -> Any:
     try:
         return await module.run(client, payload)
     finally:
-        if (os.environ.get("POISE_REPORT_GITHUB_USAGE") == "1" and client and client.successful_core_requests
+        if (os.environ.get("POISE_REPORT_GITHUB_USAGE") == "1" and client
                 and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}", client.user)):
-            print(f"POISE_REST_CORE {client.user} {client.successful_core_requests}", file=sys.stderr)
+            if client.successful_core_requests:
+                print(f"POISE_REST_CORE {client.user} {client.successful_core_requests}", file=sys.stderr)
+            for reset, (limit, remaining) in client.graphql_windows.items():
+                print(f"POISE_GRAPHQL_QUOTA {client.user} {limit} {remaining} {reset}", file=sys.stderr)
 
 
 async def pr_review(payload: dict[str, Any]) -> Any:

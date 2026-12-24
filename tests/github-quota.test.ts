@@ -73,6 +73,38 @@ describe('estimated exhaustion risk', () => {
     expect(() => quota.quotaBuckets({ resources: { core: { limit: 5 } } }, 'bad', T0)).toThrow('Invalid GitHub')
   })
 
+  it('follows the GraphQL window that runs out, which the rate-limit endpoint does not report', async () => {
+    const { collectGraphqlQuota } = await import('../server/github-graphql-quota')
+    const tight = T0 / 1000 + 900
+    const charged = (remaining: number, now: number) => collectGraphqlQuota(`POISE_GRAPHQL_QUOTA Octocat 5000 ${remaining} ${tight}\n`, undefined, now)
+    charged(1000, T0)
+    expect(quota.quotaBuckets(payload(), 'octocat', T0)[1]).toMatchObject({ limit: 5000, used: 4000, remaining: 1000, resetAt: new Date(tight * 1000).toISOString() })
+    charged(900, T0 + 60_000)
+    const [core, graphql] = quota.quotaBuckets(payload(), 'octocat', T0 + 60_000)
+    expect(graphql).toMatchObject({ remaining: 900, perMinute: 100, riskPercent: 100 })
+    expect(graphql!.history?.at(-1)).toMatchObject({ used: 4100, remaining: 900 })
+    expect(core).toMatchObject({ used: 100, remaining: 4900 })
+    // Its reset leaves the endpoint's own window, and a roomier one never hides it.
+    expect(quota.quotaBuckets(payload(), 'octocat', tight * 1000)[1]).toMatchObject({ remaining: 5000, resetAt: new Date(reset * 1000).toISOString() })
+    collectGraphqlQuota(`POISE_GRAPHQL_QUOTA roomy 5000 4000 ${tight}\n`, undefined, T0)
+    const endpoint = payload()
+    endpoint.resources.graphql = { used: 4990, remaining: 10, limit: 5000, reset }
+    expect(quota.quotaBuckets(endpoint, 'roomy', T0)[1]).toMatchObject({ remaining: 10, resetAt: new Date(reset * 1000).toISOString() })
+  })
+
+  it('reports exhaustion while the rate-limit endpoint still shows points left', async () => {
+    database.setMeta('me', 'Octocat')
+    mocks.runFile.mockImplementation(async (_command: string, args: string[]) => ({ stdout: args[0] === 'auth' ? 'test-token' : JSON.stringify(payload()) }))
+    const { collectGraphqlQuota } = await import('../server/github-graphql-quota')
+    collectGraphqlQuota(`POISE_GRAPHQL_QUOTA - 5000 0 ${T0 / 1000 + 900}\n`, 'Octocat', T0)
+    await quota.readGithubQuota()
+    expect(alerts.openAlerts({ now: T0 }).map((alert) => [alert.kind, alert.title])).toEqual([
+      ['github_quota_exhausted', 'GitHub GraphQL quota exhausted for Octocat']])
+    expect(quota.githubQuotaSnapshots(T0)[0]!.exhausted).toEqual(['graphql'])
+    // One credential lookup and one free rate-limit read: seeing it costs no request.
+    expect(mocks.runFile).toHaveBeenCalledTimes(2)
+  })
+
   it('can estimate exhaustion inside a one-minute search window', () => {
     quota.quotaBuckets(payload(), 'octocat', T0)
     const next = payload()

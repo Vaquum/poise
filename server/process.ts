@@ -1,4 +1,5 @@
 import { environmentSecrets } from '../gateway/src/diagnostics/redaction.mjs'
+import { collectGraphqlQuota } from './github-graphql-quota'
 import { collectGithubRestUsage } from './github-rest-usage'
 import { spawn } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
@@ -69,6 +70,8 @@ export interface RunFileOptions {
   /** Identity for a response read; argv and response bodies stay excluded. */
   callId?: string
   readerPurpose?: string
+  /** The account a github-datastore run reads GitHub as, for its quota report. */
+  githubAccount?: string
 }
 
 /** True when the runFile rejection was a declared expected probe outcome. */
@@ -502,8 +505,9 @@ export function runFile(
       }
     }
     const env = childEnvironment(command, options.env, args)
-    const measureGithubRest = process.env.POISE_MODE === 'service' && commandName(command) === 'github-interface'
-    if (measureGithubRest) env.POISE_REPORT_GITHUB_USAGE = '1'
+    const measureGithub = process.env.POISE_MODE === 'service'
+      && (commandName(command) === 'github-interface' || options.githubAccount !== undefined)
+    if (measureGithub) env.POISE_REPORT_GITHUB_USAGE = '1'
     const child = runChild({
       file: resolveCommand(command),
       args: [...args],
@@ -519,7 +523,8 @@ export function runFile(
     options.signal?.addEventListener('abort', onAbort, { once: true })
     if (options.signal?.aborted) onAbort()
     void child.outcome.then(({ code, signal, stdout, stderr: rawStderr, termination }) => {
-      const stderr = measureGithubRest ? collectGithubRestUsage(args[0] ?? '', rawStderr) : rawStderr
+      const stderr = measureGithub
+        ? collectGraphqlQuota(collectGithubRestUsage(args[0] ?? '', rawStderr), options.githubAccount) : rawStderr
       options.signal?.removeEventListener('abort', onAbort)
       if (termination) {
         const terminalError = Object.assign(terminationError(termination, command, timeout, killSignal, options.signal), { stdout, stderr })
