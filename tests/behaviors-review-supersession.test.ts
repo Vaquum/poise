@@ -112,17 +112,20 @@ describe('verified replacement of a stale continuation', () => {
   })
 
   it.each([
-    ['continues', 'review-new-prs', 'Grok Build usage balance exhausted', 3],
-    ['continues', 'approve-prs', 'Grok Build usage balance exhausted', 3],
-    ['keeps', 'review-new-prs', 'safeguards flagged this message', 2],
-    ['keeps', 'approve-prs', 'safeguards flagged this message', 2],
-  ] as const)('%s a %s that an older Caller refused after "%s"', async (_name, behavior, cause, launches) => {
+    ['continues', 'review-new-prs', 'review_provider_blocked: grok review failed: Grok Build usage balance exhausted', 3],
+    ['continues', 'approve-prs', 'review_provider_blocked: grok review failed: Grok Build usage balance exhausted', 3],
+    // A stuck provider was saved without its code.
+    ['continues', 'review-new-prs', 'Provider rate-limited this run for over a minute (grok)', 3],
+    ['continues', 'review-new-prs', 'Provider kept reconnecting for over a minute (grok)', 3],
+    ['keeps', 'review-new-prs', 'review_provider_blocked: grok review failed: safeguards flagged this message', 2],
+    ['keeps', 'approve-prs', 'review_provider_blocked: grok review failed: safeguards flagged this message', 2],
+  ] as const)('%s a %s that an older Caller refused after "%s"', async (_name, behavior, reason, launches) => {
     const { yielded, rejection, link } = await interruptReview(behavior)
     try {
       // The outage cut the first Call off, and Caller kept its review stopped.
-      Object.assign(yielded, { error_code: 'review_provider_blocked', error: cause, outcome: 'preflight_failed',
+      Object.assign(yielded, { error_code: 'review_provider_blocked', error: reason, outcome: 'preflight_failed',
         artifact: { phase: 'reviewing', review_resume: link, review_progress: { phase: 'held', owner: null, generation: link.generation,
-          basis: link.basis, last_call: yielded.id, reason: `review_provider_blocked: grok review failed: ${cause}` } } })
+          basis: link.basis, last_call: yielded.id, reason } } })
       fixture.agentLogs.push({ ...rejection, diagnostic: null, error: `saved review already exists; resume ${link.root_call}:${link.generation}` })
       vi.setSystemTime(new Date(times.resumeEnded))
       const { behaviors, database } = await restartModules()

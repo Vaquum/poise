@@ -28,7 +28,9 @@ FINALIZATION_RESERVE_SECONDS = 120
 OBLIGATION_TIME_MS = 2 * review_budget.REVIEW_TIMEOUT_SECONDS * 1000
 OBLIGATION_ATTEMPTS = 2 * (MAX_UNITS + 1) * 13
 CHANGED_BEFORE_SUBMISSION = "material review basis changed before submission; inspect the current review inputs"
-PROVIDER_OUTAGE = re.compile(r"(?:authentication_failed|review_provider_(?:blocked|error|exit)): ")
+# Older versions saved the two aborts of a stuck provider without their code.
+PROVIDER_OUTAGE = re.compile(r"(?:authentication_failed|review_provider_(?:blocked|error|exit)): "
+                             r"|Provider (?:rate-limited|kept reconnecting)")
 _request: ContextVar[tuple[str, str | None, int | None] | None] = ContextVar("review_continuation_request", default=None)
 _input_hint: ContextVar[object | None] = ContextVar("review_input_hint", default=None)
 _ordinary: ContextVar[tuple[str, str | None, int | None] | None] = ContextVar("ordinary_review_request", default=None)
