@@ -1,16 +1,18 @@
 // Automatic write access for the agent account on every repository under the
 // covered accounts (issue #125, PRD #744). Each pass invites the configured
 // agent account with push permission wherever its access is not confirmed,
-// then accepts the person's pending invitations on the agent side. Listing
-// reuses github-interface --view-repos; the grant itself is gh api with
-// per-account tokens, like publishing and action runs.
+// then accepts the person's pending invitations on the agent side. The
+// repositories come from each account's datastore, which every sync lists
+// afresh as the person; the grant itself is gh api with per-account tokens,
+// like publishing and action runs.
 
+import Database from 'better-sqlite3'
+import { organizationDatastorePath } from './datastore-reader'
 import { getMeta, setMeta } from './db'
-import { readyOrganizations } from './organizations'
+import { readyOrganizations, type Organization } from './organizations'
 import { runFile } from './process'
 import { releaseBackgroundPaused, releaseSwitchPending, trackReleaseBackground } from './release-background'
 
-const GH_INTERFACE = 'github-interface'
 const PASS_INTERVAL_MS = 60_000
 const FAILURE_BACKOFF_MS = 24 * 60 * 60_000
 const WARNING_INTERVAL_MS = 60 * 60_000
@@ -151,29 +153,22 @@ function failureMessage(repo: string, status: number, body: unknown, secrets: re
   return redact(`${repo}: GitHub returned HTTP ${status}: ${detail}`, secrets)
 }
 
-// Repositories are listed as the person: what they can see. Archived and
-// disabled repositories cannot take a new collaborator, so they are
-// reported for skipping instead of attempted every pass.
-async function discoverRepos(login: string, me: string): Promise<ListedRepo[]> {
-  const { stdout } = await runFile(GH_INTERFACE, ['--view-repos', login, '--token-user', me], {
-    timeoutMs: API_TIMEOUT_MS, maxOutputBytes: 32 * 1024 * 1024,
-  })
-  const data: unknown = JSON.parse(stdout)
-  const entries = (data as { repos?: unknown }).repos
-  if (!Array.isArray(entries)) throw new Error(`repository discovery for ${login} returned no repository list`)
-  return entries.map((entry) => {
-    const record = entry as { full_name?: unknown, id?: unknown, archived?: unknown, disabled?: unknown, owner?: unknown }
-    const fullName = typeof record.full_name === 'string' ? record.full_name : ''
-    const owner = (record.owner as { login?: unknown } | undefined)?.login
-    if (!REPOSITORY.test(fullName) || fullName.split('/')[0].toLowerCase() !== login.toLowerCase()
-      || (owner !== undefined && String(owner).toLowerCase() !== login.toLowerCase())) {
-      throw new Error(`repository discovery for ${login} returned an unexpected repository: ${fullName || '(unnamed)'}`)
-    }
-    if (!Number.isInteger(record.id)) {
-      throw new Error(`repository discovery for ${login} returned a repository without an id: ${fullName}`)
-    }
-    return { fullName, id: record.id as number, archived: record.archived === true || record.disabled === true }
-  })
+// What the last sync listed as the person: every repository they can see.
+// Asking GitHub again on each pass would spend their GraphQL budget on a list
+// that is at most a sync old. Archived repositories cannot take a new
+// collaborator, so they are reported for skipping instead of attempted.
+function listedRepos(org: Organization): ListedRepo[] {
+  const datastore = new Database(organizationDatastorePath(org), { readonly: true, fileMustExist: true })
+  try {
+    const rows = datastore.prepare('SELECT repo_id AS id, full_name AS fullName, archived FROM repos ORDER BY full_name')
+      .all() as Array<{ id: number, fullName: string, archived: number }>
+    return rows.map(({ id, fullName, archived }) => {
+      if (!REPOSITORY.test(fullName) || fullName.split('/')[0].toLowerCase() !== org.login.toLowerCase()) {
+        throw new Error(`the datastore for ${org.login} lists an unexpected repository: ${fullName || '(unnamed)'}`)
+      }
+      return { fullName, id, archived: archived !== 0 }
+    })
+  } finally { datastore.close() }
 }
 
 async function listInvitations(token: string): Promise<Invitation[]> {
@@ -199,12 +194,13 @@ async function listInvitations(token: string): Promise<Invitation[]> {
 }
 
 async function inviteMissing(
-  login: string, me: string, agent: string, secrets: readonly string[], getMeToken: () => Promise<string | null>,
+  org: Organization, me: string, agent: string, secrets: readonly string[], getMeToken: () => Promise<string | null>,
 ): Promise<{ repos: number, invited: string[] }> {
+  const { login } = org
   const now = Date.now()
   let listed: ListedRepo[]
   try {
-    listed = await discoverRepos(login, me)
+    listed = listedRepos(org)
   } catch (error) {
     console.warn(`[agent-collaborator] ${redact(error instanceof Error ? error.message : String(error), secrets)}`)
     return { repos: 0, invited: [] }
@@ -303,7 +299,7 @@ export async function reconcileAgentCollaborators(): Promise<ReconcileResult> {
     return meToken
   }
   for (const org of ready) {
-    const account = await inviteMissing(org.login, me, agent, secrets, getMeToken)
+    const account = await inviteMissing(org, me, agent, secrets, getMeToken)
     result.repos += account.repos
     result.invited.push(...account.invited)
   }
