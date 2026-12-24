@@ -188,7 +188,8 @@ exhausted", or "not signed in" or missing credentials — trips that reviewer
 instead of holding the target: Poise records one failure naming the reviewer,
 the cause and the fix, launches the next configured reviewer in its place, or
 waits when none is healthy. The trip retries on the usual backoff and clears
-when the reviewer succeeds again, with a single probe launch per window. A
+when the reviewer succeeds again, with a single probe launch per window that a
+held pull request never uses up. A
 failure Caller's recovery reports trips the recovery model while its target
 holds, and a run that posted anything holds without tripping. Other provider
 blocks (a local account
@@ -233,6 +234,17 @@ time and the timestamp of the last verified progress. A checkpoint grants no
 verdict or queue authority. A possibly submitted review retains its original
 write fence until reconciled through the existing receipt path.
 
+Caller refuses a fresh launch on the inputs of a review it stopped, whatever
+stopped it. When a first review moves to another reviewer that already has such
+a stop on the pull request, Poise keeps it held instead of launching into the
+refusal. Caller's read-only probe compares that reviewer's saved inputs with the
+current ones as soon as the pull request changes, and otherwise at most hourly.
+Changed inputs or a new head start one fresh review; the checkpoint stays saved.
+A reviewer without such a stop still launches, and a stop that may still be
+running or publishing keeps its existing hold. Status shows one `review_stopped`
+entry with the cause that stopped the saved review and what gets the pull
+request reviewed: push a commit, or replay the run.
+
 The fixed acceptance case used 176 files across 22 source groups plus the
 integration pass. With live `gpt-6.1-sol-max` and `muse-spark-1.3-contributor-max`,
 each finished in four Calls with one attributable fixture submission. Elapsed
@@ -274,6 +286,8 @@ consumes its exception. Uncertain publication keeps its existing hold.
 After account recovery, a successful explicit replay on the same head, model,
 and reviewer reconciles the held no-action attempt. Its GitHub review receipt
 must be present in live evidence before it becomes durable approval evidence.
+A replay by any configured reviewer reconciles a first review that Caller
+stopped and kept, with the same receipt.
 
 Poise allows three PR review rounds by default. The existing PR review rounds
 setting accepts 2–10 and applies to chain and standalone reviews. A completed

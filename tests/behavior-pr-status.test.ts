@@ -586,6 +586,28 @@ describe('readPrStatus', () => {
     expect(db.db.prepare('SELECT * FROM behavior_dead_letters').all()).toEqual(before)
   })
 
+  it('shows one stopped review with its cause and next step after a refused relaunch', async () => {
+    const { db, runtime, status } = await setup()
+    const root = 'b'.repeat(32)
+    const refusal = `saved review already exists; resume ${root}:3`
+    const refused = seedReview(db, { behavior: 'review-new-prs', head: HEAD, callId: 'a'.repeat(32), failureAt: '2026-11-12T14:43:00Z', error: refusal })
+    const link = { root_call: root, generation: 3, basis: '3'.repeat(64) }
+    await retainTimeout(refused, { outcome: 'incomplete', error_code: 'review_continuation_held', error: refusal,
+      artifact: { phase: 'reviewing' } })
+    fixture.agentLogs.unshift(agentLog({ id: root, correlation_id: 'first-launch', expected_head: HEAD, model: 'grok-4-20', status: 'failed',
+      started_at: '2026-11-12T13:00:00Z', started_at_precise: '2026-11-12T13:00:00Z', completed_at: '2026-11-12T13:30:00Z',
+      action: 'not_started', outcome: 'incomplete', error_code: 'review_continuation_held', error: 'cumulative review time exhausted; needs attention',
+      artifact: { phase: 'reviewing', review_resume: link, review_progress: { phase: 'held', owner: null, generation: 3, basis: link.basis,
+        last_call: root, reason: 'cumulative review time exhausted; needs attention' } } }))
+    await (await import('../server/agent')).fetchAgentLogSnapshot({ fresh: true })
+    seedCache(runtime, '2026-11-12T15:31:00Z')
+
+    const { rows: [row] } = await status.readPrStatus(50, Date.parse('2026-11-12T15:31:00Z'))
+
+    expect(row.blocker).toMatchObject({ id: 'held', line: 'held: review-new-prs review_stopped since 14:43Z',
+      details: ['review-new-prs: Review stopped: cumulative review time exhausted; needs attention. Push a commit, or replay the run in Observe, to review it again.'] })
+  })
+
   it('shows the current review alongside both retained past-revision failures', async () => {
     const { db, runtime, status } = await setup()
     seedReview(db, { behavior: 'review-new-prs', target: `${pr.repo}#${pr.number}`,

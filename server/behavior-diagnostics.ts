@@ -2,8 +2,16 @@ import { classifyBehaviorDiagnostic, diagnosticClassification, jsonMessageCause,
 import { environmentSecrets, redact } from '../gateway/src/diagnostics/redaction.mjs'
 import type { fetchAgentLogSnapshot } from './agent'
 import type { BehaviorDeadLetter, BehaviorLaunchClaim } from './db'
+import { stoppedReviewCause } from './review-continuation'
 
 export const REVIEW_BUDGET_STOPPED = 'Automatic retries stopped after two review timeouts on this PR, head and model. Change the head or model, or retry explicitly.'
+
+// One status for a first review that stopped for good: its cause, then how to
+// get it reviewed. The cause is cut first, so the next step always fits.
+function reviewStoppedMessage(cause: string): string {
+  const text = behaviorErrorMessage(cause, Infinity).replace(/[.\s]+$/, '')
+  return `Review stopped: ${text.length > 180 ? `${text.slice(0, 179)}…` : text}. Push a commit, or replay the run in Observe, to review it again.`
+}
 
 // Retained audit incidents outlive active failure summaries. Classify their
 // exact validated Caller evidence independently; never alter retry ownership.
@@ -35,9 +43,10 @@ export function behaviorIncidentDiagnostics(incidents: BehaviorDeadLetter[], sna
       && ['failed', 'error', 'cancelled', 'canceled', 'timed_out', 'timeout'].includes(call.status.toLowerCase())
       && !call.head_sha && call.review_id == null && call.receipts == null && !call.review_comments
     const stopped = incident.error === REVIEW_BUDGET_STOPPED
-    const error = behaviorErrorMessage(fault ? launch?.launchError || incident.error : stopped ? incident.error : exact ? call.error || incident.error : incident.error)
+    const cause = exact && !fault && !stopped ? stoppedReviewCause(call, snapshot!.entries) : null
+    const error = cause !== null ? reviewStoppedMessage(cause) : behaviorErrorMessage(fault ? launch?.launchError || incident.error : stopped ? incident.error : exact ? call.error || incident.error : incident.error)
     return { ...incident, error, processDiagnostic: exact ? call.diagnostic ?? null : null, diagnostic: fault ? diagnosticClassification('invalid_agent_result') : classifyBehaviorDiagnostic(error, {
-      held: stopped || !noAction, errorCode: stopped ? 'review_budget_exhausted' : exact ? call.error_code : null,
+      held: stopped || !noAction, errorCode: stopped ? 'review_budget_exhausted' : cause !== null ? 'review_stopped' : exact ? call.error_code : null,
     }) }
   })
 }

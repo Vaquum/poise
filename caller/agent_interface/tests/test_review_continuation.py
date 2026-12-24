@@ -1555,6 +1555,52 @@ class TestReviewContinuation(TestCase):
             with self.subTest(case=case), self.assertRaises(ValueError):
                 continuation.probe_held(api.DB, root, self.saved(root)["generation"], lambda _: self.fail("unsafe probe fetched GitHub"))
 
+    def test_a_standalone_stop_of_any_cause_reports_whether_its_inputs_changed(self):
+        original = packet()
+        changed = json.loads(json.dumps(original))
+        changed["linked_issues"] = [{"number": 7, "title": "New context"}]
+        for behavior, source, code in (("pr_review", "poise:review-new-prs", "authentication_failed"),
+                                       ("pr_approve", "poise:approve-prs", "review_continuation_held")):
+            launch = {"slot": source, "source": source, "behavior": behavior, "units_per_call": 6}
+            with self.subTest(source=source):
+                with self.call(original, **launch) as root:
+                    session = continuation.Session(json.dumps(original), MODEL.identity)
+                    with self.assertRaises(continuation.Continuation):
+                        session.pause("the provider refused this review", terminal=True)
+                with sqlite3.connect(api.DB) as conn:
+                    conn.execute("update calls set action='not_started',outcome='preflight_failed',error_code=? where id=?", (code, root))
+                generation = self.saved(root)["generation"]
+                self.assertFalse(continuation.probe_held(api.DB, root, generation, lambda _: original)["changed"])
+                self.assertTrue(continuation.probe_held(api.DB, root, generation, lambda _: changed)["changed"])
+                # The probe agrees with admission: only changed inputs start again.
+                with self.call(original, **launch), \
+                        self.assertRaisesRegex(continuation.Continuation, "saved review already exists"):
+                    continuation.Session(json.dumps(original), MODEL.identity)
+                with self.call(changed, **launch) as fresh:
+                    continuation.Session(json.dumps(changed), MODEL.identity)
+                self.assertEqual(self.saved(fresh)["phase"], "analyzing")
+                # A chain probes only its budget holds.
+                with sqlite3.connect(api.DB) as conn:
+                    conn.execute("update calls set source='poise:behavior-chain' where id=?", (root,))
+                with self.assertRaisesRegex(ValueError, "not a released budget hold"):
+                    continuation.probe_held(api.DB, root, generation, lambda _: self.fail("unsafe probe fetched GitHub"))
+
+    def test_a_standalone_stop_that_may_still_write_is_not_probed(self):
+        original, source = packet(), "poise:review-new-prs"
+        with self.call(original, source=source, units_per_call=6) as root:
+            session = continuation.Session(json.dumps(original), MODEL.identity)
+            with self.assertRaises(continuation.Continuation):
+                session.pause("the provider refused this review", terminal=True)
+        with sqlite3.connect(api.DB) as conn:
+            conn.execute("update calls set action='not_started',outcome='preflight_failed',error_code='review_provider_exit' where id=?", (root,))
+            row = conn.execute("select artifact,resource_ownership,resources_settled_at from calls where id=?", (root,)).fetchone()
+        for case, column, value in (("running", "resources_settled_at", None), ("published", "review_id", "91"), ("wrong head", "expected_head", "d" * 40)):
+            with sqlite3.connect(api.DB) as conn:
+                conn.execute("update calls set artifact=?,resource_ownership=?,resources_settled_at=?,review_id=null,expected_head=? where id=?", (*row, HEAD, root))
+                conn.execute(f"update calls set {column}=? where id=?", (value, root))
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                continuation.probe_held(api.DB, root, self.saved(root)["generation"], lambda _: self.fail("unsafe probe fetched GitHub"))
+
     def test_observed_changed_budget_hold_runs_the_new_basis_once(self):
         original = packet()
         changed = json.loads(json.dumps(original))

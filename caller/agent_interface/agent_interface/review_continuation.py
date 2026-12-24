@@ -284,7 +284,7 @@ def current_analysis_identity(identity: dict, packet: dict, *, priority: str | N
 
 def probe_held(database, root: str, generation: int, fetch, *, note_sha: str | None = None,
                scope_sha: str | None = None, current_analysis=None) -> dict:
-    """Compare a released budget hold with its actual current review packet."""
+    """Compare a released hold with its actual current review packet."""
     def snapshot():
         with caller_store.connect(database) as conn:
             row = conn.execute("select actor,behavior,repo,pr_id,model,source,artifact from calls where id=?", (root,)).fetchone()
@@ -297,8 +297,11 @@ def probe_held(database, root: str, generation: int, fetch, *, note_sha: str | N
                       or reason.startswith("cumulative review execution attempts exhausted")
                       and saved.get("attempts", 0) >= saved.get("attempt_limit", OBLIGATION_ATTEMPTS)
                       or reason == "cumulative retained review storage allowance exhausted")
+            # Whatever stopped a standalone review, a fresh launch on the same
+            # inputs is refused. A behavior chain rechecks only budget holds.
+            standalone = source in {"poise:review-new-prs", "poise:approve-prs"}
             if saved.get("phase") != "held" or saved.get("owner") is not None or saved.get("generation") != generation \
-                    or not budget or saved.get("finalization") or saved.get("publisher"):
+                    or not (budget or standalone) or saved.get("finalization") or saved.get("publisher"):
                 raise ValueError("review is not a released budget hold")
             last = saved.get("last_call")
             item = conn.execute("select actor,behavior,repo,pr_id,model,source,status,action,outcome,head_sha,review_id,receipts,"
@@ -313,7 +316,7 @@ def probe_held(database, root: str, generation: int, fetch, *, note_sha: str | N
             slot = link.get("slot")
             valid = ((actor, behavior, repo, number, model, source) == (last_actor, last_behavior, last_repo, last_number, last_model, last_source)
                      and behavior in {"pr_review", "pr_approve"} and status == "failed" and action == "not_started"
-                     and outcome in {"incomplete", "preflight_failed"} and code == "review_continuation_held"
+                     and outcome in {"incomplete", "preflight_failed"} and (standalone or code == "review_continuation_held")
                      and all(value is None for value in (head, review_id, receipts, comments))
                      and last_artifact.get("phase") == "reviewing" and last_artifact.get("review_response") is None
                      and link.get("root_call") == root and link.get("generation") == generation and link.get("basis") == saved.get("basis")

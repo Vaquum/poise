@@ -62,12 +62,14 @@ function pumpHeldProbes(): void {
   }
 }
 
-/** Do not block a scheduler sweep on a GitHub packet read. */
-export function requestHeldReviewInput(target: HeldProbeTarget, config: HeldProbeConfig, wake: () => void): HeldProbeResult {
+/** Do not block a scheduler sweep on a GitHub packet read. An answer serves
+ * for `maxAgeMs`, or until the caller sees another `revision` of the target. */
+export function requestHeldReviewInput(target: HeldProbeTarget, config: HeldProbeConfig, wake: () => void,
+  { revision, maxAgeMs = HELD_PROBE_CACHE_MS }: { revision?: string, maxAgeMs?: number } = {}): HeldProbeResult {
   const hash = (value: string) => createHash('sha256').update(value).digest('hex')
-  const key = JSON.stringify([target, config ? { ...config, note: hash(config.note), scope: hash(config.scope) } : null])
+  const key = JSON.stringify([target, config ? { ...config, note: hash(config.note), scope: hash(config.scope) } : null, revision ?? null])
   const prior = heldProbes.get(key)
-  if (prior && (prior.completedAt === null || Date.now() >= prior.completedAt && Date.now() - prior.completedAt < HELD_PROBE_CACHE_MS)) {
+  if (prior && (prior.completedAt === null || Date.now() >= prior.completedAt && Date.now() - prior.completedAt < maxAgeMs)) {
     prior.wake = wake
     return prior.result
   }
