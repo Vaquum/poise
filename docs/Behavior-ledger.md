@@ -15,6 +15,8 @@ success or worker termination: started siblings keep their running or unknown
 activity, and Caller retains its original failure and receipt evidence. An
 ordinary head-change supersession still leaves the panel pending for its next
 head; a later admission cannot inherit an earlier target-closure observation.
+A failed launch whose pull request closed reports that outcome once per closure,
+stamped with the latest one, and once more after a restart.
 
 ## Read interface
 

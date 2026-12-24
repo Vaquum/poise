@@ -1755,10 +1755,10 @@ function settleSupersededApprovalFirings(results: DeadLetterReconcileResult[]): 
 function settleOneClosedTargetFiring(
   behavior: string, target: string,
   nativeId: string | null, callId: string | null, completedAt: string,
-): void {
-  if (!nativeId || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(nativeId)) return
-  if (!callId || !/^[0-9a-f]{32}$/.test(callId)) return
-  if (!Number.isFinite(Date.parse(completedAt))) return
+): boolean {
+  if (!nativeId || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(nativeId)) return false
+  if (!callId || !/^[0-9a-f]{32}$/.test(callId)) return false
+  if (!Number.isFinite(Date.parse(completedAt))) return false
   // Guarded by the original launch contract: only the retained failed
   // launch this incident was recorded against settles its firing, and a
   // quarantined launch stays held for its own evidence to resolve.
@@ -1766,8 +1766,8 @@ function settleOneClosedTargetFiring(
   if (!failed || failed.launchCallId !== callId || failed.launchCorrelationId !== nativeId
     || failed.launchQuarantine
     || !failed.launchBehavior || !failed.launchRepo || !Number.isSafeInteger(failed.launchPr)
-    || !failed.launchActor || !failed.launchSource || !failed.launchExpectedHead) return
-  captureBehaviorOutcome({ nativeId, callId, state: 'superseded', activity: 'unknown', stateSource: 'native',
+    || !failed.launchActor || !failed.launchSource || !failed.launchExpectedHead) return false
+  return captureBehaviorOutcome({ nativeId, callId, state: 'superseded', activity: 'unknown', stateSource: 'native',
     outcome: 'review_target_closed', completedAt,
     refs: [{ kind: 'caller', identity: callId, availability: 'available' }] })
 }
@@ -1782,13 +1782,17 @@ function settleClosedTargetFirings(results: DeadLetterReconcileResult[]): void {
   }
 }
 
+/** Closed firings the ledger took, by launch: the retirement stamp they settled with. */
+const settledClosedFirings = new Map<string, string>()
+
 // Firings whose closed-PR incidents retired before this settlement existed:
 // the reconcile pass excludes retired rows, so those firings never reach
 // the fresh path above. Failed launches drive the scan — at most one row
 // per behavior target — so every pass examines each without a LIMIT that
 // could starve a backlog, and only rows still holding a matching failed
 // launch are read. A reopened PR skips. The incident's retirement stamp is
-// the stable completion time so repeats settle to the same record.
+// the stable completion time: every sweep passes here, and once the ledger
+// took an outcome, repeating it would only cost writes.
 function settleClosedTargetHistoricalFirings(closed: ReadonlySet<string>): void {
   // Read from each closed pull request's own launches (idx_behavior_seen_target)
   // to their superseded dead letters (idx_behavior_dead_letters_superseded);
@@ -1820,9 +1824,12 @@ function settleClosedTargetHistoricalFirings(closed: ReadonlySet<string>): void 
     return match ? select.all(match[1], Number(match[2])) : []
   }) as Array<{
     behavior: string, target: string, repo: string | null, pr: number | null,
-    correlation_id: string | null, call_id: string | null,
+    correlation_id: string, call_id: string,
     resolution_evidence: string, retired_at: string,
   }>
+  // A launch held again after its incident retired has several, oldest first:
+  // the last one stands.
+  const lastClosure = new Map<string, typeof rows[number]>()
   for (const row of rows) {
     let evidence: { open?: unknown, replacedBy?: unknown } | null = null
     try {
@@ -1832,8 +1839,13 @@ function settleClosedTargetHistoricalFirings(closed: ReadonlySet<string>): void 
     }
     if (evidence?.open !== false || evidence?.replacedBy) continue
     if (row.repo === null || row.pr === null || !closed.has(`${row.repo}#${row.pr}`)) continue
-    settleOneClosedTargetFiring(row.behavior, row.target,
-      row.correlation_id, row.call_id, row.retired_at)
+    lastClosure.set(row.correlation_id, row)
+  }
+  for (const [nativeId, row] of lastClosure) {
+    if (settledClosedFirings.get(nativeId) === row.retired_at) continue
+    if (settleOneClosedTargetFiring(row.behavior, row.target, nativeId, row.call_id, row.retired_at)) {
+      settledClosedFirings.set(nativeId, row.retired_at)
+    }
   }
 }
 

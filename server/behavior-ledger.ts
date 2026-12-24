@@ -581,8 +581,9 @@ export async function stopBehaviorLedger(): Promise<void> {
 export function captureBehaviorAdmission(input: Omit<LedgerAdmission, 'type'>): void {
   observer?.capture({ ...input, type: 'admit' })
 }
-export function captureBehaviorOutcome(input: Omit<LedgerResult, 'type'>): void {
-  observer?.capture({ ...input, type: 'result' })
+/** Whether the ledger accepted the outcome; a refused one is counted as lost. */
+export function captureBehaviorOutcome(input: Omit<LedgerResult, 'type'>): boolean {
+  return observer?.capture({ ...input, type: 'result' }) ?? false
 }
 export function observeAgentSnapshot(snapshot: AgentLogSnapshot, coverage: 'complete' | 'selected'): void {
   observer?.observe(snapshot, coverage)
