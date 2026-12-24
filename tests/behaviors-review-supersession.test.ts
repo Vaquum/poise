@@ -85,13 +85,20 @@ describe('verified replacement of a stale continuation', () => {
       await behaviors.runEnabledBehaviorsOnce()
       await behaviors.runEnabledBehaviorsOnce()
       expect(mocks.spawnDetached).toHaveBeenCalledTimes(2)
-      // The answer stands while the pull request is unchanged.
+      // The answer stands while the pull request is unchanged. A first review
+      // reads only its head meanwhile: a held launch is not prepared again.
+      const heads = calls('github-interface', '--head-sha')
+      const requests = calls('github-interface', '--requested-changes-addressed')
       for (let minute = 0; minute < 30; minute += 10) {
         vi.setSystemTime(Date.now() + 10 * 60_000)
         await resetLogCache()
         await behaviors.runEnabledBehaviorsOnce()
       }
       expect(calls('agent-interface', '--probe-held-review')).toBe(1)
+      if (behavior === 'review-new-prs') {
+        expect(calls('github-interface', '--head-sha') - heads).toBe(3)
+        expect(calls('github-interface', '--requested-changes-addressed')).toBe(requests)
+      }
       expect(mocks.spawnDetached).toHaveBeenCalledTimes(2)
       changed = true
       fixture.listedPrs = [{ ...pr, updated_at: '2026-11-20T11:30:00Z' }]

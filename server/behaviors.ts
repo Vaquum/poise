@@ -3583,6 +3583,10 @@ async function prepareReviewTarget(
       // Recovery probe only: release a dead no-action launch so the claim
       // phase can reclaim this target. Its own writes are claim-guarded.
       await releaseFailedBehaviorIfNoAction('review-new-prs', pr, target, { slot })
+      // A launch that is still held cannot be claimed: preparing it further only
+      // spends GitHub reads. The claim phase keeps a budget stop's dead letter.
+      const held = getFailedBehaviorLaunch('review-new-prs', target)
+      if (held && held.launchError !== REVIEW_BUDGET_STOPPED) return null
       const m = pr.url.match(/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/)
       if (!m) throw new Error('not a github PR url: ' + pr.url)
       const [, owner, repo, num] = m

@@ -247,7 +247,9 @@ request reviewed: push a commit, or replay the run.
 
 A probe reads the whole review packet, so every stopped review, approval and
 chain review is probed once as soon as its pull request changes, and otherwise
-at most hourly. A probe that failed is asked again after five minutes.
+at most hourly. A probe that failed is asked again after five minutes. While a
+first review is held, a sweep reads only the head of its pull request and
+prepares no launch.
 
 The fixed acceptance case used 176 files across 22 source groups plus the
 integration pass. With live `gpt-6.1-sol-max` and `muse-spark-1.3-contributor-max`,
