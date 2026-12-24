@@ -149,6 +149,7 @@ interface ReviewActivityFixture {
   // to a COMMENTED review on the current head.
   reviewerReviewsSinceItems?: Array<{ id: number, state?: string, commit?: string }>
   reviewerPendingReviews?: number
+  authorLatestReplyAt?: string | null
   resolveSuperseded?: boolean
   resolveUnresolvedCount?: number
   resolveBlockers?: string[]
@@ -237,7 +238,7 @@ function arrangeCli(
       response_count: changesAddressed ? 1 : 0,
       ...changesEvidence,
     })
-    const activityRecord = (repository: string, pullNumber: number, reviewer: string) => {
+    const activityRecord = (repository: string, pullNumber: number, reviewer: string, authorReplies = false) => {
       const requested = (reviewActivity.requestedReviewers || [])
         .some((login) => login.toLowerCase() === reviewer.toLowerCase())
       const sinceItems: Array<{ id: number, state?: string, commit?: string }> | undefined =
@@ -286,6 +287,7 @@ function arrangeCli(
           : {}),
         reviewer_pending_reviews: reviewActivity.reviewerPendingReviews ?? 0,
         latest_activity_at: reviewActivity.latestActivityAt ?? null,
+        ...(authorReplies ? { author_latest_reply_at: reviewActivity.authorLatestReplyAt ?? null } : {}),
       }
     }
     if (command === 'github-interface' && args[0] === '--requested-changes-addressed') {
@@ -316,7 +318,7 @@ function arrangeCli(
           stdout: JSON.stringify({
             action: 'review_activity_since_batch',
             username: reviewer,
-            records: requests.map((request) => ({ ...activityRecord(request.repository, request.number, reviewer), error: null })),
+            records: requests.map((request) => ({ ...activityRecord(request.repository, request.number, reviewer, args.includes('--author-replies')), error: null })),
           }),
           stderr: '',
         }
@@ -457,6 +459,8 @@ function recordCompletedInitialReview(
     callId?: string
     response?: boolean
     coverage?: string | null
+    /** The follow-up issue the review filed its nonbreaking findings as. */
+    deferredFindings?: string
   } = {},
 ): void {
   const pull = options.pull ?? pr
@@ -497,7 +501,8 @@ function recordCompletedInitialReview(
       status: 'completed', outcome: options.outcome ?? 'clean', action: options.outcome === 'changes_requested' ? 'requested_changes' : 'reviewed_clean',
       started_at: new Date(ended - 2000).toISOString(), started_at_precise: new Date(ended - 2000).toISOString(),
       completed_at: new Date(ended).toISOString(), head_sha: head, expected_head: head, review_id: 91,
-      artifact: { review_response: { repository: pull.repo, pull_number: pull.number, head_sha: head, context_sha: 'e'.repeat(64),
+      artifact: { ...(options.deferredFindings ? { deferred_findings: options.deferredFindings } : {}),
+        review_response: { repository: pull.repo, pull_number: pull.number, head_sha: head, context_sha: 'e'.repeat(64),
         reviewer: 'review-bot', model: 'opus-4.7-max', invocation_id: callId, completed_at: ended - 1000,
         coverage: options.coverage === undefined ? 'complete' : options.coverage,
         assessment: { verdict: 'The changed validation has no remaining blocking defects.',

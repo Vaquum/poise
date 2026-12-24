@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import type { LogEntry } from '../server/agent-log-parse'
 import type { ChatRuntime } from '../server/chat/runtime'
 import { mocks, pr, HEAD_SHA, NEXT_HEAD_SHA, loadModules, restartModules, resetLogCache, arrangeCli, recordCompletedInitialReview, launchApprovalBeforeCrash, agentLog, fixture, type ReviewActivityFixture } from './behaviors-runtime-fixture'
 
@@ -1083,5 +1084,105 @@ describe('approval eligibility and review activity', () => {
     expect(mocks.spawnDetached).not.toHaveBeenCalled()
     expect(console.error).not.toHaveBeenCalledWith(expect.stringContaining('approve-prs'), expect.anything())
     expect(runtime.getBehaviorsRuntimeHealth().failures.length).toBeGreaterThan(0)
+  })
+})
+
+const MINUTE = 60_000
+const REVIEWED = Date.parse('2026-12-24T12:00:00.000Z')
+const FILED = `issue #18 (https://github.com/${pr.repo}/issues/18)`
+const at = (minutes: number) => new Date(REVIEWED + minutes * MINUTE).toISOString()
+
+// A clean review that filed findings as a follow-up used to be approved within
+// a minute, before its author could answer them (#2077).
+describe('an approval that waits for the author', () => {
+  async function arrange({ repos = [pr.repo], filed = true } = {}) {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(REVIEWED)
+    const activity: ReviewActivityFixture = {}
+    arrangeCli(false, false, activity)
+    mocks.spawnDetached.mockResolvedValue(undefined)
+    const { database, behaviors: runtime } = await loadModules()
+    runtime.startBehaviorsRuntime()
+    database.setMeta('me', 'poise-user')
+    database.setMeta('behavior_approve_prs_enabled', '1')
+    runtime.setAwaitAuthorRepositories(repos)
+    recordCompletedInitialReview(database, { completedAt: at(0), ...(filed ? { deferredFindings: FILED } : {}) })
+    /** Sweeps that many minutes after the review; returns the heads approvals were launched on so far. */
+    const sweep = async (minutes: number): Promise<string[]> => {
+      vi.setSystemTime(REVIEWED + minutes * MINUTE)
+      await runtime.runEnabledBehaviorsOnce()
+      expect(runtime.getBehaviorsRuntimeHealth().failures).toEqual([])
+      return mocks.spawnDetached.mock.calls.map(([, args]) => (args as string[])[(args as string[]).indexOf('--expected-head') + 1]!)
+    }
+    const activityReads = () => mocks.runFile.mock.calls.filter(([, args]) => args[0] === '--review-activity-since')
+    return { activity, activityReads, database, runtime, sweep }
+  }
+
+  it('holds the reviewed head until the author replies', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const { activity, activityReads, sweep } = await arrange()
+
+    expect(await sweep(1)).toEqual([])
+    expect(log.mock.calls.flat()).toContain(
+      `[behaviors] approve-prs skipped ${pr.repo}#${pr.number}: parked: waiting until ${at(120)} for the author to answer ${FILED}`)
+    expect(activityReads()).toHaveLength(1)
+    expect(activityReads()[0]![1]).toContain('--author-replies')
+    // Nothing changed: the wait costs no GitHub read every minute.
+    expect(await sweep(2)).toEqual([])
+    expect(activityReads()).toHaveLength(1)
+
+    activity.authorLatestReplyAt = at(-5)
+    expect(await sweep(30)).toEqual([])
+    activity.authorLatestReplyAt = at(40)
+    expect(await sweep(60)).toEqual([HEAD_SHA])
+  })
+
+  it('approves a new push without waiting', async () => {
+    const { activity, sweep } = await arrange()
+    expect(await sweep(1)).toEqual([])
+    activity.headSha = NEXT_HEAD_SHA
+    activity.latestActivityAt = at(25)
+    expect(await sweep(30)).toEqual([NEXT_HEAD_SHA])
+  })
+
+  it('lets the deferral stand once two hours have passed', async () => {
+    const { sweep } = await arrange()
+    expect(await sweep(1)).toEqual([])
+    expect(await sweep(95)).toEqual([])
+    expect(await sweep(121)).toEqual([HEAD_SHA])
+  })
+
+  it('waits for findings one reviewer filed when another reviewer finished clean after it', async () => {
+    const { database, sweep } = await arrange()
+    recordCompletedInitialReview(database, { target: `${pr.repo}#${pr.number}:secondary`, callId: 'd'.repeat(32), completedAt: at(3) })
+    expect(await sweep(4)).toEqual([])
+    expect(await sweep(121)).toEqual([HEAD_SHA])
+  })
+
+  it.each([
+    ['no repository is chosen', { repos: [] }],
+    ['only another repository is chosen', { repos: ['acme/other'] }],
+  ])('approves at once, as before, when %s', async (_case, options) => {
+    const { activityReads, sweep } = await arrange(options)
+    expect(await sweep(1)).toEqual([HEAD_SHA])
+    expect(activityReads()[0]![1]).not.toContain('--author-replies')
+  })
+
+  it('approves at once when the review filed nothing', async () => {
+    const { sweep } = await arrange({ filed: false })
+    expect(await sweep(1)).toEqual([HEAD_SHA])
+  })
+
+  it('counts only a finished clean review of the same head', async () => {
+    const { runtime } = await arrange()
+    const review = (overrides: Record<string, unknown> = {}) => agentLog({ status: 'completed', action: 'reviewed_clean', outcome: 'clean',
+      head_sha: HEAD_SHA, completed_at: at(1), artifact: { deferred_findings: FILED, submitted_at: at(0) }, ...overrides }) as unknown as LogEntry
+    const wait = (entry: LogEntry) => runtime.authorWait([entry], pr.repo.toUpperCase(), pr.number, HEAD_SHA, REVIEWED + 5 * MINUTE)
+    // GitHub's time of the review, so a reply seconds after it counts.
+    expect(wait(review())).toEqual({ filed: FILED, reviewedAt: REVIEWED, until: REVIEWED + 120 * MINUTE })
+    for (const other of [{ head_sha: NEXT_HEAD_SHA }, { behavior: 'pr_approve', action: 'approved', outcome: 'approved' },
+      { action: 'requested_changes', outcome: 'changes_requested' }, { status: 'failed' }, { pr_id: '18' }, { repo: 'acme/other' }, { artifact: {} }]) {
+      expect(wait(review(other)), JSON.stringify(other)).toBeNull()
+    }
   })
 })

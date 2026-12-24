@@ -15,7 +15,7 @@ import { layout, watchPanel } from '../../../../motion'
 // runtime — the view is just a UI for state, not the place where
 // agent automations actually run.
 
-import { BEHAVIORS, isEnabled, setEnabled, getSetting, getDays, isValidDays, getReviewCap, getReviewers, setReviewers, isReviewerCount, getScratchpad, setScratchpad, getRepos, getAuthors, getSkipRepos, setSettingFields, getLastTriggered, getLastSucceeded, getBehaviorDiagnostics, refreshState, BehaviorConflictError, type BehaviorKey, type BehaviorSetting, type ReviewerCount, type SettingFields, isBehaviorStateLoaded, getBehaviorOwner } from '../../../../behaviors'
+import { BEHAVIORS, isEnabled, setEnabled, getSetting, getDays, isValidDays, getReviewCap, getReviewers, setReviewers, isReviewerCount, getScratchpad, setScratchpad, getRepos, getAuthors, getSkipRepos, getAwaitAuthorRepos, setSettingFields, getLastTriggered, getLastSucceeded, getBehaviorDiagnostics, refreshState, BehaviorConflictError, type BehaviorKey, type BehaviorSetting, type ReviewerCount, type SettingFields, isBehaviorStateLoaded, getBehaviorOwner } from '../../../../behaviors'
 import { organizationErrors } from '../../../../organizations'
 import { notificationCountsFor, onNotificationItems, openNotifications } from '../../../../views/notification-rail'
 import type { ItemGroup } from '../../../../notification-items'
@@ -307,7 +307,10 @@ let orgReposLoading: Promise<void> | null = null
 let triggersPanelEl: HTMLElement | null = null
 let triggersKey: BehaviorKey | null = null
 let triggersDraft = new Set<string>()
-let triggersLoaded = { repos: [] as string[], authors: [] as string[], skipRepos: [] as string[], setting: 'p2' as BehaviorSetting, reviewCap: null as number | null, days: null as number | null }
+let awaitAuthorDraft = new Set<string>()
+// The list on screen: Approve Pull Requests edits both of them in one panel.
+let shownDraft = triggersDraft
+let triggersLoaded = { repos: [] as string[], authors: [] as string[], skipRepos: [] as string[], awaitAuthorRepos: [] as string[], setting: 'p2' as BehaviorSetting, reviewCap: null as number | null, days: null as number | null }
 let triggersSaving: Promise<boolean> | null = null
 
 function shortRepo(repo: string): string {
@@ -345,6 +348,7 @@ function triggersPresentation(key: BehaviorKey) {
   }
   if (meta.hasSkips) {
     const skipped = getSkipRepos(key)
+    const waits = getAwaitAuthorRepos(key)
     const ceiling = meta.hasSetting ? settingLabel(getSetting(key)) : ''
     const cap = meta.hasReviewCap ? getReviewCap(key) : null
     const capLabel = cap ? `Cap ${cap}` : ''
@@ -353,17 +357,19 @@ function triggersPresentation(key: BehaviorKey) {
     const days = getDays(key)
     const daysLabel = key === 'close-old-prs' ? days === null ? 'Set days' : `${days} days` : ''
     const lead = ceiling || capLabel || daysLabel
+    const scope = lead
+      ? (skipped.length ? `${lead}, skip ${skipped.length}` : lead)
+      : (skipped.length ? `Skip ${skipped.length}` : 'All repos')
     return {
       none: false,
       unknown,
       // A whole account skipped runs into hundreds; the count must stay
       // readable in the cell next to the ceiling.
-      label: lead
-        ? (skipped.length ? `${lead}, skip ${skipped.length}` : lead)
-        : (skipped.length ? `Skip ${skipped.length}` : 'All repos'),
+      label: waits.length ? `${scope}, wait ${waits.length}` : scope,
       title: unknown
         ? 'The setting could not be read from the server.'
-        : [ceiling ? `Priority ${ceiling}` : '', cap ? `PR review rounds: ${cap}` : '', skipped.length ? `Skipped: ${skipped.join(', ')}` : 'Acts in every repository']
+        : [ceiling ? `Priority ${ceiling}` : '', cap ? `PR review rounds: ${cap}` : '', skipped.length ? `Skipped: ${skipped.join(', ')}` : 'Acts in every repository',
+          waits.length ? `Waits for the author: ${waits.join(', ')}` : '']
           .filter(Boolean).join(' · '),
       open,
     }
@@ -440,7 +446,7 @@ function renderTriggerRepos() {
   }
   // A selected repository an account no longer lists stays visible, so
   // it can still be turned off.
-  const all = [...new Set([...(orgRepos ?? []), ...triggersDraft])]
+  const all = [...new Set([...(orgRepos ?? []), ...shownDraft])]
     .sort((a, b) => shortRepo(a).localeCompare(shortRepo(b)))
   const shown = all.filter((repo) => !filter || repo.toLowerCase().includes(filter))
   const notes: HTMLElement[] = []
@@ -459,7 +465,7 @@ function renderTriggerRepos() {
   const grouped = triggersPanelEl!.dataset.mode === 'skips'
   const repoRow = (repo: string) => {
     const row = rows.get(`repo:${repo}`) ?? triggerRepoRow(repo, grouped)
-    row.querySelector<HTMLInputElement>('input')!.checked = triggersDraft.has(repo)
+    row.querySelector<HTMLInputElement>('input')!.checked = shownDraft.has(repo)
     return row
   }
   const entries: HTMLElement[] = []
@@ -559,6 +565,10 @@ function buildTriggersPanel(): HTMLElement {
     </div>
     <div class="bt-section">
       <label class="bt-label bt-repos-label" for="bt-filter">Repositories</label>
+      <select class="behavior-setting bt-list" aria-label="Repository list" data-help="Wait for the author: when a review files findings as a follow-up issue, the approval waits up to two hours for the author to push or reply." hidden>
+        <option value="skip">Skip repositories</option>
+        <option value="wait">Wait for the author</option>
+      </select>
       <input id="bt-filter" class="st-input bt-filter" type="search" placeholder="Filter" autocomplete="off" spellcheck="false" />
       <div class="bt-repos" role="group" aria-label="Repositories"></div>
     </div>
@@ -584,8 +594,8 @@ function buildTriggersPanel(): HTMLElement {
       : box.dataset.all !== undefined ? repoBoxes() : [box]
     for (const repo of covered) {
       repo.checked = box.checked
-      if (box.checked) triggersDraft.add(repo.value)
-      else triggersDraft.delete(repo.value)
+      if (box.checked) shownDraft.add(repo.value)
+      else shownDraft.delete(repo.value)
     }
     if (panel.dataset.mode === 'skips') syncSelectAll()
   })
@@ -606,8 +616,19 @@ function buildTriggersPanel(): HTMLElement {
     if (next < 0) filter.focus()
     else boxes[Math.min(next, boxes.length - 1)]?.focus()
   })
+  const list = panel.querySelector<HTMLSelectElement>('.bt-list')!
+  list.addEventListener('change', () => {
+    shownDraft = list.value === 'wait' ? awaitAuthorDraft : triggersDraft
+    labelTriggerRepos()
+    renderTriggerRepos()
+  })
   panel.querySelector('.bt-done')!.addEventListener('click', () => { void closeTriggersPanel() })
   return panel
+}
+
+function labelTriggerRepos() {
+  triggersPanelEl!.querySelector('.bt-repos')!.setAttribute('aria-label', triggersPanelEl!.dataset.mode !== 'skips' ? 'Repositories'
+    : shownDraft === awaitAuthorDraft ? 'Repositories where the approval waits for the author' : 'Repositories to skip')
 }
 
 function positionTriggersPanel() {
@@ -647,11 +668,15 @@ function openTriggersPanel(key: BehaviorKey) {
   triggersPanelEl.querySelector<HTMLElement>('.bt-days')!.hidden = key !== 'close-old-prs'
   triggersPanelEl.querySelector<HTMLElement>('.bt-review-cap')!.hidden = !(meta.hasSkips && meta.hasReviewCap)
   triggersPanelEl.querySelector<HTMLElement>('.bt-authors-section')!.hidden = meta.hasSkips
-  triggersPanelEl.querySelector('.bt-repos-label')!.textContent = meta.hasSkips ? 'Skip repositories' : 'Repositories'
-  triggersPanelEl.querySelector('.bt-repos')!.setAttribute('aria-label', meta.hasSkips ? 'Repositories to skip' : 'Repositories')
+  const list = triggersPanelEl.querySelector<HTMLSelectElement>('.bt-list')!
+  list.hidden = key !== 'approve-prs'
+  list.value = 'skip'
+  triggersPanelEl.querySelector('.bt-repos-label')!.textContent = meta.hasSkips && list.hidden ? 'Skip repositories' : 'Repositories'
   triggersKey = key
-  triggersLoaded = { repos: getRepos(key), authors: getAuthors(key), skipRepos: getSkipRepos(key), setting: getSetting(key), reviewCap: getReviewCap(key), days: getDays(key) }
-  triggersDraft = new Set(meta.hasSkips ? triggersLoaded.skipRepos : triggersLoaded.repos)
+  triggersLoaded = { repos: getRepos(key), authors: getAuthors(key), skipRepos: getSkipRepos(key), awaitAuthorRepos: getAwaitAuthorRepos(key), setting: getSetting(key), reviewCap: getReviewCap(key), days: getDays(key) }
+  shownDraft = triggersDraft = new Set(meta.hasSkips ? triggersLoaded.skipRepos : triggersLoaded.repos)
+  awaitAuthorDraft = new Set(triggersLoaded.awaitAuthorRepos)
+  labelTriggerRepos()
   triggersPanelEl.querySelector<HTMLSelectElement>('.bt-ceiling-select')!.value = triggersLoaded.setting
   triggersPanelEl.querySelector<HTMLSelectElement>('.bt-review-cap-select')!.value = triggersLoaded.reviewCap === null ? '' : String(triggersLoaded.reviewCap)
   triggersPanelEl.querySelector<HTMLInputElement>('.bt-days-input')!.value = triggersLoaded.days === null ? '' : String(triggersLoaded.days)
@@ -715,6 +740,8 @@ function closeTriggersPanel(force = false): Promise<boolean> {
       }
     }
     if (!same(draft, [...triggersLoaded.skipRepos].sort())) changes.skipRepos = draft
+    const waits = [...awaitAuthorDraft].sort()
+    if (!same(waits, [...triggersLoaded.awaitAuthorRepos].sort())) changes.awaitAuthorRepos = waits
     const setting = triggersPanelEl.querySelector<HTMLSelectElement>('.bt-ceiling-select')!.value as BehaviorSetting
     if (meta.hasSetting && setting !== triggersLoaded.setting) changes.setting = setting
     const capValue = triggersPanelEl.querySelector<HTMLSelectElement>('.bt-review-cap-select')!.value

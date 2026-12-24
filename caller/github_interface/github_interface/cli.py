@@ -38,8 +38,8 @@ behaviors:
   --requested-changes-addressed PR --username USER --token-user USER
   --requested-changes-addressed --requests-json JSON --username USER --token-user USER
   --requested-review-ready PR --username USER --token-user USER
-  --review-activity-since PR --username USER --since TIMESTAMP --token-user USER [--repository OWNER/REPO]
-  --review-activity-since --requests-json JSON --username USER --token-user USER
+  --review-activity-since PR --username USER --since TIMESTAMP --token-user USER [--author-replies] [--repository OWNER/REPO]
+  --review-activity-since --requests-json JSON --username USER --token-user USER [--author-replies]
   --resolve-conversation CONVERSATION_ID
   --resolve-pr-conversations PR
   --resolve-nonblocking-conversations-if-ready PR --username USER --expected-head SHA --token-user USER
@@ -327,6 +327,8 @@ def _arguments(behavior: str) -> argparse.ArgumentParser:
         if behavior == "--review-activity-since":
             # One PR names its watermark here; each batch request carries its own.
             parser.add_argument("--since", required=False)
+            parser.add_argument("--author-replies", action="store_true", default=argparse.SUPPRESS,
+                                help="also report when the author last wrote on the pull request")
             _add_repository(parser, suppress_default=True)
         return parser
 

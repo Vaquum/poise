@@ -1303,6 +1303,11 @@ each have a "Skip repositories" list:
 
 Review New Issues stays opt-in.
 
+Approve PRs also has a "Wait for the author" list, picked the same way and empty
+by default: there it waits for the author before approving a head whose review
+filed findings as a follow-up issue. See
+[the rule](Behavior-Contract.md#review-failures).
+
 **Replay checks.** A replay from Observe → Behaviors passes the same eligibility checks the
 scheduler applies, or it is refused with HTTP 409 and the failed check named:
 - **Issue review:** the repository is opted in, the issue is open, and its

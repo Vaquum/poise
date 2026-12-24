@@ -348,6 +348,11 @@ holds, so the pull requests that were already open then are not reviewed.
 Several people's automations can work in the same repository: each acts only
 as its own agent account.
 
+Approve Pull Requests has a second list in the same dropdown, **Wait for the
+author**, empty until you tick a repository. There, when a review files its
+remaining findings as a follow-up issue, the approval waits up to two hours for
+the author to push or reply on the pull request.
+
 **Merge Pull Requests** is off by default. Turn it on to merge your eligible
 pull requests automatically on the server's one-minute tick, including ones
 already open. It follows Board's green status: the merge button is available,

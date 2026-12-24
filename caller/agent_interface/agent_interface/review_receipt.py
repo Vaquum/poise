@@ -264,6 +264,18 @@ def pre_submission_failure() -> dict | None:
     return evidence
 
 
+def record_deferral(reference: str) -> None:
+    """Name the follow-up issue that holds this review's nonbreaking findings,
+    so an approval can wait for the author to answer them."""
+    bound = _call.get()
+    if bound is None:
+        return
+    database, call_id = bound
+    with caller_store.connect(database, timeout=30) as conn:
+        conn.execute("update calls set artifact=json_set(coalesce(artifact,'{}'),'$.deferred_findings',?) "
+                     "where id=? and status='running'", (reference, call_id))
+
+
 def begin_submission(body: str, head: str) -> str:
     """Cross-process native receipt: reserve the one review write before POST.
     An unacknowledged request retains its identity in GitHub's review body."""

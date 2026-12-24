@@ -398,17 +398,28 @@ query($owner: String!, $repo: String!, $number: Int!) {{
 """
 
 
+# The author's latest comments, read with the activity only when asked for.
+AUTHOR_COMMENTS_FIELDS = "author { login } comments(last: 100) { nodes { author { login } createdAt } }"
+
+
 async def get_review_activity(
     client: GitHubClient,
     owner: str,
     repo: str,
     pull_number: int,
+    author_replies: bool = False,
 ) -> dict[str, Any]:
+    query = REVIEW_ACTIVITY_QUERY
+    if author_replies:
+        query = query.replace("updatedAt", f"updatedAt {AUTHOR_COMMENTS_FIELDS}", 1)
     data = await client.graphql(
-        REVIEW_ACTIVITY_QUERY, {"owner": owner, "repo": repo, "number": pull_number},
+        query, {"owner": owner, "repo": repo, "number": pull_number},
     )
     first = _required_pull(data, pull_number)
     pull = {key: first[key] for key in ("state", "isDraft", "headRefOid", "baseRefOid", "title", "body", "updatedAt")}
+    if author_replies:
+        pull["author"] = first["author"]
+        pull["comments"] = first["comments"]["nodes"]
     pull["reviewRequests"] = await _pull_nodes(
         client, owner, repo, pull_number, "reviewRequests", REVIEW_REQUEST_FIELDS, first["reviewRequests"],
     )

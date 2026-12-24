@@ -52,7 +52,7 @@ import { listSessions } from './chat/storage'
 import { handleGoogleApi } from './google/api'
 import { validateGoogleEnvironment } from './google/accounts'
 import { getBehaviorChainRuntimeHealth, getBehaviorDiagnosticIncidents } from './behaviors'
-import { setEnabled as setBehaviorEnabled, setSetting as setBehaviorSetting, setScratchpad as setBehaviorScratchpad, setReviewers as setBehaviorReviewers, setReviewCap as setBehaviorReviewCap, getEnabledMap, getSettingMap, getScratchpadMap, getReviewers, getReviewCap, getBehaviorsRuntimeHealth, isValidSetting, isValidReviewers, isValidReviewCap, isPanelBehavior, getIssueRepositories, setIssueRepositories, isValidRepository, getIssueAuthors, setIssueAuthors, isValidAuthorList, isSkippableBehavior, isValidRepositoryList, getRepositorySkips, setRepositorySkips, MAX_SKIPPED_REPOSITORIES, admitReplay, ReplayRefusedError, startBehaviorsRuntime, stopBehaviorsRuntime, getResolveUnblockingLastFired, getMergePrsLastFired, getGreyCiLastFired, getGreyCiLastSucceeded, getCloseOldPrsLastFired, getCloseOldPrsDays, setCloseOldPrsDays, isValidCloseOldPrsDays, setPaused as setBehaviorPaused, getPausedUntil as getBehaviorPausedUntil, getPausedBy as getBehaviorPausedBy, BEHAVIOR_KEYS, type BehaviorKey } from './behaviors'
+import { setEnabled as setBehaviorEnabled, setSetting as setBehaviorSetting, setScratchpad as setBehaviorScratchpad, setReviewers as setBehaviorReviewers, setReviewCap as setBehaviorReviewCap, getEnabledMap, getSettingMap, getScratchpadMap, getReviewers, getReviewCap, getBehaviorsRuntimeHealth, isValidSetting, isValidReviewers, isValidReviewCap, isPanelBehavior, getIssueRepositories, setIssueRepositories, isValidRepository, getIssueAuthors, setIssueAuthors, isValidAuthorList, isSkippableBehavior, isValidRepositoryList, getRepositorySkips, setRepositorySkips, getAwaitAuthorRepositories, setAwaitAuthorRepositories, MAX_SKIPPED_REPOSITORIES, admitReplay, ReplayRefusedError, startBehaviorsRuntime, stopBehaviorsRuntime, getResolveUnblockingLastFired, getMergePrsLastFired, getGreyCiLastFired, getGreyCiLastSucceeded, getCloseOldPrsLastFired, getCloseOldPrsDays, setCloseOldPrsDays, isValidCloseOldPrsDays, setPaused as setBehaviorPaused, getPausedUntil as getBehaviorPausedUntil, getPausedBy as getBehaviorPausedBy, BEHAVIOR_KEYS, type BehaviorKey } from './behaviors'
 import { startReviewCheckoutPruning, stopReviewCheckoutPruning } from './review-checkout'
 import { maintenanceRunning, runStorageMaintenanceOnce, startStorageMaintenanceRuntime, stopStorageMaintenanceRuntime, storageStatus } from './storage-maintenance'
 import { ContentLaunchPendingError, contentLaunchIdForCall, getContentJobResponse, getContentLaunchResponse, launchAndEnqueueContentJob, startContentFinalizer, stopContentFinalizer } from './content-jobs'
@@ -153,6 +153,17 @@ function serviceOf(opts: CachePluginOptions): ServiceConfig | null {
 export function getChatRuntime(): ChatRuntime {
   if (!chatRuntime) throw new Error('the chat runtime is not started')
   return chatRuntime
+}
+
+// A newly listed repository must belong to a ready account. One already listed
+// stays valid after its account stops listing it, so it can still be removed.
+// Nothing is asked of GitHub: an opt-out must not depend on a repository
+// listing succeeding.
+function foreignRepositories(repos: string[], stored: string[]): string[] {
+  const known = new Set(stored.map((repo) => repo.toLowerCase()))
+  const accounts = readyOrganizations()
+  return repos.filter((repo) => !known.has(repo.toLowerCase())
+    && !accounts.some((account) => repoBelongsTo(repo, account.login)))
 }
 
 /** Refuse an unknown or foreign Chat session before anything launches. */
@@ -1119,6 +1130,7 @@ export function createPoiseMiddleware(opts: CachePluginOptions = {}): Connect.Ne
               // Null selects the default of three PR review rounds.
               reviewCap: getReviewCap(),
               skipRepos: getRepositorySkips('approve-prs'),
+              awaitAuthorRepos: getAwaitAuthorRepositories(),
               scratchpad: scratch['approve-prs'],
               lastTriggered: lastFor('pr_approve', 'poise:approve-prs'),
             },
@@ -1191,7 +1203,7 @@ export function createPoiseMiddleware(opts: CachePluginOptions = {}): Connect.Ne
           })
         }
 
-        // POST /api/behaviors/<key> { enabled?, pausedUntil?, setting?, reviewers?: 1|2|3, reviewCap?: number|null, repos?: string[], authors?: string[], skipRepos?: string[], scratchpad? }
+        // POST /api/behaviors/<key> { enabled?, pausedUntil?, setting?, reviewers?: 1|2|3, reviewCap?: number|null, repos?: string[], authors?: string[], skipRepos?: string[], awaitAuthorRepos?: string[], scratchpad? }
         // — every field optional; several can be sent in one call.
         const behaviorMatch = url.match(/^\/api\/behaviors\/([a-z0-9-]+)(?:\?|$)/)
         if (behaviorMatch && req.method === 'POST') {
@@ -1279,14 +1291,15 @@ export function createPoiseMiddleware(opts: CachePluginOptions = {}): Connect.Ne
               if (!isValidRepositoryList(body.skipRepos)) {
                 return json(res, 400, { error: `skipRepos must be a list of up to ${MAX_SKIPPED_REPOSITORIES} owner/name repositories` })
               }
-              // A newly skipped repository must belong to a ready account. One
-              // already skipped stays valid after its account stops listing it,
-              // so it can still be removed. Nothing is asked of GitHub: an
-              // opt-out must not depend on a repository listing succeeding.
-              const skipped = new Set(getRepositorySkips(key).map((repo) => repo.toLowerCase()))
-              const accounts = readyOrganizations()
-              const foreign = (body.skipRepos as string[]).filter((repo) => !skipped.has(repo.toLowerCase())
-                && !accounts.some((account) => repoBelongsTo(repo, account.login)))
+              const foreign = foreignRepositories(body.skipRepos, getRepositorySkips(key))
+              if (foreign.length) return json(res, 400, { error: 'not a repository of a ready GitHub account: ' + foreign.join(', ') })
+            }
+            if ('awaitAuthorRepos' in body) {
+              if (key !== 'approve-prs') return json(res, 400, { error: 'only approve-prs waits for the author' })
+              if (!isValidRepositoryList(body.awaitAuthorRepos)) {
+                return json(res, 400, { error: `awaitAuthorRepos must be a list of up to ${MAX_SKIPPED_REPOSITORIES} owner/name repositories` })
+              }
+              const foreign = foreignRepositories(body.awaitAuthorRepos, getAwaitAuthorRepositories())
               if (foreign.length) return json(res, 400, { error: 'not a repository of a ready GitHub account: ' + foreign.join(', ') })
             }
             if ('scratchpad' in body) {
@@ -1314,6 +1327,7 @@ export function createPoiseMiddleware(opts: CachePluginOptions = {}): Connect.Ne
             if ('repos' in body) setIssueRepositories(body.repos)
             if ('authors' in body) setIssueAuthors(body.authors)
             if ('skipRepos' in body && isSkippableBehavior(key)) setRepositorySkips(key, body.skipRepos)
+            if ('awaitAuthorRepos' in body) setAwaitAuthorRepositories(body.awaitAuthorRepos)
             if ('scratchpad' in body) setBehaviorScratchpad(key, body.scratchpad)
             if ('enabled' in body) await setBehaviorEnabled(key, body.enabled)
             // The pause records who asked: the person, or `api` for a
@@ -1330,7 +1344,7 @@ export function createPoiseMiddleware(opts: CachePluginOptions = {}): Connect.Ne
               pausedBy: getBehaviorPausedBy(key),
               setting: getSettingMap()[key],
               reviewers: isPanelBehavior(key) ? getReviewers(key) : null,
-              ...(key === 'approve-prs' ? { reviewCap: getReviewCap() } : {}),
+              ...(key === 'approve-prs' ? { reviewCap: getReviewCap(), awaitAuthorRepos: getAwaitAuthorRepositories() } : {}),
               ...(key === 'close-old-prs' ? { days: getCloseOldPrsDays() } : {}),
               ...(key === 'review-new-issues' ? {
                 repos: getIssueRepositories().map((entry) => entry.repo),

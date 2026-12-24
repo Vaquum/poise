@@ -606,6 +606,7 @@ class TestReviewContinuation(TestCase):
         command = self.posts[0][0]
         self.assertIn("--reviewed-clean", command)
         self.assertEqual(ticket.call_args.args[4:7], (None, None, [finding]))
+        self.assertEqual(self.artifact(root)["deferred_findings"], "issue #18")
         assessment = json.loads(command[command.index("--assessment-json") + 1])
         self.assertIn("src/f016.py from line 4 was not read", assessment["limitations"])
         self.assertIn("reached its round limit", assessment["limitations"])
@@ -630,9 +631,10 @@ class TestReviewContinuation(TestCase):
         with self.call(node, units_per_call=1) as root, self.assertRaises(continuation.Continuation):
             self.run_review(node, ask)
         self.assertEqual(len(self.inspections), 1)
-        with self.call(node, self.resume(root), units_per_call=6), \
+        with self.call(node, self.resume(root), units_per_call=6) as finished, \
                 patch.object(atoms, "packet", return_value=json.dumps(node)):
             self.run_review(node, ask)
+        self.assertNotIn("deferred_findings", self.artifact(finished))
         self.assertEqual(len(final_rounds), 1)
         self.assertIn("Inspection round 3 of 3", final_rounds[0])
         self.assertIn("No further inspection rounds will follow", final_rounds[0])
