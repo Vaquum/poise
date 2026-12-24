@@ -76,6 +76,8 @@ describe('reviewer account trips', () => {
     await resetLogCache()
     await runtime.runEnabledBehaviorsOnce()
     expect(mocks.spawnDetached).toHaveBeenCalledTimes(1)
+    const need = () => runtime.pausedReviewerCause(fixture.agentLogs[0] as never)
+    expect(need()).toContain('is not signed in')
     const producers = await import('../server/alerts/producers')
     producers.accountsChecked([{ id: 'codex', installed: true, signedIn: true, version: '1', identity: null, detail: null, login: { label: 'codex' } }],
       { me: 'poise-user', agentAccount: 'review-bot' })
@@ -85,6 +87,7 @@ describe('reviewer account trips', () => {
     const rejection = evidence.providerSignInFailure('codex')!
     expect(rejection.startedAt).toBe(Date.parse(String(fixture.agentLogs[0].started_at_precise)))
     evidence.recordProviderRecovery('codex', rejection.callId, Date.now())
+    expect(need()).toBeNull()
     if (expired) expireBackoff(db, 'review_new_prs', `reviewer:${identity}`)
     fixture.listedPrs = [pr, { ...pr, number: 18, url: 'https://github.com/Vaquum/poise-test/pull/18' }]
     await runtime.runEnabledBehaviorsOnce()

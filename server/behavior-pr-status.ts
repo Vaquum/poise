@@ -13,7 +13,7 @@
 // `sinceRestart`).
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { classifyBehaviorDiagnostic } from '../src/behavior-failure-cause'
-import { getCachedAgentLogSnapshot, quarantinedLogMayMatch } from './agent'
+import { getCachedAgentLogSnapshot, quarantinedLogMayMatch, type LogEntry } from './agent'
 import { countReviewRounds, listGreyCiPendingHeads, listLiveReviewClaims, listPrReviewStates } from './db'
 import { getOrganizations } from './organizations'
 import { prAccounts } from './pr-accounts'
@@ -41,6 +41,7 @@ import {
   isEnabled,
   isPaused,
   ownPullRequestRefusal,
+  pausedReviewerCause,
   pullRequestPolicy,
   pullRequestRefusal,
   reviewRoundNumber,
@@ -84,6 +85,8 @@ export interface BlockerInput {
   onCurrentHead: boolean | null
   roundsCompleted: number
   roundsCap: number | null
+  /** What the reviewer of a run that its provider cut off needs, until it works again. */
+  pausedReviewer: string | null
   currentHead: string | null
   /** Fresh merge-candidate evidence only; nulls when `evidenceFresh` is false. */
   rollupState: string | null
@@ -205,7 +208,8 @@ export function computePrBlocker(input: BlockerInput): ComputedBlocker {
     if (input.evidenceFresh && input.reviewDecision === 'APPROVED' && !verdictCurrent) {
       details.push('review decision already APPROVED without a current Poise verdict')
     }
-    return done('awaiting_review', `awaiting review of ${shortHead(input.currentHead)} · cap ${cap}${capNote}`,
+    const waitsFor = !capNote && input.pausedReviewer || `cap ${cap}${capNote}`
+    return done('awaiting_review', `awaiting review of ${shortHead(input.currentHead)} · ${waitsFor}`,
       `review:${input.currentHead ?? 'unknown'}`)
   }
 
@@ -438,10 +442,12 @@ export async function readPrStatus(limit: number, now = Date.now()): Promise<PrS
   const greyHeads = listGreyCiPendingHeads()
   const snapshot = getCachedAgentLogSnapshot()
   const incidents = getBehaviorDiagnosticIncidents(snapshot)
+  const lastRunByPr = new Map<string, LogEntry>()
   const reviewProgressByPr = new Map<string, NonNullable<PrStatusRow['reviewProgress']>>()
   for (const call of snapshot?.entries ?? []) {
     if (!call.repo || !call.pr_id || !call.expected_head || call.source !== 'poise:review-new-prs' && call.source !== 'poise:approve-prs') continue
     const key = targetKey(call.repo, Number(call.pr_id))
+    if (!lastRunByPr.has(key)) lastRunByPr.set(key, call)
     if (reviewProgressByPr.has(key)) continue
     const progress = parseReviewCheckpoint(call.artifact)
     if (progress) reviewProgressByPr.set(key, { ...progress, callId: call.id, head: call.expected_head })
@@ -555,6 +561,7 @@ export async function readPrStatus(limit: number, now = Date.now()): Promise<PrS
       : !verdict.head || !currentHead ? null
       : verdict.head.toLowerCase() === currentHead
     const reviewProgress = reviewProgressByPr.get(key)
+    const lastRun = lastRunByPr.get(key)
 
     const admission = scoped(() => getMergeQueueAdmission(target))
     const admissionLive = admission && (!currentHead || admission.head.toLowerCase() === currentHead)
@@ -668,6 +675,7 @@ export async function readPrStatus(limit: number, now = Date.now()): Promise<PrS
       liveClaim: claim ? { key: claim.key, expectedHead: claim.expectedHead,
         others: otherClaims.map((other) => `${other.key} on ${shortHead(other.expectedHead)}`) } : null,
       verdict, onCurrentHead, roundsCompleted: completed, roundsCap: cap, currentHead,
+      pausedReviewer: lastRun ? scoped(() => pausedReviewerCause(lastRun)) : null,
       rollupState: cacheUsable ? cached.rollupState : null,
       reviewDecision: cacheUsable ? cached.reviewDecision : null,
       mergeState: cacheUsable ? cached.mergeStateStatus : null,

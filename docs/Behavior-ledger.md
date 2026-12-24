@@ -140,6 +140,10 @@ cached head has merge state `DIRTY`. Both causes appear on Board while its CI
 state and phase stay unchanged. Stale evidence and native queue membership
 retain the precedence above.
 
+When its provider cut the last review off, a waiting pull request's line names
+what that reviewer needs instead of the rounds, until the reviewer works again.
+A reached cap is named first.
+
 Legacy rows also include live PR-scoped review and approval check failures in
 `blocker.details`, ahead of historical details, with their recorded target, lane,
 review slot, reason and retry time. Their revision is unverified. An uncleared

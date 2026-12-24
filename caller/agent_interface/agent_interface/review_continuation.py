@@ -18,6 +18,7 @@ from time import monotonic, time
 from uuid import uuid4
 
 from . import caller_store, progress, resource_ownership, review_budget, review_evidence, review_receipt, review_repository, review_stages
+from .atoms import CONTENT_REFUSAL
 from .process_diagnostic import diagnostic_envelope
 
 MAX_UNITS = 256
@@ -27,6 +28,7 @@ FINALIZATION_RESERVE_SECONDS = 120
 OBLIGATION_TIME_MS = 2 * review_budget.REVIEW_TIMEOUT_SECONDS * 1000
 OBLIGATION_ATTEMPTS = 2 * (MAX_UNITS + 1) * 13
 CHANGED_BEFORE_SUBMISSION = "material review basis changed before submission; inspect the current review inputs"
+PROVIDER_OUTAGE = re.compile(r"(?:authentication_failed|review_provider_(?:blocked|error|exit)): ")
 _request: ContextVar[tuple[str, str | None, int | None] | None] = ContextVar("review_continuation_request", default=None)
 _input_hint: ContextVar[object | None] = ContextVar("review_input_hint", default=None)
 _ordinary: ContextVar[tuple[str, str | None, int | None] | None] = ContextVar("ordinary_review_request", default=None)
@@ -220,6 +222,19 @@ def replaced_head_checkpoint(conn, root: str, original: dict, identity: tuple, s
                 and resource_ownership.publication_released(settled, ownership, artifact))
     except (ValueError, TypeError, KeyError, AttributeError):
         return False
+
+
+def provider_outage(reason: str | None) -> bool:
+    """Whether the provider cut a review off without judging its content."""
+    return reason is not None and PROVIDER_OUTAGE.match(reason) is not None and CONTENT_REFUSAL not in reason
+
+
+def saved_review(artifact: dict) -> dict | None:
+    """Read a saved review. Older versions held one that an outage had cut off."""
+    saved = artifact.get("review_progress")
+    if saved and saved["phase"] == "held" and provider_outage(saved.get("reason")):
+        saved["phase"] = "paused"
+    return saved
 
 
 def fund_changed_basis(saved: dict) -> None:
@@ -500,7 +515,7 @@ class Session:
                         existing = None
                 if existing:
                     self.root = existing[0]
-                    self.saved = json.loads(existing[1])["review_progress"]
+                    self.saved = saved_review(json.loads(existing[1]))
                     self.generation = self.saved["generation"]
                     # A standalone PR can return to the exact packet it had
                     # before an edit. Keep the original budget and ownership.
@@ -557,7 +572,7 @@ class Session:
                     expected = self.generation
                     resume = f"{self.root}:{expected}"
             original = _artifact(conn, self.root)
-            saved = original.get("review_progress")
+            saved = saved_review(original)
             if saved:
                 self.saved = saved
             if resume:
@@ -676,6 +691,7 @@ class Session:
                     if any(response.get(key) != context.get(key) for key in
                            ("repository", "pull_number", "head_sha", "context_sha", "model")):
                         self.stop("material review basis changed; original finalization cannot publish")
+                self.settled_ms = saved["spent_ms"]
                 used = review_budget.usage()
                 saved["spent_ms"] += math.ceil((used["used_seconds"] if used else 0) * 1000)
                 if refreshed_basis:
@@ -683,11 +699,15 @@ class Session:
             else:
                 if saved is not None:
                     self.stop("review continuation already exists on this Call")
+                self.settled_ms = 0
                 used = review_budget.usage()
                 saved = {"basis": basis, "generation": 0, "phase": "analyzing", "owner": None,
                          "allowance_ms": OBLIGATION_TIME_MS,
                          "spent_ms": math.ceil((used["used_seconds"] if used else 0) * 1000),
                          "retained_bytes": 0, "basis_retained_bytes": 0, "attempts": 0, "complete": False}
+            cut_off = provider_outage(saved.get("reason"))
+            if cut_off:
+                del saved["reason"]
             saved.update(owner=self.call, last_call=self.call, generation=expected + 1,
                          phase="publishing" if self.finalization and self.finalization["step"] == "submitting"
                          else "finalizing" if self.finalization else "analyzing")
@@ -733,6 +753,9 @@ class Session:
         self.packet = packet
         if saved.get("checkpoint"):
             self.state = self.read(saved["checkpoint"])
+            if cut_off:
+                # An outage is not an attempt at the group it cut off.
+                self.state["stalled"] = max(0, self.state["stalled"] - 1)
             self.manifest = self.read(saved["manifest"])
             self.packet = self.read(self.manifest["packet"])
             # A resumed analysis still covers changes since its original
@@ -1225,8 +1248,9 @@ class Session:
             saved["attempts"] += 1
             _write(conn, self.root, original)
             self.retain_progress(conn, saved, _artifact(conn, self.call))
+        settled, self.settled_ms = self.settled_ms, saved["spent_ms"]
         started = monotonic()
-        quota_error = None
+        quota_error = outage = None
         try:
             result = function(grant)
         except PacketQuotaError as error:
@@ -1235,23 +1259,27 @@ class Session:
                 self.meter = monotonic()
                 raise
             quota_error = error
-        except BaseException:
-            # A failed/killed attempt keeps its whole precharged allowance.
-            self.meter = monotonic()
-            raise
+        except BaseException as error:
+            if not provider_outage(f"{getattr(error, 'code', None)}: {error}"):
+                # A failed/killed attempt keeps its whole precharged allowance.
+                self.meter = monotonic()
+                raise
+            outage = error
         elapsed = monotonic() - started
         self.meter = monotonic()
         used = min(reserved, math.ceil(elapsed * 1000))
         with caller_store.connect(self.database) as conn:
             conn.execute("begin immediate")
             original, saved = self.owned(conn)
-            saved["spent_ms"] -= reserved - used
+            # An outage costs the review only the time its provider ran.
+            saved["spent_ms"] = settled + used if outage else saved["spent_ms"] - (reserved - used)
+            self.settled_ms = saved["spent_ms"]
             _write(conn, self.root, original)
             self.retain_progress(conn, saved, _artifact(conn, self.call))
         if elapsed > grant:
             raise review_budget.ReviewLimitError("review execution exceeded its cumulative allowance", "review_budget_exhausted")
-        if quota_error is not None:
-            raise quota_error
+        if quota_error or outage:
+            raise quota_error or outage
         return result
 
     def pause(self, reason: str, *, terminal: bool = False) -> None:
@@ -1444,7 +1472,7 @@ def refresh(pwd, pr, actor, head, text, repository, packet, fresh_packet, checko
 
 def _analyze_once(pwd, system, text, model, behavior, pr, actor, head, seconds, repository, packet, root, watch, ask, warnings, session):
     from . import atoms, structured_review
-    from .atoms import AgentPreflightError, ReviewVerdictError
+    from .atoms import AgentPreflightError
     warnings[:] = list(dict.fromkeys([*session.state.get("warnings", []), *warnings]))
     session.state["warnings"] = warnings
     try:
@@ -1581,17 +1609,19 @@ def _analyze_once(pwd, system, text, model, behavior, pr, actor, head, seconds, 
             if saved["owner"] == session.call and saved["phase"] == "analyzing":
                 session.pause(str(error), terminal=True)
         raise
-    except review_budget.ReviewLimitError as error:
-        session.pause(str(error), terminal=error.code not in {"review_budget_exhausted", "review_inspection_timeout"})
-    except (AgentPreflightError, ReviewVerdictError) as error:
+    except (review_budget.ReviewLimitError, AgentPreflightError) as error:
+        reason = f"{error.code}: {error}"
+        outage = provider_outage(reason)
+        if isinstance(error, review_budget.ReviewLimitError) and not outage:
+            session.pause(str(error), terminal=error.code not in {"review_budget_exhausted", "review_inspection_timeout"})
         with caller_store.connect(session.database) as conn:
             conn.execute("begin immediate")
             original, saved = session.owned(conn)
-            phase = "awaiting_source" if error.code == review_repository.SOURCE_UNAVAILABLE else "held"
+            phase = "awaiting_source" if error.code == review_repository.SOURCE_UNAVAILABLE else "paused" if outage else "held"
             if phase == "awaiting_source":
                 resume = _request.get()[1]
                 saved["source_resume_generation"] = int(resume.split(":")[1]) if resume else None
-            saved.update(phase=phase, owner=None, reason=f"{error.code}: {error}")
+            saved.update(phase=phase, owner=None, reason=reason)
             _write(conn, session.root, original)
         raise
     except (ValueError, OSError) as error:
