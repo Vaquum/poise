@@ -58,7 +58,8 @@ it('observes the exact held Caller and rejects stale or mismatched probe results
     evidence: { status: 'failed', action: 'not_started', outcome: 'incomplete', head_sha: null, error_code: 'review_continuation_held',
       resources_settled_at: new Date().toISOString(), resource_ownership: { version: 1, roots: [], errors: [] },
       artifact: { phase: 'reviewing', review_context: { head_sha: HEAD }, review_resume: { root_call: root, generation: 2, basis, slot: 'primary' } } } }
-  const pull = { number: 21, head: HEAD, state: 'open', merged: false, draft: false } as NonNullable<ChainObservation['pull']>
+  const pull = { number: 21, head: HEAD, state: 'open', merged: false, draft: false,
+    reviewContext: 'c'.repeat(64), reviewRevision: 'first' } as NonNullable<ChainObservation['pull']>
   const current = { ...chain, invocations: [held] }
   const proof = { root, last_call: call, generation: 2, basis, actor: 'reviewer', behavior: 'pr_review', repository: chain.repository,
     number: '21', head: HEAD, model: 'fixture', slot: 'primary', source: 'poise:behavior-chain', changed: true,
@@ -69,24 +70,31 @@ it('observes the exact held Caller and rejects stale or mismatched probe results
   await vi.waitFor(() => expect(wake).toHaveBeenCalledTimes(1))
   await expect(observeHeldReviewInputs(current, pull, undefined, wake)).resolves.toEqual([proof])
   expect(mocks.runFile).toHaveBeenLastCalledWith('agent-interface', ['--probe-held-review', '--root', root, '--generation', '2'], expect.any(Object))
-  vi.setSystemTime(Date.now() + 10_001)
+  // The answer stands until the pull request changes, or for an hour.
+  const reads = mocks.runFile.mock.calls.length
+  vi.setSystemTime(Date.now() + 59 * 60_000)
+  await expect(observeHeldReviewInputs(current, pull, undefined, wake)).resolves.toEqual([proof])
+  expect(mocks.runFile).toHaveBeenCalledTimes(reads)
+  const discussed = { ...pull, reviewRevision: 'second' }
   mocks.runFile.mockResolvedValueOnce({ stdout: JSON.stringify({ ...proof, generation: 3 }) })
-  await expect(observeHeldReviewInputs(current, pull, undefined, wake)).resolves.toEqual([])
+  await expect(observeHeldReviewInputs(current, discussed, undefined, wake)).resolves.toEqual([])
   await vi.waitFor(() => expect(wake).toHaveBeenCalledTimes(2))
-  await expect(observeHeldReviewInputs(current, pull, undefined, wake)).resolves.toEqual([])
-  vi.setSystemTime(Date.now() + 10_001)
+  await expect(observeHeldReviewInputs(current, discussed, undefined, wake)).resolves.toEqual([])
+  expect(mocks.runFile).toHaveBeenCalledTimes(reads + 1)
+  // A failed read says nothing, so it is asked again after five minutes.
+  vi.setSystemTime(Date.now() + 5 * 60_000)
   mocks.runFile.mockResolvedValueOnce({ stdout: JSON.stringify({ ...proof, changed: false, input_sha: proof.old_input_sha }) })
-  await expect(observeHeldReviewInputs(current, pull, undefined, wake)).resolves.toEqual([])
+  await expect(observeHeldReviewInputs(current, discussed, undefined, wake)).resolves.toEqual([])
   await vi.waitFor(() => expect(wake).toHaveBeenCalledTimes(3))
-  await expect(observeHeldReviewInputs(current, pull, undefined, wake)).resolves.toEqual([])
+  await expect(observeHeldReviewInputs(current, discussed, undefined, wake)).resolves.toEqual([])
   await expect(observeHeldReviewInputs(current, { ...pull, head: 'b'.repeat(40) })).resolves.toEqual([])
-  vi.setSystemTime(Date.now() + 10_001)
+  vi.setSystemTime(Date.now() + 60 * 60_000)
   const logging = await import('../server/logging')
   const warning = vi.spyOn(logging, 'diagnostic').mockReturnValue('diagnostic-id')
   mocks.runFile.mockResolvedValueOnce({ stdout: JSON.stringify({ ...proof, basis_available: false }) })
-  await expect(observeHeldReviewInputs(current, pull, undefined, wake)).resolves.toEqual([])
+  await expect(observeHeldReviewInputs(current, discussed, undefined, wake)).resolves.toEqual([])
   await vi.waitFor(() => expect(wake).toHaveBeenCalledTimes(4))
-  await expect(observeHeldReviewInputs(current, pull, undefined, wake)).resolves.toEqual([{ ...proof, basis_available: false }])
+  await expect(observeHeldReviewInputs(current, discussed, undefined, wake)).resolves.toEqual([{ ...proof, basis_available: false }])
   expect(warning).toHaveBeenCalledWith(expect.objectContaining({ operation: 'caller.review-evidence', level: 'warning',
     message: expect.stringContaining('original review packet') }))
   warning.mockRestore()
@@ -108,7 +116,7 @@ it('bounds background held-review reads without blocking the scheduler', async (
     const root = (index + 16).toString(16).padStart(32, '0')
     expect(requestHeldReviewInput({ root, last_call: root, generation: 1, basis: 'c'.repeat(64), actor: 'reviewer', slot: 'primary',
       model: 'fixture', source: 'poise:behavior-chain', behavior: 'pr_review', repository: chain.repository, number: '21', head: HEAD },
-    undefined, wake)).toEqual({ status: 'pending' })
+    undefined, wake, 'unchanged')).toEqual({ status: 'pending' })
   }
   expect(mocks.runFile).toHaveBeenCalledTimes(3)
   pending.shift()!()

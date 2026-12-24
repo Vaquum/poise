@@ -238,12 +238,16 @@ Caller refuses a fresh launch on the inputs of a review it stopped, whatever
 stopped it. When a first review moves to another reviewer that already has such
 a stop on the pull request, Poise keeps it held instead of launching into the
 refusal. Caller's read-only probe compares that reviewer's saved inputs with the
-current ones as soon as the pull request changes, and otherwise at most hourly.
-Changed inputs or a new head start one fresh review; the checkpoint stays saved.
+current ones. Changed inputs or a new head start one fresh review; the checkpoint
+stays saved.
 A reviewer without such a stop still launches, and a stop that may still be
 running or publishing keeps its existing hold. Status shows one `review_stopped`
 entry with the cause that stopped the saved review and what gets the pull
 request reviewed: push a commit, or replay the run.
+
+A probe reads the whole review packet, so every stopped review, approval and
+chain review is probed once as soon as its pull request changes, and otherwise
+at most hourly. A probe that failed is asked again after five minutes.
 
 The fixed acceptance case used 176 files across 22 source groups plus the
 integration pass. With live `gpt-6.1-sol-max` and `muse-spark-1.3-contributor-max`,
