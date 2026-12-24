@@ -364,7 +364,9 @@ removing SQLite files before the abandoned worker exited.
 Retention targets 30 days from meaningful updates, bounded by 10,000 instances,
 30,000 changes, 32 MiB accounted metadata, a 64 MiB main database, at most
 32 attempts per root and 4 KiB per record. Age pruning removes only settled
-terminal roots whose children are also settled and terminal. Under pressure,
+terminal roots whose children are also settled and terminal, and finds them in an
+index of their own, so unresolved roots kept past the target cost a write nothing.
+Opening an existing store replaces the former index. Under pressure,
 those roots are pruned ahead of unresolved work and its parents, with settled
 direct no-write firings first. The attempt cap preserves each slot's latest
 attempt and removes older settled terminal attempts before unresolved ones.
