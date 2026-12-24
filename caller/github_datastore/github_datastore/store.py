@@ -55,6 +55,7 @@ ITEM_SYNC_ERRORS = "item-sync-errors"
 INVENTORY_RETRY_KEY = "item_inventory_retry"
 INITIALIZATION_KEY = "initialization_v1"
 RECONCILE_PROGRESS_KEY = "reconcile_progress_v1"
+RECONCILE_LISTING_KEY = "listing"
 
 
 def init_org(
@@ -400,7 +401,8 @@ class ReconciliationDeadline(Exception):
 def store_available_items(
     conn: sqlite3.Connection, reader: GitHubOrgReader, repo: dict[str, Any],
     items: list[dict[str, Any]], workers: int, users: list[str],
-    *, observe: Callable[[int | None], None] = lambda _item_id: None,
+    *, observe: Callable[[int], None] = lambda _item_id: None,
+    before_next_batch: Callable[[], None] = lambda: None,
 ) -> None:
     by_number = {item["number"]: item for item in items}
 
@@ -412,9 +414,11 @@ def store_available_items(
                 set_state(conn, ITEM_SYNC_ERRORS, str(item["id"]), json.dumps({
                     "repo_id": int(repo["id"]), "item": item, "reason": str(error)[:500],
                 }))
-        observe(None)
+            observe(int(item["id"]))
 
-    with closing(iter_expanded(reader, repo, items, workers, on_item_error=retain_failure)) as expansions:
+    with closing(iter_expanded(
+        reader, repo, items, workers, on_item_error=retain_failure, before_next_batch=before_next_batch,
+    )) as expansions:
         for expanded in expansions:
             try:
                 item_id = store_expanded(conn, expanded, users)
@@ -444,6 +448,14 @@ def sync_once(
     ):
         raise ValueError("reconcile-max-seconds requires reconcile and a positive finite duration")
     deadline = time.monotonic() + reconcile_max_seconds if reconcile_max_seconds is not None else None
+
+    def out_of_time() -> bool:
+        return deadline is not None and time.monotonic() >= deadline
+
+    def yield_when_out_of_time() -> None:
+        if out_of_time():
+            raise ReconciliationDeadline()
+
     validate_repo_filter(include_repos, exclude_repos)
     with closing(connect(db_path)) as conn, datastore_github_client() as client:
         reader = GitHubOrgReader(client)
@@ -524,20 +536,43 @@ def sync_once(
             and not get_state(conn, repo_state_scope(int(repo["id"])), INVENTORY_RETRY_KEY)
         ]
         changed = changed_items_for_repos(reader, conn, incremental_repos, since)
-        pending: dict[int, dict[int, dict[str, Any]]] = {}
-        for row in conn.execute("SELECT key, value FROM sync_state WHERE scope = ?", (ITEM_SYNC_ERRORS,)):
+        pending = pending_retries(conn)
+
+        def refresh_items(repo: dict[str, Any], items: list[dict[str, Any]], scope: str | None) -> bool:
+            """Refresh the items, checkpointed in scope; False when a bounded run used its time first."""
+            by_id = {int(item["id"]): item for item in items}
+
+            def attempted(item_id: int) -> None:
+                if scope is not None:
+                    with conn:
+                        set_state(conn, scope, str(item_id), item_version(repo, by_id[item_id]))
+                if reconcile_sleep:
+                    time.sleep(reconcile_sleep)
+
             try:
-                saved = json.loads(row["value"])
-                item = saved["item"]
-                item_id = int(row["key"])
-                if int(item["id"]) != item_id or type(item["number"]) is not int or item["item_kind"] not in ("pr", "issue"):
-                    raise ValueError("saved retry has an invalid item identity")
-                pending.setdefault(int(saved["repo_id"]), {})[item_id] = item
-            except (ValueError, TypeError, KeyError) as error:
-                logger.warning("Could not read sync retry for item %s: %s", row["key"], error)
+                store_available_items(conn, reader, repo, items, workers, users,
+                                      observe=attempted, before_next_batch=yield_when_out_of_time)
+            except ReconciliationDeadline:
+                return False
+            return True
 
         for repo in repos:
             repo_id = int(repo["id"])
+            # A pass keeps its own checkpoints: an ordinary full refresh that
+            # finishes between two chunks must not discard them.
+            checkpoint_scope = f"reconcile:{repo_id}" if reconcile else f"full-refresh:{repo_id}"
+            if reconcile:
+                # An earlier chunk already paid to list this repository. Refresh what
+                # that listing still owes before paying for another. Only the fresh
+                # listing below removes items or completes the repository, so changes
+                # since the saved one are still found. A bounded run leaves that
+                # listing to the next one: together they could outlast the
+                # freshness limit of the ordinary sync waiting for this run.
+                owed = owed_reconcile_items(conn, checkpoint_scope, repo)
+                if owed:
+                    if not refresh_items(repo, owed, checkpoint_scope) or deadline is not None:
+                        return False
+                    pending = pending_retries(conn)
             retries = pending.get(repo_id, {})
             prior_repo = known_repos.get(repo_id)
             retry_full_build = full_build_retry_required(conn, repo_id)
@@ -575,12 +610,8 @@ def sync_once(
                             conn.execute("DELETE FROM sync_state WHERE scope = ? AND key = ?", (ITEM_SYNC_ERRORS, str(missing_id)))
                 # Each expansion and its source version survive a killed CLI.
                 # A new enumeration still discovers transfers, removals and edits.
-                checkpoint_scope = f"full-refresh:{repo_id}"
-                versions = {
-                    int(issue["id"]): json.dumps([
-                        repo["full_name"], issue["number"], issue["item_kind"], issue["updated_at"],
-                    ]) for issue in issues.values()
-                }
+                checkpoints = attempted_versions(conn, checkpoint_scope)
+                versions = {item_id: item_version(repo, issue) for item_id, issue in issues.items()}
                 stored_versions = {
                     int(row["item_id"]): json.dumps([
                         row["repo_full_name"], row["number"], row["item_type"], row["updated_at"],
@@ -589,8 +620,23 @@ def sync_once(
                         (repo_id,),
                     )
                 }
-                items = [issue for item_id, issue in issues.items() if item_id in retries or stored_versions.get(item_id) != versions[item_id] or
-                         get_state(conn, checkpoint_scope, str(item_id)) != versions[item_id]]
+
+                def settled(item_id: int) -> bool:
+                    listed, stored = versions[item_id], stored_versions.get(item_id)
+                    attempted = checkpoints.get(str(item_id))
+                    if not reconcile:
+                        return item_id not in retries and listed == stored == attempted
+                    # One attempt per listed version in a pass. Ordinary syncs own
+                    # both the retries of a failed item and its later edits.
+                    if stored is None:
+                        return listed == attempted and item_id in retries
+                    return attempted is not None and listed in (attempted, stored)
+
+                items = [issue for item_id, issue in issues.items() if not settled(item_id)]
+                if reconcile:
+                    with conn:
+                        set_state(conn, checkpoint_scope, RECONCILE_LISTING_KEY,
+                                  json.dumps({"repo": listing_identity(repo), "items": items}))
             else:
                 by_number = {item["number"]: item for item in retries.values()}
                 inventory = changed[repo["full_name"]]
@@ -601,22 +647,7 @@ def sync_once(
                         by_number.pop(number, None)
                 by_number.update({item["number"]: item for item in available})
                 items = list(by_number.values())
-            outstanding = len(items)
-
-            def checked_attempt(item_id: int | None) -> None:
-                nonlocal outstanding
-                if full_enumeration and item_id is not None:
-                    with conn:
-                        set_state(conn, checkpoint_scope, str(item_id), versions[item_id])
-                outstanding -= 1
-                if reconcile_sleep:
-                    time.sleep(reconcile_sleep)
-                if deadline is not None and outstanding and time.monotonic() >= deadline:
-                    raise ReconciliationDeadline()
-
-            try:
-                store_available_items(conn, reader, repo, items, workers, users, observe=checked_attempt)
-            except ReconciliationDeadline:
+            if not refresh_items(repo, items, checkpoint_scope if full_enumeration else None):
                 return False
             if full_enumeration:
                 with conn:
@@ -627,17 +658,77 @@ def sync_once(
                     if reconcile:
                         progress["remaining"].remove(str(repo_id))
                         set_state(conn, "org", RECONCILE_PROGRESS_KEY, json.dumps(progress, sort_keys=True))
-            if reconcile and deadline is not None and progress["remaining"] and time.monotonic() >= deadline:
+            if reconcile and progress["remaining"] and out_of_time():
                 return False
 
         with conn:
             if reconcile:
                 set_state(conn, "org", "last_reconcile_at", progress["started_at"])
                 conn.execute("DELETE FROM sync_state WHERE scope = 'org' AND key = ?", (RECONCILE_PROGRESS_KEY,))
+                # Repositories that left the account mid-pass still have checkpoints.
+                conn.execute("DELETE FROM sync_state WHERE scope LIKE 'reconcile:%'")
             else:
                 set_state(conn, "org", "last_sync_at", run_started)
             assert_no_duplicate_items(conn)
         return True
+
+
+def pending_retries(conn: sqlite3.Connection) -> dict[int, dict[int, dict[str, Any]]]:
+    pending: dict[int, dict[int, dict[str, Any]]] = {}
+    for row in conn.execute("SELECT key, value FROM sync_state WHERE scope = ?", (ITEM_SYNC_ERRORS,)):
+        try:
+            saved = json.loads(row["value"])
+            item = saved["item"]
+            item_id = int(row["key"])
+            if int(item["id"]) != item_id or type(item["number"]) is not int or item["item_kind"] not in ("pr", "issue"):
+                raise ValueError("saved retry has an invalid item identity")
+            pending.setdefault(int(saved["repo_id"]), {})[item_id] = item
+        except (ValueError, TypeError, KeyError) as error:
+            logger.warning("Could not read sync retry for item %s: %s", row["key"], error)
+    return pending
+
+
+def item_version(repo: dict[str, Any], item: dict[str, Any]) -> str:
+    return json.dumps([repo["full_name"], item["number"], item["item_kind"], item["updated_at"]])
+
+
+def listing_identity(repo: dict[str, Any]) -> list[Any]:
+    return [repo["full_name"], bool(repo.get("has_issues"))]
+
+
+def attempted_versions(conn: sqlite3.Connection, checkpoint_scope: str) -> dict[str, str]:
+    rows = conn.execute(
+        "SELECT key, value FROM sync_state WHERE scope = ? AND key != ?", (checkpoint_scope, RECONCILE_LISTING_KEY)
+    )
+    return {row["key"]: row["value"] for row in rows}
+
+
+def owed_reconcile_items(
+    conn: sqlite3.Connection, checkpoint_scope: str, repo: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Items an earlier chunk of this pass listed and no chunk has attempted."""
+    raw = get_state(conn, checkpoint_scope, RECONCILE_LISTING_KEY)
+    if raw is None:
+        return []
+    saved = json.loads(raw)
+    if (
+        not isinstance(saved, dict)
+        or set(saved) != {"repo", "items"}
+        or not isinstance(saved["items"], list)
+        or any(
+            not isinstance(item, dict)
+            or type(item.get("id")) is not int
+            or type(item.get("number")) is not int
+            or item.get("item_kind") not in ("issue", "pr")
+            or not isinstance(item.get("updated_at"), str)
+            for item in saved["items"]
+        )
+    ):
+        raise RuntimeError(f"invalid reconciliation listing for {repo['full_name']}")
+    if saved["repo"] != listing_identity(repo):
+        return []
+    attempted = attempted_versions(conn, checkpoint_scope)
+    return [item for item in saved["items"] if str(item["id"]) not in attempted]
 
 
 def stored_pr_updated_at_by_id(conn: sqlite3.Connection, repo_id: int) -> dict[int, str]:
@@ -828,6 +919,7 @@ def store_expanded(
 def iter_expanded(
     reader: GitHubOrgReader, repo: dict[str, Any], issues: list[dict[str, Any]], workers: int,
     *, on_item_error: Callable[[int, ItemGraphError], None] | None = None,
+    before_next_batch: Callable[[], None] = lambda: None,
 ) -> Iterator[dict[str, Any]]:
     first_error: Exception | None = None
 
@@ -841,6 +933,9 @@ def iter_expanded(
                 first_error = error
 
     for offset in range(0, len(issues), ITEM_GRAPH_BATCH_SIZE):
+        # Only between batches: a fetched batch is already paid for in quota.
+        if offset:
+            before_next_batch()
         batch = issues[offset:offset + ITEM_GRAPH_BATCH_SIZE]
         graphs = reader.fetch_initial_item_graphs(repo, batch)
 
@@ -898,7 +993,7 @@ def iter_expanded(
             pool.shutdown(wait=True, cancel_futures=True)
             if rate_error is not None:
                 raise rate_error
-            # A consumer ending at a deadline can still encounter a quota
+            # A consumer that stops early can still encounter a quota
             # failure from a worker it did not get to consume.
             for future in futures:
                 if future not in processed and not future.cancelled():
