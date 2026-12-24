@@ -298,7 +298,8 @@ Wait for the author in Approve Pull Requests' Setting
 author two hours from the review to answer the findings it filed. The author's
 next comment or review on the pull request releases it, and a new push is judged
 as a new head without waiting. Otherwise the deferral stands and the approval
-follows within 20 minutes of the end. Every reviewer of the panel counts: one
+follows within 20 minutes of the end. Unticking the repository ends its waits at
+the next check. Every reviewer of the panel counts: one
 that finds nothing does not end the wait for findings another one filed. `p0`
 findings block as before. The wait holds only the approval Approve Pull Requests
 gives: a behavior chain's own approvals do not wait, and a branch that needs no

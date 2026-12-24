@@ -398,7 +398,7 @@ describe('readPrStatus', () => {
     expect(mocks.spawnDetached).not.toHaveBeenCalled()
   })
 
-  it('shows a wait for the author only while the approval sweep keeps one', async () => {
+  async function arrangeAuthorWait() {
     const { db, runtime, status } = await setup()
     const activity: ReviewActivityFixture = {}
     arrangeCli(false, false, activity)
@@ -413,26 +413,53 @@ describe('readPrStatus', () => {
       status.resetPrStatusCaches()
       return (await status.readPrStatus(50, at)).rows[0].blocker.line
     }
+    /** Changes the pull request on GitHub, that many seconds after the start. */
+    const change = (seconds: number, seen: ReviewActivityFixture = {}) => {
+      fixture.listedPrs = [{ ...pr, updated_at: iso(now + seconds * 1_000) }]
+      Object.assign(activity, seen)
+    }
     const waits = `approval waits until ${iso(ends).slice(11, 16)}Z for the author to answer issue #18`
-    const reviewed = /^awaiting review of /
+    return { change, ends, iso, line, now, runtime, waits, sweep: () => runtime.runEnabledBehaviorsOnce() }
+  }
+  const GENERIC = /^awaiting review of /
+  const APPROVING = `review running: approve-prs on ${SHORT}`
 
-    expect(await line()).toMatch(reviewed)
-    await runtime.runEnabledBehaviorsOnce()
+  it('shows a wait for the author only while the approval sweep keeps one', async () => {
+    const { change, ends, iso, line, now, sweep, waits } = await arrangeAuthorWait()
+    expect(await line()).toMatch(GENERIC)
+    await sweep()
     expect(await line()).toBe(waits)
-    expect(await line(ends)).toMatch(reviewed)
+    expect(await line(ends)).toMatch(GENERIC)
 
     // Something happened: only the next check can tell whether it was the answer.
-    fixture.listedPrs = [{ ...pr, updated_at: iso(now + 1_000) }]
-    expect(await line()).toMatch(reviewed)
-    await runtime.runEnabledBehaviorsOnce()
+    change(1)
+    expect(await line()).toMatch(GENERIC)
+    await sweep()
     expect(await line()).toBe(waits)
 
-    // Answered, but another reviewer's change request still holds the approval.
-    fixture.listedPrs = [{ ...pr, updated_at: iso(now + 2_000) }]
-    Object.assign(activity, { authorLatestReplyAt: iso(now + 2_000), activeChangeRequestAuthors: ['someone'] })
-    await runtime.runEnabledBehaviorsOnce()
-    expect(await line()).toMatch(reviewed)
+    // Another reviewer's change request holds the approval before the wait does.
+    change(2, { activeChangeRequestAuthors: ['someone'] })
+    await sweep()
+    expect(await line()).toMatch(GENERIC)
+    change(3, { activeChangeRequestAuthors: [] })
+    await sweep()
+    expect(await line()).toBe(waits)
+
+    change(4, { authorLatestReplyAt: iso(now + 4_000) })
     expect(mocks.spawnDetached).not.toHaveBeenCalled()
+    await sweep()
+    expect(await line()).toBe(APPROVING)
+  })
+
+  it('ends a wait for the author at once when its repository no longer asks for one', async () => {
+    const { line, runtime, sweep, waits } = await arrangeAuthorWait()
+    await sweep()
+    expect(await line()).toBe(waits)
+    runtime.setAwaitAuthorRepositories([])
+    expect(await line()).toMatch(GENERIC)
+    // Nothing changed on GitHub, and the approval still doesn't wait any longer.
+    await sweep()
+    expect(await line()).toBe(APPROVING)
   })
 
   it('shows an approval check failure alongside changes requested and clears it after a successful no-op', async () => {
