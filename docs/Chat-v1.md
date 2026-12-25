@@ -201,10 +201,12 @@ it still runs while its workers hold every slot.
 
 The Manager is never auto-titled, cannot be forked or handed off, and keeps its
 role through rename, close, resume, reset and compact. Deleting it frees the
-singleton at once. When its model leaves the catalogue, the next startup keeps
-the Manager instead of deleting it, marks `retiredModel`, and refuses every
-turn until the person picks another model with `set_model`; retirement is
-detected at startup only. A closed Manager still holds the key.
+singleton at once. When a release replaced its model, the next startup moves it
+to the new version, [as it does every chat](Model-freshness.md#when-a-release-replaces-a-model).
+When the catalogue has no version of its model left, that startup keeps the
+Manager instead of deleting it, marks `retiredModel`, and refuses every turn
+until the person picks another model with `set_model`; retirement is detected
+at startup only. A closed Manager still holds the key.
 
 A worker (`role: 'worker'`) is created the same way, with no singleton limit;
 unlike the Manager it keeps the requested title and is auto-titled like any

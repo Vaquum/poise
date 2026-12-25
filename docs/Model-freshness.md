@@ -113,21 +113,42 @@ check restores the neutral catalog status. A check with no connected providers
 says so in neutral text instead of claiming nothing new. It then shows versions
 and the completed result. Refreshing the catalogue updates an untouched fresh console
 to the re-resolved Chat default. Explicit model selections and
-existing conversations are not silently moved to another model.
+existing conversations are not moved to another model, only to a newer version
+of their own.
+
+## When a release replaces a model
+
+The catalog keeps one version of each line, so a release replaces identities:
+`opus-5.5-xhigh` leaves and `opus-5.6-xhigh` takes its place. A choice that
+names the old version then means the version of the same line at the same
+effort, the rule Caller applies to its own defaults:
+
+- **The three models** run the new version from the next launch, in every place
+  that uses them. Settings → Models shows it, and the next save there stores
+  it. Two slots never move to the same version; the slot that already names it
+  keeps it.
+- **Saved configurations** show the new versions, and using one saves them.
+- **Sessions** move when Poise next starts, the Manager and the Switchboard
+  included. They keep their native conversation, their queue and their place in
+  the list. A waiting message that names the old version runs on the new one.
+
+A choice never moves to another line or effort by itself. When the catalog has
+no version of its line at that effort, a slot takes a seed and Settings says
+so, and a saved configuration is refused. The Manager waits until a person
+picks a model. Any other session is deleted on startup, so a retired identity
+can never be resumed, forked, or copied into a `/poise` change.
 
 ## Verification
 
 Tests use isolated executables and version files, never the user's installations.
 They cover updater ordering, shared checks, npm prefixes, Muse release builds,
 failed discovery receipts, retry, cancellation/cleanup, native resume between
-turns, catalogue invalidation, new-model defaults, provider participation and
-skipping, entry-point agreement and browser timeout recovery.
+turns, catalogue invalidation, new-model defaults, choices and sessions that
+follow a release, provider participation and skipping, entry-point agreement
+and browser timeout recovery.
 
 Upgrade compatibility: older pages stored the fixed `opus-5-high` fresh-console
 default without recording whether it was explicitly chosen. That legacy value
 now restores as automatic, showing the saved Chat default, with draft text
 preserved. New snapshots record automatic versus explicit selection, so future
-reloads preserve a person's intentional model choice. Sessions whose model left
-the catalog are deleted on startup, so a retired identity can never be resumed,
-forked, or copied into a `/poise` change; every other session keeps its
-selected model.
+reloads preserve a person's intentional model choice.

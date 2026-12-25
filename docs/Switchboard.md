@@ -162,9 +162,10 @@ stop the Switchboard, so a failing observer stops costing. A turn that fails,
 or that you stop, stops it at once, as Poise holds messages for any chat whose
 turn failed. The pane says why, and **Restart the Switchboard** resumes it.
 
-If its chat disappears, as when Poise deletes a chat whose model the catalogue
-retired, the pane shows it off with that reason; **Start the Switchboard**
-creates a new one.
+When a release replaces its model, the Switchboard chat moves to the new version
+at the next start of Poise and stays on. If its chat disappears, as when Poise
+deletes a chat whose model the catalogue no longer has in any version, the pane
+shows it off with that reason; **Start the Switchboard** creates a new one.
 
 ## Trust and limits
 
