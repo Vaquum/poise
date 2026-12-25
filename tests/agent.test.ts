@@ -1025,12 +1025,15 @@ describe('manual review model selection', () => {
     expect(claudeAuth.requireReady).not.toHaveBeenCalled()
   })
 
-  it('falls back to the catalog default when the chosen model was retired', async () => {
-    mocks.models = { slots: { primary: 'opus-4.8-max', secondary: 'gpt-6-astra-ultra' } }
+  it.each([
+    ['the version that replaced the chosen model', 'opus-4.8-max', 'opus-5-max'],
+    ['the catalog default when the chosen model was retired', 'opus-4.8-high', 'opus-5-xhigh'],
+  ])('launches %s', async (_case, chosen, launched) => {
+    mocks.models = { slots: { primary: chosen, secondary: 'gpt-6-astra-ultra' } }
     const { triggerPrReview } = await import('../server/agent')
     const { spawnDetached } = await import('../server/process')
     await triggerPrReview('https://github.com/o/r/pull/12')
-    expect(vi.mocked(spawnDetached).mock.calls[0][1]).toEqual(expect.arrayContaining(['--model', 'opus-5-xhigh']))
+    expect(vi.mocked(spawnDetached).mock.calls[0][1]).toEqual(expect.arrayContaining(['--model', launched]))
   })
 
   it('does not launch against Caller that cannot honor the selection', async () => {

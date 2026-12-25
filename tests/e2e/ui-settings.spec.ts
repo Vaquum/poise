@@ -337,6 +337,19 @@ test('a place saves its own slot, and the three models must stay different', asy
   expect(world.posts).toHaveLength(1)
 })
 
+test('after a release the page shows the versions that run, and one model can be changed by itself', async ({ page }) => {
+  // Stored before the release; the server resolves them to the versions in MODELS.slots.
+  const models = { slots: { primary: 'opus-4-max', secondary: 'gpt-5-astra', tertiary: 'muse-0' } }
+  const world = await settings(page, { settings: { ...structuredClone(START), models } }, '/?view=settings&settings=models')
+  const slots = row(page, 'models.slots')
+  await expect(slots.getByRole('combobox', { name: 'Primary model' })).toHaveValue('opus-5-max')
+  await expect(slots.getByRole('combobox', { name: 'Secondary model' })).toHaveValue('gpt-6-astra')
+  await expect(slots.getByRole('combobox', { name: 'Tertiary model' })).toHaveValue('muse-1')
+  await slots.getByRole('combobox', { name: 'Primary model' }).selectOption('opus-5-high')
+  await expect(slots).toContainText(/Saved \d\d:\d\d/)
+  expect(world.posts).toEqual([{ models: { slots: { primary: 'opus-5-high', secondary: 'gpt-6-astra', tertiary: 'muse-1' } }, expect: { models } }])
+})
+
 test('Check now says how long the check has run, then what changed; a failed check says why and can run again', async ({ page }) => {
   const world = await settings(page, { refresh: 'slow' }, '/?view=settings&settings=models')
   await row(page, 'catalog').getByRole('button', { name: 'Check now' }).click()

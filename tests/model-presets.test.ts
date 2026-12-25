@@ -11,6 +11,7 @@ vi.mock('../server/db', () => ({
 }))
 
 const { deleteModelPreset, listModelPresets, saveModelPreset, MAX_MODEL_PRESETS } = await import('../server/model-presets')
+const { validateModelSettings } = await import('../server/models')
 const catalog = CATALOG as never
 const CHAT = { slots: { primary: 'grok-4.6-xhigh', secondary: 'opus-5-max' }, places: { chat: { slot: 'primary' as const } } }
 const NOW = new Date('2026-10-09T12:00:00Z')
@@ -44,6 +45,19 @@ describe('saved model configurations', () => {
     expect(listModelPresets()).toEqual([{ name: 'Old',
       models: { slots: { primary: 'gpt-6-astra-ultra', secondary: 'opus-5-xhigh' }, places: { pr_approve: { slot: 'primary' } } },
       savedAt: NOW.toISOString() }])
+  })
+
+  it('names the versions that replaced the saved ones, so using it saves', () => {
+    const saved = { slots: { primary: 'gpt-5.6-astra-max', secondary: 'opus-4.8-xhigh', tertiary: 'grok-4.6-high' }, places: { chat: { slot: 'primary' as const } } }
+    const gone = { slots: { primary: 'gemini-3.1-pro-high' } }
+    mocks.store.set('model_presets', JSON.stringify([{ name: 'Before', models: saved, savedAt: NOW.toISOString() }, { name: 'Gone', models: gone, savedAt: NOW.toISOString() }]))
+    const [before, without] = listModelPresets(catalog)
+    expect(before.models).toEqual({ slots: { primary: 'gpt-6-astra-max', secondary: 'opus-5-xhigh', tertiary: 'grok-4.6-high' }, places: saved.places })
+    expect(validateModelSettings(catalog, before.models)).toEqual(before.models)
+    // Nothing replaced this one: it stays as saved, and using it says so.
+    expect(without.models).toEqual(gone)
+    expect(() => validateModelSettings(catalog, without.models)).toThrow(/must be a model from the catalog/)
+    expect(deleteModelPreset({ name: 'gone' }, catalog)).toEqual([before])
   })
 
   it('keeps at most twelve, and ignores a stored value it cannot read', () => {

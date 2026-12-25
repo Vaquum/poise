@@ -13,7 +13,7 @@ import type { Plugin, Connect } from 'vite'
 import type { ServerResponse } from 'node:http'
 import { agentAccount, callerAccounts, getModelSettings, getSettings, seedAgentAccount, setSettings, SettingsConflictError } from './settings'
 import { handleBehaviorChains } from './behavior-chain-api'
-import { MODEL_PLACES, canaryClaudeModel, loadCatalog, placeProviders, readCatalogReport, resolvePlace, resolveSlots } from './models'
+import { MODEL_PLACES, canaryClaudeModel, loadCatalog, loadedCatalog, placeProviders, readCatalogReport, resolvePlace, resolveSlots } from './models'
 import { refreshModelCatalog } from './models-refresh'
 import { deleteModelPreset, listModelPresets, saveModelPreset } from './model-presets'
 import { claudeAuth, type ClaudeAuthCheckOptions, type ClaudeAuthSnapshot, type ClaudeAuthStatus } from './claude-auth'
@@ -840,7 +840,7 @@ export function createPoiseMiddleware(opts: CachePluginOptions = {}): Connect.Ne
               { key: 'issue_simplify', label: 'Simplify issue', model: catalog.behaviors.issue_simplify, why: 'Caller behavior; set by the Caller catalog.' },
               { key: 'canary', label: 'Sign-in check', model: canaryClaudeModel(catalog)?.identity ?? 'unavailable', why: 'One minimal Claude request on the cheapest catalog row that proves the Claude.ai sign-in; runs once at boot and while unhealthy, never per launch.' },
             ]
-            return json(res, 200, { catalog, slots, places, fixed, refresh: await readCatalogReport(), presets: listModelPresets() })
+            return json(res, 200, { catalog, slots, places, fixed, refresh: await readCatalogReport(), presets: listModelPresets(catalog) })
           } catch (err: any) {
             return json(res, httpStatus(err, 503), { error: err.message || String(err) })
           }
@@ -856,7 +856,7 @@ export function createPoiseMiddleware(opts: CachePluginOptions = {}): Connect.Ne
         }
         if (url === '/api/models/presets/delete' && req.method === 'POST') {
           try {
-            return json(res, 200, { presets: deleteModelPreset(await readJson<unknown>(req)) })
+            return json(res, 200, { presets: deleteModelPreset(await readJson<unknown>(req), loadedCatalog()) })
           } catch (err: any) {
             return json(res, httpStatus(err, 400), { error: err.message || String(err) })
           }
