@@ -269,6 +269,21 @@ describe('model slots and place slots', () => {
     expect(getSettings().models).toEqual({ slots: { primary: 'gpt-6-astra-ultra' } })
   })
 
+  it('saves a change after a release: the other choices move to their new versions', () => {
+    const chosen = { slots: { primary: 'opus-4.8-xhigh', secondary: 'opus-4.8-max', tertiary: 'grok-4.5-xhigh' }, places: { chat: { slot: 'secondary' as const } } }
+    mocks.store.set('models', JSON.stringify(chosen))
+    // One slot, and a page that still sends the names it read before the release.
+    expect(setSettings({ models: { slots: { tertiary: 'gpt-6-astra-ultra' } } }, catalog).models)
+      .toEqual({ slots: { primary: 'opus-5-xhigh', secondary: 'opus-5-max', tertiary: 'gpt-6-astra-ultra' }, places: chosen.places })
+    mocks.store.set('models', JSON.stringify(chosen))
+    expect(setSettings({ models: { slots: { ...chosen.slots, tertiary: 'gpt-6-astra-ultra' } } }, catalog).models.slots)
+      .toEqual({ primary: 'opus-5-xhigh', secondary: 'opus-5-max', tertiary: 'gpt-6-astra-ultra' })
+    // The new version of Secondary cannot also be Primary.
+    mocks.store.set('models', JSON.stringify(chosen))
+    expect(() => setSettings({ models: { slots: { primary: 'opus-5-max' } } }, catalog)).toThrow(/must be different models/)
+    expect(getSettings().models).toEqual(chosen)
+  })
+
   it('reads the pre-identity review preference until it is saved over', () => {
     mocks.store.set('reviewModel', 'astra')
     expect(getSettings().models).toEqual({

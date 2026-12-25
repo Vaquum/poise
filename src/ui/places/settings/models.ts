@@ -42,10 +42,12 @@ async function read(): Promise<void> {
   failure = ''
 }
 
-/** The three models: what is stored, else what Caller resolves them to. */
+/** The three models as they run: what is stored while the catalog has it, else
+ *  what the server resolves it to. A release replaces the stored versions. */
 function slotsNow(known: Known): Record<Slot, string> {
   const stored = record(modelsOf(known).slots)
-  return Object.fromEntries(SLOTS.map((s) => [s, typeof stored[s] === 'string' ? stored[s] as string : data?.slots[s] ?? ''])) as Record<Slot, string>
+  const offered = data?.catalog.models.map((m) => m.identity)
+  return Object.fromEntries(SLOTS.map((s) => [s, offered?.includes(stored[s] as string) ? stored[s] as string : data?.slots[s] ?? ''])) as Record<Slot, string>
 }
 const placeNow = (known: Known, key: string): string => String(record(record(modelsOf(known).places)[key]).slot ?? 'primary')
 

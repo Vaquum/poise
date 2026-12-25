@@ -43,7 +43,7 @@ import { homedir } from 'node:os'
 import { lstat, mkdir, readdir, realpath, rm, rmdir, writeFile } from 'node:fs/promises'
 import type { Dirent } from 'node:fs'
 import { basename, dirname, join, relative, sep } from 'node:path'
-import { loadCatalog, catalogModel, type Catalog, type CatalogModel } from '../models'
+import { loadCatalog, catalogModel, currentModel, type Catalog, type CatalogModel } from '../models'
 import { db, getMeta, setMeta } from '../db'
 import { claudeAuth } from '../claude-auth'
 import { HttpError } from '../http'
@@ -516,7 +516,7 @@ export class ChatRuntime extends EventEmitter {
     let protectedSessions = new Set<string>()
     try {
       protectedSessions = await this.recoverState()
-      await this.purgeRetiredModels(protectedSessions)
+      await this.reconcileModels(protectedSessions)
       settleOrphanedMessages(this.instance)
     } finally {
       this.recovering = false
@@ -525,8 +525,9 @@ export class ChatRuntime extends EventEmitter {
     for (const record of storage.listSessions(this.instance)) this.scheduleQueue(this.requireLive(record.id))
   }
 
-  /** Delete this instance's sessions whose model the live catalog no longer
-   *  names, so a retired or pre-constraint identity can never be resumed,
+  /** Move this instance's sessions to the version that replaced their model,
+   *  and delete those whose model the live catalog no longer offers in any
+   *  version, so a retired or pre-constraint identity can never be resumed,
    *  forked, or copied into a `/poise` change. Sessions another live server
    *  of this instance owns, and sessions whose workers survived recovery
    *  unverified, are left alone: deleting their rows would orphan live
@@ -535,7 +536,7 @@ export class ChatRuntime extends EventEmitter {
    *  transfer a manual delete performs. When the catalog itself is
    *  unavailable nothing is deleted: nothing can launch anyway, and the next
    *  start purges. */
-  private async purgeRetiredModels(protectedSessions: ReadonlySet<string>): Promise<void> {
+  private async reconcileModels(protectedSessions: ReadonlySet<string>): Promise<void> {
     let catalog: Catalog
     try {
       catalog = await this.catalog()
@@ -548,6 +549,19 @@ export class ChatRuntime extends EventEmitter {
       .map(worker => worker.sessionId))
     for (const record of storage.listSessions(this.instance)) {
       if (protectedSessions.has(record.id) || liveWorkers.has(record.id) || catalogModel(catalog, record.model)) continue
+      const current = currentModel(catalog, record.model)
+      if (current) {
+        const live = this.requireLive(record.id)
+        live.record.model = current.identity
+        live.record.modelId = current.selector
+        live.record.efforts = undefined
+        delete live.record.retiredModel
+        // Not saveRecord: nobody used the chat, so it keeps its place in the list.
+        storage.saveSession(live.record)
+        this.emit_(live.record.id, { type: 'session.updated', session: live.record })
+        this.emit('log', `[chat] moved session ${record.id.slice(0, 8)} from ${record.model} to ${current.identity}`)
+        continue
+      }
       if (record.role === 'manager') {
         const live = this.requireLive(record.id)
         const previous = live.record.retiredModel
@@ -1761,7 +1775,8 @@ export class ChatRuntime extends EventEmitter {
 
   private async resolveModel(identity: string, effortOverride?: string, efforts?: string[]): Promise<{ agent: AgentId, model: CatalogModel, effort: string }> {
     const catalog = await this.catalog()
-    const model = catalogModel(catalog, identity)
+    // A waiting message or an open page may still name a replaced version.
+    const model = currentModel(catalog, identity)
     if (!model) throw new ChatError(400, `unknown model ${identity}`, 'invalid')
     const agent = PROVIDER_AGENT[model.provider]
     if (!agent) throw new ChatError(400, `${identity} runs on ${model.provider}, which is not in Chat v1`, 'unsupported')
@@ -2461,7 +2476,8 @@ export class ChatRuntime extends EventEmitter {
     return this.serialized(source, async () => {
       if (!source.record.capabilities.fork) throw new ChatError(409, `${AGENT_LABEL[source.record.agent]} sessions cannot be forked`, 'unsupported')
       if (source.turn) throw new ChatError(409, 'a turn is running; fork after it finishes', 'turn_in_progress')
-      // The fork inherits the source's model; it must still name a live catalog identity.
+      // The fork inherits the source's model; the catalog must still offer it,
+      // if only in a newer version, which both then move to at the next start.
       await this.resolveModel(source.record.model)
       if (!source.adapter?.alive) await this.startSession(source)
       const now = new Date().toISOString()
@@ -2730,8 +2746,8 @@ export class ChatRuntime extends EventEmitter {
     if (Buffer.byteLength(request, 'utf8') > CHAT_LIMITS.promptBytes) throw new ChatError(413, `request exceeds ${CHAT_LIMITS.promptBytes} bytes`, 'invalid')
     const source = this.get(sourceId)
     if (!source) throw new ChatError(404, 'unknown session', 'unknown_session')
-    // The change session inherits the source's model; it must still name a
-    // live catalog identity before the controller prepares a workspace for it.
+    // The change session inherits the source's model, on the same terms as a
+    // fork, before the controller prepares a workspace for it.
     await this.resolveModel(source.model)
     const id = changeId.toLowerCase()
 

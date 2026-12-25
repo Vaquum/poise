@@ -488,6 +488,25 @@ describe('one Manager chat per workspace', () => {
     expect(storage.getSession(ordinary.id)).toBeNull()
   }, 60_000)
 
+  it('moves a Manager to the version that replaced its model, with the message waiting for it', async () => {
+    const manager = await runtime.create({ agent: 'grok', model: GROK_MODEL, role: 'manager', deferStart: true })
+    await runtime.enqueue(manager.id, randomUUID(), { text: 'Queued task', attachments: [], mentions: [] })
+    database.db.prepare('UPDATE chat_message_queue_state SET ready = 1 WHERE session_id = ?').run(manager.id)
+    expect(runtime.get(manager.id)?.queue?.items[0].model).toBe(GROK_MODEL)
+    // Held first, as when its model left the catalog before a new version came.
+    catalog = { ...CATALOG, models: CATALOG.models.filter(m => m.identity !== GROK_MODEL) }
+    await runtime.recover()
+    expect(runtime.get(manager.id)?.retiredModel).toBe(GROK_MODEL)
+    catalog = { ...CATALOG, models: CATALOG.models.map(m => m.provider === 'grok' ? { ...m, identity: m.identity.replace('4.6', '4.7'), selector: 'grok-4.7' } : m) }
+    await runtime.recover()
+    expect(runtime.get(manager.id)).toMatchObject({ model: 'grok-4.7-xhigh', modelId: 'grok-4.7', effort: 'xhigh' })
+    expect(runtime.get(manager.id)?.retiredModel).toBeUndefined()
+    await until(() => prompts.has(manager.id), manager.id)
+    expect(prompts.get(manager.id)![0].text.split('\n[Request]\n').at(-1)).toBe('Queued task')
+    expect(starts.get(manager.id)!.map(options => options.modelId)).toEqual(['grok-4.7'])
+    expect(runtime.get(manager.id)?.model).toBe('grok-4.7-xhigh')
+  }, 60_000)
+
   it('never auto-titles the Manager', async () => {
     const manager = await runtime.create({ agent: 'grok', model: GROK_MODEL, role: 'manager', deferStart: true })
     runtime.prompt(manager.id, { text: 'Please check every chat', attachments: [], mentions: [] })

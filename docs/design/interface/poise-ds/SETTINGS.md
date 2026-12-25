@@ -140,7 +140,7 @@ Since then on `main`: SSH keys in Accounts (#793). Poise adds the agent account 
 Since 25 October on `main`: models are three slots, Primary, Secondary and Tertiary, chosen once. Every place picks a slot, never a model, and a failing model hands the run to a slot not yet tried (#670). There are seven places: Chat and Editor chat; PR review, PR approval and Issue review; Issue implementation and PR repair, which the chain added. Since 29 October each place can pick Random, which draws one of the three slots on every run (#751).
 
 **Redesigned**
-- **The three models.** Chosen once, at the top. Changing a slot changes it everywhere it runs.
+- **The three models.** Chosen once, at the top. Changing a slot changes it everywhere it runs. After a release they show the new versions.
 - **Where each one runs.** One row per place: Primary, Secondary, Tertiary or Random.
   - Each choice saves on its own, says when it applies, and offers Reset.
   - PR review and Issue review take the slots after their own as further reviewers, when Behaviors asks for more than one. Random draws different models.

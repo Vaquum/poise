@@ -85,12 +85,48 @@ describe('resolving the slots against the live catalog', () => {
 
   it('replaces a retired primary past the saved later slots instead of repeating one', () => {
     // The review default already sits in Secondary; the replacement must skip it.
-    expect(models.resolveSlots(catalog, { primary: 'opus-4.8-max', secondary: 'opus-5-xhigh', tertiary: 'gemini-3.8-flash-high' })).toEqual({
+    expect(models.resolveSlots(catalog, { primary: 'opus-4.8-high', secondary: 'opus-5-xhigh', tertiary: 'gemini-3.8-flash-high' })).toEqual({
       primary: 'gpt-6-astra-ultra',
       secondary: 'opus-5-xhigh',
       tertiary: 'gemini-3.8-flash-high',
-      notes: ['opus-4.8-max is no longer in the catalog; using gpt-6-astra-ultra.'],
+      notes: ['opus-4.8-high is no longer in the catalog; using gpt-6-astra-ultra.'],
     })
+  })
+
+  it.each([
+    ['opus-4.8-max', 'opus-5-max'],
+    ['opus-4.8.1-xhigh', 'opus-5-xhigh'],
+    ['opus-4-20260501-xhigh', 'opus-5-xhigh'],
+    ['fable-5-xhigh', 'fable-5.1-xhigh'],
+    ['gpt-5.6-astra-ultra', 'gpt-6-astra-ultra'],
+    ['gpt-5.5-sol-max', 'gpt-5.6-sol-max'],
+    ['grok-4.5-high', 'grok-4.6-high'],
+    ['gemini-3.5-flash-medium', 'gemini-3.8-flash-medium'],
+    ['muse-spark-1.2-contributor-max', 'muse-spark-1.3-contributor-max'],
+    ['opus-5-max', 'opus-5-max'],
+  ])('moves %s to the version of its line the catalog has: %s', (chosen, current) => {
+    expect(models.currentModel(catalog, chosen)?.identity).toBe(current)
+  })
+
+  // Another effort, another line of the same provider, a line that is gone,
+  // and names without a version: none of them is a new version of the choice.
+  it.each(['opus-4.8-high', 'gemini-3.1-pro-high', 'gpt-5.6-luna-max', 'sonnet-4.5-max', 'opus-max', 'opus', ''])('finds no current version for %j', (chosen) => {
+    expect(models.currentModel(catalog, chosen)).toBeNull()
+  })
+
+  it('keeps all three choices through a release, at the efforts chosen and without a note', () => {
+    expect(models.resolveSlots(catalog, { primary: 'opus-4.8-xhigh', secondary: 'opus-4.8-max', tertiary: 'fable-5-max' })).toEqual({
+      primary: 'opus-5-xhigh', secondary: 'opus-5-max', tertiary: 'fable-5.1-max', notes: [],
+    })
+  })
+
+  it('never takes a version another slot already has', () => {
+    // Secondary was already changed to the new version by hand.
+    expect(models.resolveSlots(catalog, { primary: 'opus-4.8-max', secondary: 'opus-5-max', tertiary: 'grok-4.6-xhigh' })).toEqual({
+      primary: 'opus-5-xhigh', secondary: 'opus-5-max', tertiary: 'grok-4.6-xhigh',
+      notes: ['opus-4.8-max is no longer in the catalog; using opus-5-xhigh.'],
+    })
+    expect(models.currentSlots(catalog, { primary: 'opus-4.7-max', secondary: 'opus-4.8-max' })).toEqual({ primary: 'opus-5-max', secondary: 'opus-4.8-max' })
   })
 
   it('seeds a missing seat past the stored picks instead of repeating one', () => {

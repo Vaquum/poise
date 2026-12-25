@@ -3,7 +3,7 @@
 // Using one saves its choices through Settings' own validation.
 
 import { getMeta, setMeta } from './db'
-import { type Catalog, type ModelSettings, migrateLegacyModelSettings, validateModelSettings } from './models'
+import { type Catalog, type ModelSettings, currentSlots, migrateLegacyModelSettings, validateModelSettings } from './models'
 
 const KEY = 'model_presets'
 export const MAX_MODEL_PRESETS = 12
@@ -15,7 +15,9 @@ export interface ModelPreset {
   savedAt: string
 }
 
-export function listModelPresets(): ModelPreset[] {
+/** The saved configurations. Given the catalog, they name the versions that
+ *  replaced the saved ones, as using them would. */
+export function listModelPresets(catalog?: Catalog | null): ModelPreset[] {
   const raw = getMeta(KEY)
   if (!raw) return []
   let parsed: unknown
@@ -27,9 +29,9 @@ export function listModelPresets(): ModelPreset[] {
     .map((preset) => {
       // A configuration saved before slots folds into them on read, so using
       // it still saves through Settings' own validation.
-      const models = preset.models as unknown as Record<string, unknown>
-      if ('slots' in models || 'places' in models) return preset
-      return { ...preset, models: migrateLegacyModelSettings(models) }
+      const stored = preset.models as unknown as Record<string, unknown>
+      const models = 'slots' in stored || 'places' in stored ? preset.models : migrateLegacyModelSettings(stored)
+      return { ...preset, models: catalog && models.slots ? { ...models, slots: currentSlots(catalog, models.slots) } : models }
     })
 }
 
@@ -45,16 +47,16 @@ export function saveModelPreset(body: unknown, catalog: Catalog, now = new Date(
   const name = presetName(given)
   const choices = validateModelSettings(catalog, models)
   if (!Object.keys(choices).length) throw new Error('A configuration needs at least one model choice')
-  const others = listModelPresets().filter((preset) => preset.name.toLowerCase() !== name.toLowerCase())
+  const others = listModelPresets(catalog).filter((preset) => preset.name.toLowerCase() !== name.toLowerCase())
   if (others.length >= MAX_MODEL_PRESETS) throw new Error(`Keep at most ${MAX_MODEL_PRESETS} configurations; delete one first`)
   const next = [...others, { name, models: choices, savedAt: now.toISOString() }].sort((a, b) => a.name.localeCompare(b.name))
   setMeta(KEY, JSON.stringify(next))
   return next
 }
 
-export function deleteModelPreset(body: unknown): ModelPreset[] {
+export function deleteModelPreset(body: unknown, catalog?: Catalog | null): ModelPreset[] {
   const name = presetName((body as { name?: unknown } | null)?.name)
-  const next = listModelPresets().filter((preset) => preset.name.toLowerCase() !== name.toLowerCase())
+  const next = listModelPresets(catalog).filter((preset) => preset.name.toLowerCase() !== name.toLowerCase())
   setMeta(KEY, JSON.stringify(next))
   return next
 }

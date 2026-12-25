@@ -110,6 +110,21 @@ export function catalogModel(catalog: Catalog, identity: string): CatalogModel |
   return catalog.models.find((m) => m.identity === identity) || null
 }
 
+// An identity with its version number left open: opus-5.5-xhigh and
+// opus-5.6-xhigh are both opus-*-xhigh, the same line at the same effort.
+function modelLine(identity: string): string {
+  return identity.replace(/-\d+(?:[.-]\d+)*(?=-)/, '-*')
+}
+
+// The row a saved identity runs on today: its own, or the version of the same
+// line and effort that replaced it (the catalog keeps one version per line).
+// Null when there is neither: like Caller's own defaults, a choice never moves
+// to another line or effort by itself.
+export function currentModel(catalog: Catalog, identity: string): CatalogModel | null {
+  return catalogModel(catalog, identity)
+    ?? catalog.models.find((m) => modelLine(m.identity) === modelLine(identity)) ?? null
+}
+
 export function isClaudeModel(catalog: Catalog | null, identity: string): boolean {
   const row = catalog ? catalogModel(catalog, identity) : null
   if (row) return row.provider === 'claude'
@@ -282,7 +297,8 @@ export function isModelPlace(value: string): value is ModelPlace {
 }
 
 // Stored choices are validated against the catalog at save time; a later
-// refresh can still retire one, so every read resolves again and says so.
+// refresh can still replace or retire one, so every read resolves again and
+// says so when nothing replaced it.
 export interface ResolvedSlots {
   primary: string
   secondary: string
@@ -313,10 +329,25 @@ export function seedReviewers(catalog: Catalog, primary: string, place: ModelPla
   return { secondary: chosen[0] ?? primary, tertiary: chosen[1] ?? chosen[0] ?? primary }
 }
 
+// The chosen models after a release replaced some of them: each moves to its
+// line's current version. The three stay different models, so a version that
+// another slot already names is not taken twice; such a choice stays as it was
+// stored, like one that has no current version.
+export function currentSlots(catalog: Catalog, stored: ModelSlotChoices): ModelSlotChoices {
+  const slots = { ...stored }
+  for (const slot of MODEL_SLOTS) {
+    const current = slots[slot] && currentModel(catalog, slots[slot])?.identity
+    if (current && !MODEL_SLOTS.some((other) => slots[other] === current)) slots[slot] = current
+  }
+  return slots
+}
+
 // The three slot models, resolved against the live catalog: what was chosen
-// while the catalog still has it, else the review default and a family-diverse
-// panel seeded from it — the same three the PR review place used to seed.
-export function resolveSlots(catalog: Catalog, stored: ModelSlotChoices | undefined): ResolvedSlots {
+// while the catalog still has it or its next version, else the review default
+// and a family-diverse panel seeded from it — the same three the PR review
+// place used to seed.
+export function resolveSlots(catalog: Catalog, choices: ModelSlotChoices | undefined): ResolvedSlots {
+  const stored = choices && currentSlots(catalog, choices)
   const seedPrimary = catalog.behaviors.pr_review
   const notes: string[] = []
   const usable = (identity: string | undefined) => !!identity && !!catalogModel(catalog, identity)
@@ -496,10 +527,10 @@ export function validateModelSettings(catalog: Catalog, models: unknown): ModelS
     const slots: ModelSlotChoices = {}
     for (const [slot, identity] of Object.entries(raw.slots as Record<string, unknown>)) {
       if (!isModelSlot(slot)) throw new Error(`unknown model slot ${slot}`)
-      if (typeof identity !== 'string' || !catalogModel(catalog, identity)) {
-        throw new Error(`model slot ${slot} must be a model from the catalog`)
-      }
-      slots[slot] = identity
+      // A page read before a release still names the replaced versions.
+      const row = typeof identity === 'string' ? currentModel(catalog, identity) : null
+      if (!row) throw new Error(`model slot ${slot} must be a model from the catalog`)
+      slots[slot] = row.identity
     }
     assertSlotsDistinct(slots)
     if (Object.keys(slots).length > 0) next.slots = slots

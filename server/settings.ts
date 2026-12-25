@@ -2,7 +2,7 @@ import { db, getMeta, setMeta } from './db'
 import { invalidateRepoListCache } from './gh'
 import { HttpError } from './http'
 import { behaviorChainJournal } from './behavior-chain-journal'
-import { type Catalog, type ModelPlace, type ModelPlaceChoice, type ModelSettings, type ModelSlotChoices, assertSlotsDistinct, isModelPlace, isModelSlot, isPlaceSlot, migrateLegacyModelSettings, validateModelSettings } from './models'
+import { type Catalog, type ModelPlace, type ModelPlaceChoice, type ModelSettings, type ModelSlotChoices, assertSlotsDistinct, currentSlots, isModelPlace, isModelSlot, isPlaceSlot, migrateLegacyModelSettings, validateModelSettings } from './models'
 
 // GitHub logins and organization names: 1–39 characters, alphanumerics and
 // hyphens, not leading or trailing; your account and the agent account
@@ -374,7 +374,7 @@ const saveSettings = db.transaction((partial: Partial<Settings>, catalog: Catalo
     if (!catalog) throw new Error('the model catalog is unavailable; model settings were not saved')
     const patch = validateModelSettings(catalog, partial.models)
     const base = getModelSettings()
-    const slots = { ...base.slots, ...patch.slots }
+    const slots = { ...currentSlots(catalog, base.slots ?? {}), ...patch.slots }
     // A partial slot save can still collide with a stored slot: the patch
     // alone validated, so only the merged whole can tell.
     assertSlotsDistinct(slots)
