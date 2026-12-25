@@ -455,6 +455,15 @@ describe('starting the Switchboard', () => {
     expect(again.body.sessionId).not.toBe(board)
   })
 
+  it('stays on when a release replaces its model', async () => {
+    const board = await started()
+    catalog = { ...CATALOG, models: CATALOG.models.map(m => m.provider === 'muse' ? { ...m, identity: m.identity.replace('1.3', '1.4'), selector: 'muse-spark-1.4-contributor' } : m) }
+    await shutdown()
+    await boot(true)
+    expect((await rest('')).body).toMatchObject({ status: 'live', sessionId: board, error: null })
+    expect(runtime.get(board)).toMatchObject({ model: 'muse-spark-1.4-contributor-max', modelId: 'muse-spark-1.4-contributor' })
+  })
+
   it('adopts a Switchboard chat that a crash left unrecorded', async () => {
     const orphan = await runtime.createDetached({ model: 'muse-spark-1.3-contributor-max', title: 'Switchboard', context: { kind: 'switchboard', title: 'Switchboard' } })
     expect((await rest('/start')).body.sessionId).toBe(orphan.id)

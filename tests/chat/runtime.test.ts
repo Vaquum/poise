@@ -1086,6 +1086,28 @@ describe('retired model identities', () => {
     expect(storage.getSession(keep.id)).not.toBeNull()
   })
 
+  it('moves a chat to the version that replaced its model, history and place in the list kept', async () => {
+    const older = { ...CATALOG, models: CATALOG.models.map((m) => m.provider === 'grok' ? { ...m, identity: m.identity.replace('4.6', '4.5'), selector: 'grok-4.5' } : m) }
+    const before = makeRuntime({ instance: 'poise-release:db', catalog: async () => older })
+    const session = await before.runtime.create({ agent: 'grok', model: 'grok-4.5-xhigh', repo: 'acme/repo', branch: { existing: 'main' } })
+    await waitFor(() => lastStatus(before.events, session.id) === 'idle')
+    before.runtime.prompt(session.id, { text: 'Remember this', attachments: [], mentions: [] })
+    await waitFor(() => ofType(before.events, session.id, 'turn.finished').length === 1 && before.runtime.get(session.id)?.status === 'idle')
+    await before.runtime.stop({ handover: false })
+    const stored = storage.getSession(session.id)!
+    expect(stored).toMatchObject({ model: 'grok-4.5-xhigh', modelId: 'grok-4.5', nativeSessionId: 'native-1' })
+    const history = storage.listEvents(session.id, 0).events.length
+
+    const after = makeRuntime({ instance: 'poise-release:db' })
+    await after.runtime.recover()
+    expect(storage.getSession(session.id)).toMatchObject({ model: 'grok-4.6-xhigh', modelId: 'grok-4.6', effort: stored.effort, updatedAt: stored.updatedAt })
+    expect(storage.listEvents(session.id, 0).events.length).toBeGreaterThanOrEqual(history)
+    // The next turn resumes the same conversation on the new version.
+    after.runtime.prompt(session.id, { text: 'Go on', attachments: [], mentions: [] })
+    await waitFor(() => ofType(after.events, session.id, 'turn.finished').length === 1)
+    expect(after.controls.adapters[0].starts[0]).toMatchObject({ modelId: 'grok-4.6', effort: 'xhigh', resume: 'native-1' })
+  })
+
   it('purges nothing when the catalog itself is unavailable', async () => {
     const maker = makeRuntime({ instance: 'poise-purge-skip:db' })
     const session = await maker.runtime.create({ agent: 'grok', model: 'grok-4.6-xhigh', repo: 'acme/repo', branch: { existing: 'main' } })
